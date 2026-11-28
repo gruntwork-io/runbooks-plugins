@@ -374,8 +374,8 @@ async fn keep_or_remove(
 }
 
 /// A detected credential the block cannot use as it is is not found: one
-/// the pins rule out, one with no `az` to use it, or one of `unusable`'s
-/// kinds. Any other error is the answer.
+/// the pins rule out, or one of `unusable`'s kinds. Any other error is the
+/// answer.
 fn unusable_is_none(
     session: Result<Session, PluginError>,
     unusable: &[ErrorKind],
@@ -383,9 +383,10 @@ fn unusable_is_none(
     match session {
         Ok(session) => Ok(Some(session)),
         Err(error) => match error.kind() {
-            ErrorKind::PinMismatch | ErrorKind::ToolMissing => Ok(None),
+            ErrorKind::PinMismatch => Ok(None),
             kind if unusable.contains(&kind) => Ok(None),
-            ErrorKind::NotConfigured
+            ErrorKind::ToolMissing
+            | ErrorKind::NotConfigured
             | ErrorKind::UnsupportedProtocolVersion
             | ErrorKind::InvalidParams
             | ErrorKind::NotSignedIn

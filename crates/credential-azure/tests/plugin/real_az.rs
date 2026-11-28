@@ -224,6 +224,37 @@ async fn with_no_az_on_path_a_sign_in_is_tool_missing() -> TestResult {
     Ok(())
 }
 
+/// A source that holds a credential needs `az` to use it. One that holds
+/// nothing is not found.
+#[tokio::test]
+async fn with_no_az_on_path_detecting_a_credential_is_tool_missing() -> TestResult {
+    let (state, earlier) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    fs::write(earlier.path().join("azureProfile.json"), "{}")?;
+    let az = InstalledAz::new(None, Vec::new(), Killer::ChildOnly);
+    let mut app = start(az, state.path()).await?;
+    let copy = json!({"AZURE_CONFIG_DIR": earlier.path().to_str().ok_or("not UTF-8")?});
+    let principal = json!({
+        "AZURE_CLIENT_ID": CLIENT,
+        "AZURE_TENANT_ID": CONTOSO,
+        "AZURE_CLIENT_SECRET": "a-secret",
+    });
+    for values in [copy, principal] {
+        let sources = json!([{"kind": "values", "from": "earlier", "values": values}]);
+        let response = app
+            .call("detect", detect_params(&sources, &json!({}), &json!([])))
+            .await?;
+        assert_eq!(error_kind(&response), Some("toolMissing"), "{response}");
+        assert_valid("toolMissingData", &at(&response, "/error/data"))?;
+        assert_eq!(sign_in_dirs(state.path())?, Vec::<String>::new());
+    }
+    let nothing = json!([{"kind": "values", "from": "earlier", "values": {}}]);
+    let detected = app
+        .result("detect", detect_params(&nothing, &json!({}), &json!([])))
+        .await?;
+    assert_eq!(detected, json!({"found": false}));
+    Ok(())
+}
+
 /// Each method's `unavailable` in `configure`'s answer, or null.
 async fn unavailable(az: InstalledAz, state: &Path) -> Result<Vec<Value>, Box<dyn Error>> {
     let mut app = App::start(AzurePlugin::new(host([]), az))?;
