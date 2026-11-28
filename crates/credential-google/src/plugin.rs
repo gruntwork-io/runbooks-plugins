@@ -708,8 +708,9 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
             return Err(invalid_params(problems.join("; ")));
         }
 
-        // A credential that fails is skipped for the next source, as the app
-        // did; one that lacks a required scope stops the search.
+        // A credential that fails, or lacks a required scope, is skipped for
+        // the next source. One that lacks a scope says more than a refusal.
+        let mut unmet = None;
         let mut failures: Vec<PluginError> = Vec::new();
         for lookup in lookups {
             let from = match &lookup {
@@ -729,9 +730,14 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
                         from.unwrap_or(session.method),
                     ));
                 }
-                Err(error) if error.kind() == ErrorKind::RequirementNotMet => return Err(error),
+                Err(error) if error.kind() == ErrorKind::RequirementNotMet => {
+                    unmet.get_or_insert(error);
+                }
                 Err(error) => failures.push(error),
             }
+        }
+        if let Some(unmet) = unmet {
+            return Err(unmet);
         }
         failures.first().map_or_else(
             || Ok(DetectResult::not_found()),
