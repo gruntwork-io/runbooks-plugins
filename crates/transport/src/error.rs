@@ -65,6 +65,14 @@ impl PluginError {
         }
     }
 
+    /// This error with `context`, such as the variable its credential came
+    /// from, before its message. Like the message, it never carries a secret.
+    #[must_use]
+    pub fn context(mut self, context: &str) -> Self {
+        self.message = format!("{context}: {}", self.message);
+        self
+    }
+
     /// What the app branches on.
     #[must_use]
     pub const fn kind(&self) -> ErrorKind {

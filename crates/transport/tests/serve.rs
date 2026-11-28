@@ -301,7 +301,8 @@ impl CredentialPlugin for Fake {
                 scopes: vec!["https://www.googleapis.com/auth/cloud-platform".to_owned()],
             }],
             "the credential lacks a scope",
-        )))
+        )
+        .context("GOOGLE_CREDENTIALS")))
     }
 
     fn env(&self) -> impl Future<Output = Result<EnvResult, PluginError>> + Send {
@@ -596,7 +597,7 @@ async fn invalid_params_name_the_definition_and_not_the_value() -> TestResult {
 }
 
 #[tokio::test]
-async fn an_error_keeps_its_kinds_own_fields() -> TestResult {
+async fn an_error_with_context_keeps_its_kinds_own_fields() -> TestResult {
     let mut app = App::start(Fake::default())?;
     app.configure().await?;
     let response = app
@@ -607,6 +608,10 @@ async fn an_error_keeps_its_kinds_own_fields() -> TestResult {
         )
         .await?;
     assert_error(&response, &json!(7), -32000, "requirementNotMet");
+    assert_eq!(
+        at(&response, "/error/message"),
+        "GOOGLE_CREDENTIALS: the credential lacks a scope"
+    );
     assert_valid(
         "credential.schema.json#/$defs/requirementNotMetData",
         &at(&response, "/error/data"),
