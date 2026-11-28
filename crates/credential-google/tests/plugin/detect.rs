@@ -2,8 +2,9 @@ use runbooks_credential_google::{OAuthError, TokenRequest};
 use serde_json::{Value, json};
 
 use crate::support::{
-    App, BARE_TOKEN, CLOUD_PLATFORM, SA_EMAIL, TestResult, USER_ADC, USER_CLIENT_SECRET,
-    USER_EMAIL, USER_REFRESH_TOKEN, at, detect, env_value, google, rsa_key, sa_key,
+    App, BARE_TOKEN, CLOUD_PLATFORM, SA_EMAIL, TestResult, USER_ACCESS_TOKEN, USER_ADC,
+    USER_CLIENT_SECRET, USER_EMAIL, USER_REFRESH_TOKEN, at, detect, env_value, google, rsa_key,
+    sa_key,
 };
 
 #[tokio::test]
@@ -243,6 +244,50 @@ async fn a_user_credential_missing_a_required_scope_is_passed_over() -> TestResu
     });
     let found = app.ok("detect", "detectResult", params).await?;
     assert_eq!(at(&found, "/identity/kind"), "serviceAccount");
+    Ok(())
+}
+
+/// A source can hold several credentials. Each is tried in precedence
+/// order, going past one that fails or lacks a scope. With none found, the
+/// first that lacked a scope is the answer.
+#[tokio::test]
+async fn each_credential_a_source_holds_is_tried_in_turn() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let email = "https://www.googleapis.com/auth/userinfo.email";
+    let admin = "https://www.googleapis.com/auth/admin.directory.user";
+    let missing = dir.path().join("missing.json");
+    let env = [
+        (
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            missing.to_str().ok_or("not UTF-8")?,
+        ),
+        ("GOOGLE_OAUTH_ACCESS_TOKEN", BARE_TOKEN),
+        ("CLOUDSDK_AUTH_ACCESS_TOKEN", USER_ACCESS_TOKEN),
+    ];
+    let mut app = App::start(&env, &google())?;
+    app.configure(dir.path()).await?;
+    let params = |scopes: &[&str]| {
+        json!({
+            "sources": [{"kind": "env"}],
+            "pins": {},
+            "requirements": [{"kind": "scopes", "scopes": scopes}],
+        })
+    };
+
+    app.ok("detect", "detectResult", params(&[email])).await?;
+    let env = app.ok("env", "envResult", json!({})).await?;
+    assert_eq!(
+        env_value(&env, "GOOGLE_OAUTH_ACCESS_TOKEN").map(|v| v.0),
+        Some(USER_ACCESS_TOKEN)
+    );
+
+    let error = app
+        .error("detect", params(&[email, admin]), "requirementNotMet")
+        .await?;
+    assert_eq!(
+        at(&error, "/data/unmet"),
+        json!([{"kind": "scopes", "scopes": [email, admin]}])
+    );
     Ok(())
 }
 

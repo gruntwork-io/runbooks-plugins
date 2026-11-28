@@ -350,47 +350,57 @@ impl<A: GoogleApi> GooglePlugin<A> {
             .await
     }
 
-    /// The credential a detection source names, or `None` if it has none.
-    async fn find(&self, lookup: Lookup) -> Result<Option<Candidate>, PluginError> {
+    /// Each credential a detection source holds, in the order to try them,
+    /// or why one can't be read.
+    async fn find(&self, lookup: Lookup) -> Vec<Result<Candidate, PluginError>> {
         match lookup {
             Lookup::Vars {
                 vars, prefix, name, ..
             } => match sources::find(&vars, &prefix) {
-                Ok(None) => Ok(None),
-                Ok(Some(found)) => candidate_from_vars(found, name).await.map(Some),
-                Err(var) => Err(invalid_params(format!(
+                Ok(found) => {
+                    let mut candidates = Vec::with_capacity(found.len());
+                    for found in found {
+                        candidates.push(candidate_from_vars(found, name).await);
+                    }
+                    candidates
+                }
+                Err(var) => vec![Err(invalid_params(format!(
                     "{var} must be {CONFIGURATION_NAME_RULE}."
-                ))),
+                )))],
             },
-            Lookup::Adc => {
-                let Some(root) = Root::resolve(&self.host.env) else {
-                    return Ok(None);
-                };
-                Ok(root.adc().await?.map(|document| Candidate {
-                    credential: Credential::Document(document),
-                    method: ADC.to_owned(),
-                    project: None,
-                    region: None,
-                    zone: None,
-                    configuration: None,
-                }))
-            }
-            // A configuration without Application Default Credentials has
-            // nothing to sign in with, however complete it looks.
-            Lookup::Gcloud => {
-                let Some(root) = Root::resolve(&self.host.env) else {
-                    return Ok(None);
-                };
-                let name = active_configuration_name(&root, &self.host.env).await?;
-                let Some(configuration) = read_configuration(&root, &name).await? else {
-                    return Ok(None);
-                };
-                Ok(root
-                    .adc()
-                    .await?
-                    .map(|document| gcloud_candidate(document, configuration)))
-            }
+            Lookup::Adc => self.find_adc().await.transpose().into_iter().collect(),
+            Lookup::Gcloud => self.find_gcloud().await.transpose().into_iter().collect(),
         }
+    }
+
+    async fn find_adc(&self) -> Result<Option<Candidate>, PluginError> {
+        let Some(root) = Root::resolve(&self.host.env) else {
+            return Ok(None);
+        };
+        Ok(root.adc().await?.map(|document| Candidate {
+            credential: Credential::Document(document),
+            method: ADC.to_owned(),
+            project: None,
+            region: None,
+            zone: None,
+            configuration: None,
+        }))
+    }
+
+    /// A configuration without Application Default Credentials has nothing
+    /// to sign in with, however complete it looks.
+    async fn find_gcloud(&self) -> Result<Option<Candidate>, PluginError> {
+        let Some(root) = Root::resolve(&self.host.env) else {
+            return Ok(None);
+        };
+        let name = active_configuration_name(&root, &self.host.env).await?;
+        let Some(configuration) = read_configuration(&root, &name).await? else {
+            return Ok(None);
+        };
+        Ok(root
+            .adc()
+            .await?
+            .map(|document| gcloud_candidate(document, configuration)))
     }
 }
 
@@ -450,6 +460,47 @@ async fn candidate_from_vars(found: FoundVars, source: &str) -> Result<Candidate
         zone: found.zone,
         configuration: found.configuration,
     })
+}
+
+/// `session`, found in the block `from` names, or else in its own method.
+fn found(session: Session, from: Option<String>) -> DetectResult {
+    let identity = session.identity();
+    DetectResult::found(identity, from.unwrap_or(session.method))
+}
+
+/// Why detection found nothing: the first credential that lacked a
+/// required scope, since it names what's missing, else every failure.
+#[derive(Default)]
+struct Refusals {
+    unmet: Option<PluginError>,
+    failures: Vec<PluginError>,
+}
+
+impl Refusals {
+    fn add(&mut self, error: PluginError) {
+        if error.kind() != ErrorKind::RequirementNotMet {
+            self.failures.push(error);
+        } else if self.unmet.is_none() {
+            self.unmet = Some(error);
+        }
+    }
+
+    fn answer(self) -> Result<DetectResult, PluginError> {
+        if let Some(unmet) = self.unmet {
+            return Err(unmet);
+        }
+        let Some(first) = self.failures.first() else {
+            return Ok(DetectResult::not_found());
+        };
+        let messages: Vec<&str> = self.failures.iter().map(PluginError::message).collect();
+        Err(PluginError::new(
+            first.kind(),
+            format!(
+                "Credentials were found but can't be used: {}",
+                messages.join("; ")
+            ),
+        ))
+    }
 }
 
 /// A method's fields, refused if any is unknown. An empty field is absent.
@@ -709,49 +760,25 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
         }
 
         // A credential that fails, or lacks a required scope, is skipped for
-        // the next source. One that lacks a scope says more than a refusal.
-        let mut unmet = None;
-        let mut failures: Vec<PluginError> = Vec::new();
+        // the next.
+        let mut refusals = Refusals::default();
         for lookup in lookups {
             let from = match &lookup {
                 Lookup::Vars { from, .. } => from.clone(),
                 Lookup::Adc | Lookup::Gcloud => None,
             };
-            let proved = match self.find(lookup).await {
-                Ok(None) => continue,
-                Ok(Some(candidate)) => self.sign_in_with(candidate, &constraints).await,
-                Err(error) => Err(error),
-            };
-            match proved {
-                Ok(session) => {
-                    let identity = session.identity();
-                    return Ok(DetectResult::found(
-                        identity,
-                        from.unwrap_or(session.method),
-                    ));
+            for candidate in self.find(lookup).await {
+                let proved = match candidate {
+                    Ok(candidate) => self.sign_in_with(candidate, &constraints).await,
+                    Err(error) => Err(error),
+                };
+                match proved {
+                    Ok(session) => return Ok(found(session, from)),
+                    Err(error) => refusals.add(error),
                 }
-                Err(error) if error.kind() == ErrorKind::RequirementNotMet => {
-                    unmet.get_or_insert(error);
-                }
-                Err(error) => failures.push(error),
             }
         }
-        if let Some(unmet) = unmet {
-            return Err(unmet);
-        }
-        failures.first().map_or_else(
-            || Ok(DetectResult::not_found()),
-            |first| {
-                let messages: Vec<&str> = failures.iter().map(PluginError::message).collect();
-                Err(PluginError::new(
-                    first.kind(),
-                    format!(
-                        "Credentials were found but can't be used: {}",
-                        messages.join("; ")
-                    ),
-                ))
-            },
-        )
+        refusals.answer()
     }
 
     async fn sign_in(
