@@ -288,6 +288,12 @@ async fn each_credential_a_source_holds_is_tried_in_turn() -> TestResult {
         at(&error, "/data/unmet"),
         json!([{"kind": "scopes", "scopes": [email, admin]}])
     );
+    assert!(
+        at(&error, "/message")
+            .as_str()
+            .is_some_and(|message| message.starts_with("GOOGLE_OAUTH_ACCESS_TOKEN: ")),
+        "{error}"
+    );
     Ok(())
 }
 
