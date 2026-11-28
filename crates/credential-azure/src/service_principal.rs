@@ -64,7 +64,7 @@ pub struct ServicePrincipal {
 }
 
 /// A service principal read from variables, and the subscription they name.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Found {
     /// The service principal.
     pub principal: ServicePrincipal,
@@ -102,11 +102,14 @@ pub fn is_prefix(prefix: &str) -> bool {
         && bytes.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
-/// Each family whose variables hold a client id, a tenant, and a secret or
-/// a PEM certificate at an absolute path: `ARM_`, then `AZURE_`. `get`
-/// reads one variable; `prefix` goes before every name.
+/// Each whole service principal: `ARM_`'s, then `AZURE_`'s unless it
+/// repeats `ARM_`'s.
+///
+/// A whole one has a client id, a tenant, and a secret or a PEM certificate
+/// at an absolute path. `get` reads one variable; `prefix` goes before
+/// every name.
 pub fn from_vars(prefix: &str, get: impl Fn(&str) -> Option<String>) -> Vec<Found> {
-    FAMILIES
+    let mut found: Vec<Found> = FAMILIES
         .iter()
         .filter_map(|family| {
             let var = |name: &str| {
@@ -131,7 +134,9 @@ pub fn from_vars(prefix: &str, get: impl Fn(&str) -> Option<String>) -> Vec<Foun
                 subscription: var("SUBSCRIPTION_ID").map(|id| id.trim().to_owned()),
             })
         })
-        .collect()
+        .collect();
+    found.dedup();
+    found
 }
 
 #[cfg(test)]
@@ -178,6 +183,19 @@ mod tests {
             Credential::Secret(Secret::new("azure-secret".to_owned()))
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_family_that_repeats_the_one_before_is_left_out() {
+        let env = vars(&[
+            ("ARM_CLIENT_ID", CLIENT),
+            ("ARM_TENANT_ID", TENANT),
+            ("ARM_CLIENT_SECRET", "s"),
+            ("AZURE_CLIENT_ID", CLIENT),
+            ("AZURE_TENANT_ID", TENANT),
+            ("AZURE_CLIENT_SECRET", "s"),
+        ]);
+        assert_eq!(from_vars("", |name| env.get(name).cloned()).len(), 1);
     }
 
     #[test]
