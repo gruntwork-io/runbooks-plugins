@@ -601,7 +601,8 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
         }
         problems.check("detect")?;
 
-        let mut first_error = None;
+        // A login that lacks a requirement says more than a refusal does.
+        let (mut first_unmet, mut first_error) = (None, None);
         for source in &params.sources {
             let (found, name) = match source {
                 Source::Named { .. } => (
@@ -625,13 +626,17 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
                     return Ok(DetectResult::found(identity, name));
                 }
                 Ok(None) => {}
-                Err(error) if error.kind() == ErrorKind::RequirementNotMet => return Err(error),
+                Err(error) if error.kind() == ErrorKind::RequirementNotMet => {
+                    first_unmet.get_or_insert(error);
+                }
                 Err(error) => {
                     first_error.get_or_insert(error);
                 }
             }
         }
-        first_error.map_or_else(|| Ok(DetectResult::not_found()), Err)
+        first_unmet
+            .or(first_error)
+            .map_or_else(|| Ok(DetectResult::not_found()), Err)
     }
 
     async fn sign_in(
