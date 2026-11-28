@@ -298,10 +298,10 @@ async fn detect_reads_a_service_principal_from_the_prefixed_environment() -> Tes
     Ok(())
 }
 
-/// A source that fails is passed over for the next, but one that lacks a
-/// required role ends detection, though a later source holds it.
+/// A source that fails, or that lacks a required role, is passed over for
+/// the next. With none found, a missing role is the answer over a refusal.
 #[tokio::test]
-async fn detect_passes_over_a_failed_source_but_stops_at_a_missing_role() -> TestResult {
+async fn detect_passes_over_a_failed_source_and_a_missing_role() -> TestResult {
     let mut world = World::two_tenants()?;
     world.grant(&format!("/subscriptions/{DEV}"), "Owner");
     world.login_error = Some(PluginError::new(ErrorKind::AccessDenied, "refused"));
@@ -324,14 +324,14 @@ async fn detect_passes_over_a_failed_source_but_stops_at_a_missing_role() -> Tes
     }});
     let owner = json!([{"kind": "roles", "roles": [{"role": "owner"}]}]);
 
-    let sources = json!([refused, copy("dev", DEV)]);
+    let sources = json!([refused, copy("prod", PROD), copy("dev", DEV)]);
     let found = fixture
         .app
         .result("detect", detect_params(&sources, &json!({}), &owner))
         .await?;
     assert_eq!(at(&found, "/source"), "dev", "{found}");
 
-    let sources = json!([copy("prod", PROD), copy("dev", DEV)]);
+    let sources = json!([refused, copy("prod", PROD)]);
     let response = fixture
         .app
         .call("detect", detect_params(&sources, &json!({}), &owner))
