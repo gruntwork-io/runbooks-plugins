@@ -2,6 +2,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::future::{self, Future};
 use std::io;
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use runbooks_plugin_protocol::credential::EnvValueKind::{Plain, Sensitive};
@@ -18,6 +19,7 @@ use tokio::fs;
 use tokio::io::AsyncReadExt;
 
 use crate::aws::{Aws, AwsCredentials, Network, NetworkError, SsoAccount, read_profiles};
+use crate::credential::{Credential, WebIdentity};
 use crate::detect::{
     AWS_ACCESS_KEY_ID, AWS_CREDENTIAL_EXPIRATION, AWS_REGION, AWS_SECRET_ACCESS_KEY,
     AWS_SESSION_TOKEN, Environment, parse_sources,
@@ -58,6 +60,9 @@ pub type Connect<A> = Box<dyn Fn(&Network) -> Result<A, NetworkError> + Send + S
 
 /// The largest `caBundleFile` read.
 const MAX_CA_BUNDLE_BYTES: usize = 1024 * 1024;
+
+/// The longest `WebIdentityToken` STS takes.
+const MAX_WEB_IDENTITY_TOKEN_BYTES: usize = 20_000;
 
 /// The AWS credential plugin for one block. It holds at most one credential:
 /// the last one `detect` found or a sign-in produced.
@@ -360,7 +365,25 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
     ) -> Result<Ready, PluginError> {
         let configured = self.configured()?;
         let home = region.partition_home();
-        let mut credentials = plan.base;
+        let mut credentials = match plan.base {
+            Credential::Keys(keys) => keys,
+            Credential::WebIdentity(web) => {
+                let request = web.request(read_web_identity_token(&web).await?);
+                configured
+                    .aws
+                    .assume_role_with_web_identity(&request, &home)
+                    .await
+                    .map_err(|e| {
+                        error::aws(
+                            &e,
+                            &format!(
+                                "assuming role {} with a web identity token in {home}",
+                                request.role_arn
+                            ),
+                        )
+                    })?
+            }
+        };
         for role in &plan.roles {
             credentials = configured
                 .aws
@@ -534,10 +557,45 @@ fn not_signed_in() -> PluginError {
     )
 }
 
-/// The `caBundleFile`'s bytes, up to [`MAX_CA_BUNDLE_BYTES`]. Missing,
-/// unreadable and larger files are refused, by their path.
+/// The `caBundleFile`'s bytes, up to [`MAX_CA_BUNDLE_BYTES`].
 async fn read_ca_bundle(path: &str) -> Result<Vec<u8>, PluginError> {
-    let refused = |why: &str| invalid_params(&format!("caBundleFile {path} {why}"));
+    read_bounded(Path::new(path), MAX_CA_BUNDLE_BYTES, |why| {
+        invalid_params(&format!("caBundleFile {path} {why}"))
+    })
+    .await
+}
+
+/// The OIDC token in a web identity's file, without the whitespace around
+/// it. The plugin's working directory is not the person's, so a relative
+/// path is refused.
+async fn read_web_identity_token(web: &WebIdentity) -> Result<Secret, PluginError> {
+    let refused = |why: &str| {
+        invalid_params(&format!(
+            "{} {} {why}",
+            web.setting(),
+            web.token_file().display()
+        ))
+    };
+    if !web.token_file().is_absolute() {
+        return Err(refused("is not an absolute path: give its full path"));
+    }
+    let bytes = read_bounded(web.token_file(), MAX_WEB_IDENTITY_TOKEN_BYTES, &refused).await?;
+    let token = std::str::from_utf8(&bytes)
+        .map_err(|_not_utf8| refused("is not UTF-8"))?
+        .trim();
+    if token.is_empty() {
+        return Err(refused("is empty"));
+    }
+    Ok(Secret::new(token))
+}
+
+/// The file's bytes, up to `limit`. A missing, unreadable or larger file is
+/// `refused` with why.
+async fn read_bounded(
+    path: &Path,
+    limit: usize,
+    refused: impl Fn(&str) -> PluginError + Send + Sync,
+) -> Result<Vec<u8>, PluginError> {
     let unreadable = |error: io::Error| refused(&format!("could not be read: {}", error.kind()));
     let file = fs::File::open(path).await.map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
@@ -546,18 +604,13 @@ async fn read_ca_bundle(path: &str) -> Result<Vec<u8>, PluginError> {
             unreadable(error)
         }
     })?;
-    let limit = u64::try_from(MAX_CA_BUNDLE_BYTES)
-        .unwrap_or(u64::MAX)
-        .saturating_add(1);
     let mut bytes = Vec::new();
-    file.take(limit)
+    file.take(u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1))
         .read_to_end(&mut bytes)
         .await
         .map_err(unreadable)?;
-    if bytes.len() > MAX_CA_BUNDLE_BYTES {
-        return Err(refused(&format!(
-            "is larger than {MAX_CA_BUNDLE_BYTES} bytes"
-        )));
+    if bytes.len() > limit {
+        return Err(refused(&format!("is larger than {limit} bytes")));
     }
     Ok(bytes)
 }

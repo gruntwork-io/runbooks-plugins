@@ -17,9 +17,9 @@ use std::time::Duration;
 
 use jsonschema::{Draft, Registry, Validator};
 use runbooks_credential_aws::{
-    AccountId, AssumeRole, Aws, AwsCredentials, AwsError, AwsErrorKind, AwsPlugin, CallerIdentity,
-    Clock, Connect, DeviceAuthorization, Environment, Network, Region, SdkAws, Secret, Service,
-    SsoAccount, SsoToken, TokenPoll,
+    AccountId, AssumeRole, AssumeRoleWithWebIdentity, Aws, AwsCredentials, AwsError, AwsErrorKind,
+    AwsPlugin, CallerIdentity, Clock, Connect, DeviceAuthorization, Environment, Network, Region,
+    SdkAws, Secret, Service, SsoAccount, SsoToken, TokenPoll,
 };
 use runbooks_plugin_protocol::PROTOCOL_VERSION;
 use runbooks_plugin_protocol::credential::{DetectParams, ErrorKind};
@@ -376,6 +376,32 @@ impl Aws for FakeAws {
                     Service::Sts,
                     AwsErrorKind::Refused,
                     "AccessDenied: not authorized to perform sts:AssumeRole",
+                ))
+            }),
+        )
+    }
+
+    /// Answers from the same queue `assumes` fills for the role.
+    fn assume_role_with_web_identity(
+        &self,
+        request: &AssumeRoleWithWebIdentity,
+        region: &Region,
+    ) -> impl Future<Output = Result<AwsCredentials, AwsError>> + Send {
+        let duration = request.duration.map_or_else(String::new, |duration| {
+            format!(" for {}s", duration.as_secs())
+        });
+        self.record(format!(
+            "assume {} as {} with token {} in {region}{duration}",
+            request.role_arn,
+            request.session_name,
+            request.token.expose()
+        ));
+        future::ready(
+            next_answer(lock(&self.assumed).get_mut(&request.role_arn)).unwrap_or_else(|| {
+                Err(AwsError::new(
+                    Service::Sts,
+                    AwsErrorKind::Refused,
+                    "InvalidIdentityToken: the token is not valid",
                 ))
             }),
         )

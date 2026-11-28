@@ -39,6 +39,7 @@ pub(crate) struct ProfileSettings {
     pub role_arn: Option<String>,
     pub source_profile: Option<String>,
     pub credential_source: Option<String>,
+    pub web_identity_token_file: Option<String>,
     pub role_session_name: Option<String>,
     pub external_id: Option<String>,
     pub duration_seconds: Option<String>,
@@ -50,12 +51,8 @@ pub(crate) struct ProfileSettings {
 }
 
 /// Settings that get keys in ways the plugin does not: a command it would
-/// run, a web identity token, `aws login`.
-const UNSUPPORTED: [&str; 3] = [
-    "credential_process",
-    "web_identity_token_file",
-    "login_session",
-];
+/// run, `aws login`.
+const UNSUPPORTED: [&str; 2] = ["credential_process", "login_session"];
 
 /// Every profile, by name. Prints only the names.
 #[derive(Clone, Default)]
@@ -91,6 +88,7 @@ impl Profiles {
                     role_arn: get("role_arn"),
                     source_profile: get("source_profile"),
                     credential_source: get("credential_source"),
+                    web_identity_token_file: get("web_identity_token_file"),
                     role_session_name: get("role_session_name"),
                     external_id: get("external_id"),
                     duration_seconds: get("duration_seconds"),

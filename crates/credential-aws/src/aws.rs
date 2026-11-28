@@ -56,6 +56,20 @@ pub struct AssumeRole {
     pub duration: Option<Duration>,
 }
 
+/// An STS `AssumeRoleWithWebIdentity` request: a role, and the OIDC token
+/// its trust policy accepts.
+#[derive(Clone, Debug)]
+pub struct AssumeRoleWithWebIdentity {
+    /// The ARN of the role to assume.
+    pub role_arn: String,
+    /// The session's name, which the assumed role's ARN ends with.
+    pub session_name: String,
+    /// AWS's default, an hour, when `None`.
+    pub duration: Option<Duration>,
+    /// The OIDC token.
+    pub token: Secret,
+}
+
 /// An IAM Identity Center device authorization the person has yet to approve.
 #[derive(Clone, Debug)]
 pub struct DeviceAuthorization {
@@ -124,6 +138,14 @@ pub trait Aws: Send + Sync + 'static {
         &self,
         credentials: &AwsCredentials,
         request: &AssumeRole,
+        region: &Region,
+    ) -> impl Future<Output = Result<AwsCredentials, AwsError>> + Send;
+
+    /// STS `AssumeRoleWithWebIdentity`, which is unsigned: the role's
+    /// temporary keys.
+    fn assume_role_with_web_identity(
+        &self,
+        request: &AssumeRoleWithWebIdentity,
         region: &Region,
     ) -> impl Future<Output = Result<AwsCredentials, AwsError>> + Send;
 
