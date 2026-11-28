@@ -364,12 +364,23 @@ async fn each_service_principal_a_source_holds_is_tried_in_turn() -> TestResult 
     let mut fixture = Fixture::new(world, &vars).await?;
     let role = |role: &str| json!([{"kind": "roles", "roles": [{"role": role}]}]);
     let env = json!([{"kind": "env", "prefix": "CI_"}]);
+    let outputs: serde_json::Map<String, Value> = vars
+        .iter()
+        .map(|(name, value)| (name.trim_start_matches("CI_").to_owned(), json!(value)))
+        .collect();
+    let values = json!([{"kind": "values", "from": "earlier", "values": outputs}]);
 
-    let found = fixture
-        .app
-        .result("detect", detect_params(&env, &json!({}), &role("owner")))
-        .await?;
-    assert_eq!(at(&found, "/identity/targets/subscription/id"), DEV);
+    for sources in [&env, &values] {
+        let found = fixture
+            .app
+            .result("detect", detect_params(sources, &json!({}), &role("owner")))
+            .await?;
+        assert_eq!(
+            at(&found, "/identity/targets/subscription/id"),
+            DEV,
+            "{sources}"
+        );
+    }
 
     let response = fixture
         .app
