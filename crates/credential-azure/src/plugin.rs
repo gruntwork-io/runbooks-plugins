@@ -624,6 +624,7 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
                     return Ok(DetectResult::found(identity, name));
                 }
                 Ok(None) => {}
+                Err(error) if error.kind() == ErrorKind::RequirementNotMet => return Err(error),
                 Err(error) => {
                     first_error.get_or_insert(error);
                 }

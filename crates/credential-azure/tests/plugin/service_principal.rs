@@ -299,6 +299,52 @@ async fn detect_reads_a_service_principal_from_the_prefixed_environment() -> Tes
     Ok(())
 }
 
+/// A source that fails is passed over for the next, but one that lacks a
+/// required role ends detection, though a later source holds it.
+#[tokio::test]
+async fn detect_passes_over_a_failed_source_but_stops_at_a_missing_role() -> TestResult {
+    let mut world = World::two_tenants()?;
+    world.grant(&format!("/subscriptions/{DEV}"), "Owner");
+    world.login_error = Some(PluginError::new(ErrorKind::AccessDenied, "refused"));
+    let mut fixture = Fixture::new(world, &[]).await?;
+    let earlier = tempfile::tempdir()?;
+    fs::write(earlier.path().join("azureProfile.json"), "{}")?;
+    let config = earlier.path().to_str().ok_or("not UTF-8")?;
+    let copy = |from: &str, subscription: &str| {
+        json!({"kind": "values", "from": from, "values": {
+            "AZURE_CONFIG_DIR": config,
+            "AZURE_TENANT_ID": CONTOSO,
+            "AZURE_SUBSCRIPTION_ID": subscription,
+            "AZURE_AUTH_TYPE": "device_code",
+        }})
+    };
+    let refused = json!({"kind": "values", "from": "refused", "values": {
+        "AZURE_CLIENT_ID": CLIENT,
+        "AZURE_TENANT_ID": CONTOSO,
+        "AZURE_CLIENT_SECRET": SECRET,
+    }});
+    let owner = json!([{"kind": "roles", "roles": [{"role": "owner"}]}]);
+
+    let sources = json!([refused, copy("dev", DEV)]);
+    let found = fixture
+        .app
+        .result("detect", detect_params(&sources, &json!({}), &owner))
+        .await?;
+    assert_eq!(at(&found, "/source"), "dev", "{found}");
+
+    let sources = json!([copy("prod", PROD), copy("dev", DEV)]);
+    let response = fixture
+        .app
+        .call("detect", detect_params(&sources, &json!({}), &owner))
+        .await?;
+    assert_eq!(
+        error_kind(&response),
+        Some("requirementNotMet"),
+        "{response}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn detect_reuses_an_earlier_blocks_sign_in_and_its_choice() -> TestResult {
     let mut fixture = Fixture::new(World::service_principal()?, &[]).await?;
