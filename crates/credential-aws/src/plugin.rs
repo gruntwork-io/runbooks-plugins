@@ -374,12 +374,10 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
                     .assume_role_with_web_identity(&request, &home)
                     .await
                     .map_err(|e| {
-                        error::aws(
+                        error::web_identity(
                             &e,
-                            &format!(
-                                "assuming role {} with a web identity token in {home}",
-                                request.role_arn
-                            ),
+                            &web,
+                            &format!("assuming role {} in {home}", request.role_arn),
                         )
                     })?
             }

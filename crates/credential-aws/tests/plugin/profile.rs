@@ -450,6 +450,59 @@ region = us-gov-east-1
     Ok(())
 }
 
+/// Signing in again reads the same file, so only a new token there helps.
+#[tokio::test]
+async fn an_expired_or_refused_web_identity_token_names_its_file() -> TestResult {
+    let tokens = tempfile::tempdir()?;
+    let token_file = tokens.path().join("token");
+    fs::write(&token_file, "test-oidc-token")?;
+    let config = format!(
+        "
+[profile ci]
+role_arn = {OPS_ROLE}
+web_identity_token_file = {}
+",
+        token_file.display()
+    );
+    let (_home, env) = home(&config, "", &[])?;
+    let sts = |kind, detail| Err(AwsError::new(Service::Sts, kind, detail));
+    let aws = FakeAws::default().assumes(
+        OPS_ROLE,
+        vec![
+            sts(
+                AwsErrorKind::Expired,
+                "ExpiredTokenException: Token expired",
+            ),
+            sts(
+                AwsErrorKind::Refused,
+                "IDPRejectedClaim: Incorrect token audience",
+            ),
+        ],
+    );
+    let mut app = App::start(aws, env).await?;
+    let file = token_file.display().to_string();
+    for (kind, says) in [
+        ("expired", "write a new token there, then sign in again"),
+        (
+            "accessDenied",
+            "check that the role's trust policy accepts its claims",
+        ),
+    ] {
+        let error = app
+            .fails("signIn", profile_sign_in("ci", &[])?, kind)
+            .await?;
+        let message = message(&error)?;
+        assert!(
+            message.starts_with(&format!(
+                "profile \"ci\"'s web_identity_token_file {file}: "
+            )),
+            "{error}"
+        );
+        assert!(message.contains(says), "{error}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_web_identity_profile_the_block_cannot_use_says_why_before_aws_is_called() -> TestResult {
     let tokens = tempfile::tempdir()?;
