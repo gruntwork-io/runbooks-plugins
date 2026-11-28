@@ -74,8 +74,9 @@ impl Prefix {
     }
 }
 
-/// The first credential variable set in `vars`, read with `prefix`. A project
-/// with no credential beside it authenticates nothing, so it finds nothing.
+/// Each credential variable set in `vars`, read with `prefix`, in precedence
+/// order. A project with no credential beside it authenticates nothing, so it
+/// finds nothing.
 ///
 /// # Errors
 ///
@@ -84,36 +85,39 @@ impl Prefix {
 pub(crate) fn find(
     vars: &HashMap<String, String>,
     prefix: &Prefix,
-) -> Result<Option<FoundVars>, String> {
+) -> Result<Vec<FoundVars>, String> {
     let get = |name: &str| {
         vars.get(&format!("{}{name}", prefix.0))
             .map(|value| value.trim())
             .filter(|value| !value.is_empty())
     };
     let first = |names: &[&str]| names.iter().find_map(|name| get(name)).map(str::to_owned);
-    let Some((name, value, shape)) = CREDENTIAL_VARS
+    let set: Vec<_> = CREDENTIAL_VARS
         .iter()
-        .find_map(|&(name, shape)| get(name).map(|value| (name, value, shape)))
-    else {
-        return Ok(None);
-    };
+        .filter_map(|&(name, shape)| get(name).map(|value| (name, value, shape)))
+        .collect();
+    if set.is_empty() {
+        return Ok(Vec::new());
+    }
     let configuration = get(CONFIGURATION_VAR)
         .map(|name| ConfigurationName::parse(name.to_owned()))
         .transpose()
         .map_err(|_name| format!("{}{CONFIGURATION_VAR}", prefix.0))?;
-    let credential = match shape {
-        Shape::Path => VarCredential::Path(value.to_owned()),
-        Shape::Json => VarCredential::Json(Secret::new(value)),
-        Shape::Token => VarCredential::Token(Secret::new(value)),
-    };
-    Ok(Some(FoundVars {
-        credential,
-        var: format!("{}{name}", prefix.0),
-        project: first(&PROJECT_VARS),
-        region: first(&REGION_VARS),
-        zone: first(&ZONE_VARS),
-        configuration,
-    }))
+    Ok(set
+        .into_iter()
+        .map(|(name, value, shape)| FoundVars {
+            credential: match shape {
+                Shape::Path => VarCredential::Path(value.to_owned()),
+                Shape::Json => VarCredential::Json(Secret::new(value)),
+                Shape::Token => VarCredential::Token(Secret::new(value)),
+            },
+            var: format!("{}{name}", prefix.0),
+            project: first(&PROJECT_VARS),
+            region: first(&REGION_VARS),
+            zone: first(&ZONE_VARS),
+            configuration: configuration.clone(),
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -130,7 +134,7 @@ mod tests {
     }
 
     #[test]
-    fn a_path_wins_over_inline_json_and_a_token() -> Result<(), String> {
+    fn a_path_comes_before_inline_json_and_a_token() -> Result<(), String> {
         let found = find(
             &vars(&[
                 ("GOOGLE_OAUTH_ACCESS_TOKEN", "ya29.token"),
@@ -140,12 +144,25 @@ mod tests {
                 ("GOOGLE_CLOUD_PROJECT", "second"),
             ]),
             &Prefix::default(),
-        )?
-        .ok_or("expected a credential")?;
-        assert!(
-            matches!(found.credential, VarCredential::Path(ref path) if path == "/keys/sa.json")
+        )?;
+        let order: Vec<&str> = found.iter().map(|found| found.var.as_str()).collect();
+        assert_eq!(
+            order,
+            [
+                "GOOGLE_APPLICATION_CREDENTIALS",
+                "GOOGLE_CREDENTIALS",
+                "GOOGLE_OAUTH_ACCESS_TOKEN"
+            ]
         );
-        assert_eq!(found.project.as_deref(), Some("second"));
+        let first = found.first().ok_or("expected a credential")?;
+        assert!(
+            matches!(first.credential, VarCredential::Path(ref path) if path == "/keys/sa.json")
+        );
+        assert!(
+            found
+                .iter()
+                .all(|found| found.project.as_deref() == Some("second"))
+        );
         Ok(())
     }
 
@@ -153,7 +170,7 @@ mod tests {
     fn a_project_alone_is_not_a_credential() {
         assert!(matches!(
             find(&vars(&[("GOOGLE_CLOUD_PROJECT", "p")]), &Prefix::default()),
-            Ok(None)
+            Ok(found) if found.is_empty()
         ));
     }
 
@@ -164,14 +181,17 @@ mod tests {
             ("GOOGLE_OAUTH_ACCESS_TOKEN", "unprefixed"),
             ("CI_CLOUDSDK_AUTH_ACCESS_TOKEN", "prefixed"),
         ]);
-        let found = find(&env, &prefix)?.ok_or("expected a credential")?;
+        let found = find(&env, &prefix)?;
+        let [found] = found.as_slice() else {
+            return Err(format!("expected one credential, found {found:?}"));
+        };
         assert_eq!(found.var, "CI_CLOUDSDK_AUTH_ACCESS_TOKEN");
         assert!(
             matches!(found.credential, VarCredential::Token(ref token) if token.expose() == "prefixed")
         );
         assert!(matches!(
             find(&vars(&[("GOOGLE_CREDENTIALS", "{}")]), &prefix),
-            Ok(None)
+            Ok(found) if found.is_empty()
         ));
         Ok(())
     }

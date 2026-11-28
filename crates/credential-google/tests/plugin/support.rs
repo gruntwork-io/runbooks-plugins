@@ -579,6 +579,8 @@ pub(crate) const USER_ADC: &str = r#"{"type":"authorized_user","client_id":"clie
 
 pub(crate) const CLOUD_PLATFORM: &str = "https://www.googleapis.com/auth/cloud-platform";
 pub(crate) const BARE_TOKEN: &str = "ya29.SENTINEL-BARE-TOKEN";
+/// The access token `USER_REFRESH_TOKEN` mints, with the email scope.
+pub(crate) const USER_ACCESS_TOKEN: &str = "ya29.user";
 
 /// A Google that knows the fixtures' credentials and two projects.
 pub(crate) fn google() -> Google {
@@ -596,7 +598,7 @@ pub(crate) fn google() -> Google {
         .grant(
             USER_REFRESH_TOKEN,
             Ok(Grant {
-                access_token: "ya29.user",
+                access_token: USER_ACCESS_TOKEN,
                 email: Some(USER_EMAIL),
                 scopes: &[
                     CLOUD_PLATFORM,
