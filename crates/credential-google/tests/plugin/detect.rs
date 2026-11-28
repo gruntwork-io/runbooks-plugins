@@ -198,24 +198,37 @@ async fn a_credential_that_fails_is_skipped_for_the_next_source() -> TestResult 
     Ok(())
 }
 
+/// A user credential missing a required scope is passed over for the next
+/// source. With none found, it is the answer over a refusal, naming the
+/// scope.
 #[tokio::test]
-async fn a_user_credential_missing_a_required_scope_stops_detection() -> TestResult {
+async fn a_user_credential_missing_a_required_scope_is_passed_over() -> TestResult {
     let dir = tempfile::tempdir()?;
     let admin = "https://www.googleapis.com/auth/admin.directory.user";
     let key = sa_key(&rsa_key()?);
     let env = [
         ("GOOGLE_CREDENTIALS", USER_ADC),
         ("CI_GOOGLE_CREDENTIALS", key.as_str()),
+        ("BAD_GOOGLE_CREDENTIALS", "{not json"),
     ];
     let mut app = App::start(&env, &google())?;
     app.configure(dir.path()).await?;
+    let params = |sources: Value| {
+        json!({
+            "sources": sources,
+            "pins": {},
+            "requirements": [{"kind": "scopes", "scopes": [CLOUD_PLATFORM, admin]}],
+        })
+    };
 
-    let params = json!({
-        "sources": [{"kind": "env"}, {"kind": "env", "prefix": "CI_"}],
-        "pins": {},
-        "requirements": [{"kind": "scopes", "scopes": [CLOUD_PLATFORM, admin]}],
-    });
-    let error = app.error("detect", params, "requirementNotMet").await?;
+    let sources = json!([{"kind": "env"}, {"kind": "env", "prefix": "CI_"}]);
+    let found = app.ok("detect", "detectResult", params(sources)).await?;
+    assert_eq!(at(&found, "/identity/kind"), "serviceAccount");
+
+    let sources = json!([{"kind": "env", "prefix": "BAD_"}, {"kind": "env"}]);
+    let error = app
+        .error("detect", params(sources), "requirementNotMet")
+        .await?;
     assert_eq!(
         at(&error, "/data/unmet"),
         json!([{"kind": "scopes", "scopes": [admin]}])
