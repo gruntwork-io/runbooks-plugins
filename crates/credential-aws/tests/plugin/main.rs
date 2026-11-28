@@ -6,6 +6,7 @@ mod profile;
 mod sso;
 #[path = "../support/tls.rs"]
 mod tls;
+mod web_identity;
 
 use std::collections::{HashMap, VecDeque};
 use std::error::Error;
