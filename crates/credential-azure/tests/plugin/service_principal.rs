@@ -344,6 +344,59 @@ async fn detect_passes_over_a_failed_source_and_a_missing_role() -> TestResult {
     Ok(())
 }
 
+/// A source can hold an `ARM_` and an `AZURE_` service principal. Each is
+/// tried in turn, past one that lacks a required role. With none found, the
+/// first that lacked one is the answer.
+#[tokio::test]
+async fn each_service_principal_a_source_holds_is_tried_in_turn() -> TestResult {
+    let mut world = World::service_principal()?;
+    world.grant(&format!("/subscriptions/{DEV}"), "Owner");
+    let vars = [
+        ("CI_ARM_CLIENT_ID", CLIENT),
+        ("CI_ARM_TENANT_ID", CONTOSO),
+        ("CI_ARM_CLIENT_SECRET", SECRET),
+        ("CI_ARM_SUBSCRIPTION_ID", PROD),
+        ("CI_AZURE_CLIENT_ID", CLIENT),
+        ("CI_AZURE_TENANT_ID", CONTOSO),
+        ("CI_AZURE_CLIENT_SECRET", SECRET),
+        ("CI_AZURE_SUBSCRIPTION_ID", DEV),
+    ];
+    let mut fixture = Fixture::new(world, &vars).await?;
+    let role = |role: &str| json!([{"kind": "roles", "roles": [{"role": role}]}]);
+    let env = json!([{"kind": "env", "prefix": "CI_"}]);
+    let outputs: serde_json::Map<String, Value> = vars
+        .iter()
+        .map(|(name, value)| (name.trim_start_matches("CI_").to_owned(), json!(value)))
+        .collect();
+    let values = json!([{"kind": "values", "from": "earlier", "values": outputs}]);
+
+    for sources in [&env, &values] {
+        let found = fixture
+            .app
+            .result("detect", detect_params(sources, &json!({}), &role("owner")))
+            .await?;
+        assert_eq!(
+            at(&found, "/identity/targets/subscription/id"),
+            DEV,
+            "{sources}"
+        );
+    }
+
+    let response = fixture
+        .app
+        .call(
+            "detect",
+            detect_params(&env, &json!({}), &role("contributor")),
+        )
+        .await?;
+    assert_eq!(
+        at(&response, "/error/data/unmet/0/roles/0/scope"),
+        format!("/subscriptions/{PROD}"),
+        "{response}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn detect_reuses_an_earlier_blocks_sign_in_and_its_choice() -> TestResult {
     let mut fixture = Fixture::new(World::service_principal()?, &[]).await?;

@@ -64,7 +64,7 @@ pub struct ServicePrincipal {
 }
 
 /// A service principal read from variables, and the subscription they name.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Found {
     /// The service principal.
     pub principal: ServicePrincipal,
@@ -102,33 +102,41 @@ pub fn is_prefix(prefix: &str) -> bool {
         && bytes.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
-/// The first family whose variables hold a client id, a tenant, and a
-/// secret or a PEM certificate at an absolute path. `get` reads one
-/// variable; `prefix` goes before every name.
-pub fn from_vars(prefix: &str, get: impl Fn(&str) -> Option<String>) -> Option<Found> {
-    FAMILIES.iter().find_map(|family| {
-        let var = |name: &str| {
-            get(&format!("{prefix}{family}{name}")).filter(|value| !value.trim().is_empty())
-        };
-        let client_id = ClientId::parse(var("CLIENT_ID")?.trim())?;
-        let tenant = TenantRef::parse(&var("TENANT_ID")?)?;
-        let certificate = var("CLIENT_CERTIFICATE_PATH").map(PathBuf::from);
-        let credential = match (var("CLIENT_SECRET"), certificate) {
-            (Some(secret), _) => Credential::Secret(Secret::new(secret)),
-            (None, Some(path)) if path.is_absolute() && !is_pkcs12(&path) => {
-                Credential::Certificate(path)
-            }
-            (None, Some(_) | None) => return None,
-        };
-        Some(Found {
-            principal: ServicePrincipal {
-                client_id,
-                tenant,
-                credential,
-            },
-            subscription: var("SUBSCRIPTION_ID").map(|id| id.trim().to_owned()),
+/// Each whole service principal: `ARM_`'s, then `AZURE_`'s unless it
+/// repeats `ARM_`'s.
+///
+/// A whole one has a client id, a tenant, and a secret or a PEM certificate
+/// at an absolute path. `get` reads one variable; `prefix` goes before
+/// every name.
+pub fn from_vars(prefix: &str, get: impl Fn(&str) -> Option<String>) -> Vec<Found> {
+    let mut found: Vec<Found> = FAMILIES
+        .iter()
+        .filter_map(|family| {
+            let var = |name: &str| {
+                get(&format!("{prefix}{family}{name}")).filter(|value| !value.trim().is_empty())
+            };
+            let client_id = ClientId::parse(var("CLIENT_ID")?.trim())?;
+            let tenant = TenantRef::parse(&var("TENANT_ID")?)?;
+            let certificate = var("CLIENT_CERTIFICATE_PATH").map(PathBuf::from);
+            let credential = match (var("CLIENT_SECRET"), certificate) {
+                (Some(secret), _) => Credential::Secret(Secret::new(secret)),
+                (None, Some(path)) if path.is_absolute() && !is_pkcs12(&path) => {
+                    Credential::Certificate(path)
+                }
+                (None, Some(_) | None) => return None,
+            };
+            Some(Found {
+                principal: ServicePrincipal {
+                    client_id,
+                    tenant,
+                    credential,
+                },
+                subscription: var("SUBSCRIPTION_ID").map(|id| id.trim().to_owned()),
+            })
         })
-    })
+        .collect();
+    found.dedup();
+    found
 }
 
 #[cfg(test)]
@@ -161,14 +169,33 @@ mod tests {
             ("ARM_CLIENT_SECRET", "unprefixed"),
         ]);
         let found = from_vars("CI_", |name| env.get(name).cloned());
-        let found = found.ok_or("CI_ARM_ is complete, yet nothing was found")?;
+        let [arm, azure] = found.as_slice() else {
+            return Err(format!("both CI_ families are complete, yet found {found:?}").into());
+        };
         assert_eq!(
-            found.principal.credential,
+            arm.principal.credential,
             Credential::Secret(Secret::new("arm-secret".to_owned()))
         );
-        assert_eq!(found.principal.tenant.as_str(), "contoso.onmicrosoft.com");
-        assert_eq!(found.subscription.as_deref(), Some("Prod"));
+        assert_eq!(arm.principal.tenant.as_str(), "contoso.onmicrosoft.com");
+        assert_eq!(arm.subscription.as_deref(), Some("Prod"));
+        assert_eq!(
+            azure.principal.credential,
+            Credential::Secret(Secret::new("azure-secret".to_owned()))
+        );
         Ok(())
+    }
+
+    #[test]
+    fn a_family_that_repeats_the_one_before_is_left_out() {
+        let env = vars(&[
+            ("ARM_CLIENT_ID", CLIENT),
+            ("ARM_TENANT_ID", TENANT),
+            ("ARM_CLIENT_SECRET", "s"),
+            ("AZURE_CLIENT_ID", CLIENT),
+            ("AZURE_TENANT_ID", TENANT),
+            ("AZURE_CLIENT_SECRET", "s"),
+        ]);
+        assert_eq!(from_vars("", |name| env.get(name).cloned()).len(), 1);
     }
 
     #[test]
@@ -187,10 +214,11 @@ mod tests {
             ("AZURE_CLIENT_CERTIFICATE_PATH", pem),
         ]);
         let found = from_vars("", |name| env.get(name).cloned());
-        assert_eq!(
-            found.map(|found| found.principal.credential),
-            Some(Credential::Certificate(pem.into()))
-        );
+        let credentials: Vec<_> = found
+            .into_iter()
+            .map(|found| found.principal.credential)
+            .collect();
+        assert_eq!(credentials, [Credential::Certificate(pem.into())]);
         for missing in [
             vars(&[("ARM_CLIENT_ID", CLIENT), ("ARM_TENANT_ID", TENANT)]),
             vars(&[
@@ -210,7 +238,7 @@ mod tests {
             ]),
         ] {
             assert!(
-                from_vars("", |name| missing.get(name).cloned()).is_none(),
+                from_vars("", |name| missing.get(name).cloned()).is_empty(),
                 "{:?}",
                 missing.keys()
             );

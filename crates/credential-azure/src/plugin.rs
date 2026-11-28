@@ -228,25 +228,28 @@ impl<C: Connect> AzurePlugin<C> {
         .await
     }
 
-    /// The `env` source: a service principal in the variables whose names
-    /// start with `prefix`, if they hold a whole one.
+    /// The `env` source: each whole service principal in the variables
+    /// whose names start with `prefix`, tried in turn.
     async fn detect_env(
         &self,
         configured: &Configured<C::Az>,
         prefix: Option<&str>,
         constraints: &Constraints,
-    ) -> Result<Option<Session>, PluginError> {
+        refusals: &mut Refusals,
+    ) -> Option<Session> {
         let get = |name: &str| {
             self.host
                 .var(name)
                 .and_then(|value| value.to_str())
                 .map(str::to_owned)
         };
-        let Some(found) = service_principal::from_vars(prefix.unwrap_or_default(), get) else {
-            return Ok(None);
-        };
-        self.detect_service_principal(configured, found, constraints)
-            .await
+        for found in service_principal::from_vars(prefix.unwrap_or_default(), get) {
+            let session = self.detect_service_principal(configured, found, constraints);
+            if let Some(session) = refusals.keep(session.await) {
+                return Some(session);
+            }
+        }
+        None
     }
 
     /// A service principal from the environment or an earlier block, signed
@@ -275,28 +278,34 @@ impl<C: Connect> AzurePlugin<C> {
         unusable_is_none(session, &[])
     }
 
-    /// What an earlier block's outputs hold: a service principal, or else
-    /// the `az` login in its `AZURE_CONFIG_DIR`, with its choice of tenant
-    /// and subscription where the block pins none.
+    /// What an earlier block's outputs hold: each service principal, tried
+    /// in turn, or else the `az` login in its `AZURE_CONFIG_DIR`, with its
+    /// choice of tenant and subscription where the block pins none.
     async fn detect_values(
         &self,
         configured: &Configured<C::Az>,
         values: &HashMap<String, String>,
         constraints: &Constraints,
-    ) -> Result<Option<Session>, PluginError> {
+        refusals: &mut Refusals,
+    ) -> Option<Session> {
         let get = |name: &str| values.get(name).cloned();
-        if let Some(found) = service_principal::from_vars("", get) {
-            return self
-                .detect_service_principal(configured, found, constraints)
-                .await;
+        let principals = service_principal::from_vars("", get);
+        // A service principal's outputs carry its own directory too: the
+        // same login, so a secret az refuses isn't retried from there.
+        let holds_principal = !principals.is_empty();
+        for found in principals {
+            let session = self.detect_service_principal(configured, found, constraints);
+            if let Some(session) = refusals.keep(session.await) {
+                return Some(session);
+            }
         }
-        let Some(from) = values
+        if holds_principal {
+            return None;
+        }
+        let from = values
             .get("AZURE_CONFIG_DIR")
             .map(PathBuf::from)
-            .filter(|dir| dir.is_absolute())
-        else {
-            return Ok(None);
-        };
+            .filter(|dir| dir.is_absolute())?;
         let mut constraints = constraints.clone();
         let tenant = values
             .get("AZURE_TENANT_ID")
@@ -313,15 +322,15 @@ impl<C: Connect> AzurePlugin<C> {
             .filter(|method| *method != SignInMethod::ServicePrincipal)
             .unwrap_or(SignInMethod::Cli);
         let extensions = values.get("AZURE_EXTENSION_DIR").map(PathBuf::from);
-        self.detect_copy(
+        let session = self.detect_copy(
             configured,
             method,
             &from,
             extensions.as_deref(),
             Listing::Saved,
             &constraints,
-        )
-        .await
+        );
+        refusals.keep(session.await)
     }
 
     /// Signs `principal` in to a new directory: `az` with its secret or
@@ -371,6 +380,37 @@ async fn keep_or_remove(
         state.remove(&dir.config).await?;
     }
     session
+}
+
+/// Why detection found nothing: the first login that lacked a requirement,
+/// since it names what's missing, else the first refusal.
+#[derive(Default)]
+struct Refusals {
+    unmet: Option<PluginError>,
+    refused: Option<PluginError>,
+}
+
+impl Refusals {
+    /// The session `attempt` found, or `None` with its error kept.
+    fn keep(&mut self, attempt: Result<Option<Session>, PluginError>) -> Option<Session> {
+        let error = match attempt {
+            Ok(session) => return session,
+            Err(error) => error,
+        };
+        let first = if error.kind() == ErrorKind::RequirementNotMet {
+            &mut self.unmet
+        } else {
+            &mut self.refused
+        };
+        first.get_or_insert(error);
+        None
+    }
+
+    fn answer(self) -> Result<DetectResult, PluginError> {
+        self.unmet
+            .or(self.refused)
+            .map_or_else(|| Ok(DetectResult::not_found()), Err)
+    }
 }
 
 /// A detected credential the block cannot use as it is is not found: one
@@ -601,42 +641,31 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
         }
         problems.check("detect")?;
 
-        // A login that lacks a requirement says more than a refusal does.
-        let (mut first_unmet, mut first_error) = (None, None);
+        let mut refusals = Refusals::default();
         for source in &params.sources {
             let (found, name) = match source {
                 Source::Named { .. } => (
-                    self.detect_local(configured, &constraints).await,
+                    refusals.keep(self.detect_local(configured, &constraints).await),
                     CLI_SOURCE,
                 ),
                 Source::Env { prefix } => (
-                    self.detect_env(configured, prefix.as_deref(), &constraints)
+                    self.detect_env(configured, prefix.as_deref(), &constraints, &mut refusals)
                         .await,
                     ENV_SOURCE,
                 ),
                 Source::Values { values, from } => (
-                    self.detect_values(configured, values, &constraints).await,
+                    self.detect_values(configured, values, &constraints, &mut refusals)
+                        .await,
                     from.as_str(),
                 ),
             };
-            match found {
-                Ok(Some(session)) => {
-                    let identity = session.identity();
-                    self.install(&configured.state, session).await?;
-                    return Ok(DetectResult::found(identity, name));
-                }
-                Ok(None) => {}
-                Err(error) if error.kind() == ErrorKind::RequirementNotMet => {
-                    first_unmet.get_or_insert(error);
-                }
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                }
+            if let Some(session) = found {
+                let identity = session.identity();
+                self.install(&configured.state, session).await?;
+                return Ok(DetectResult::found(identity, name));
             }
         }
-        first_unmet
-            .or(first_error)
-            .map_or_else(|| Ok(DetectResult::not_found()), Err)
+        refusals.answer()
     }
 
     async fn sign_in(
