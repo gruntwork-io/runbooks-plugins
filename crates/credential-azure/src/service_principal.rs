@@ -70,6 +70,8 @@ pub struct Found {
     pub principal: ServicePrincipal,
     /// The subscription the variables name, trimmed: an id or a name.
     pub subscription: Option<String>,
+    /// The family it was read from, with its prefix, as `CI_ARM_*`.
+    pub variables: String,
 }
 
 /// The variable families, in the order they are read: `azurerm`'s, then
@@ -132,10 +134,13 @@ pub fn from_vars(prefix: &str, get: impl Fn(&str) -> Option<String>) -> Vec<Foun
                     credential,
                 },
                 subscription: var("SUBSCRIPTION_ID").map(|id| id.trim().to_owned()),
+                variables: format!("{prefix}{family}*"),
             })
         })
         .collect();
-    found.dedup();
+    found.dedup_by(|later, first| {
+        later.principal == first.principal && later.subscription == first.subscription
+    });
     found
 }
 

@@ -341,6 +341,19 @@ async fn detect_passes_over_a_failed_source_and_a_missing_role() -> TestResult {
         Some("requirementNotMet"),
         "{response}"
     );
+
+    let response = fixture
+        .app
+        .call(
+            "detect",
+            detect_params(&json!([refused]), &json!({}), &owner),
+        )
+        .await?;
+    assert_eq!(
+        at(&response, "/error/message"),
+        "AZURE_*: refused",
+        "{response}"
+    );
     Ok(())
 }
 
@@ -392,6 +405,12 @@ async fn each_service_principal_a_source_holds_is_tried_in_turn() -> TestResult 
     assert_eq!(
         at(&response, "/error/data/unmet/0/roles/0/scope"),
         format!("/subscriptions/{PROD}"),
+        "{response}"
+    );
+    assert!(
+        at(&response, "/error/message")
+            .as_str()
+            .is_some_and(|message| message.starts_with("CI_ARM_*: ")),
         "{response}"
     );
     Ok(())
