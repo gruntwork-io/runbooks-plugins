@@ -351,8 +351,8 @@ impl<A: GoogleApi> GooglePlugin<A> {
     }
 
     /// Each credential a detection source holds, in the order to try them,
-    /// or why one can't be read.
-    async fn find(&self, lookup: Lookup) -> Vec<Result<Candidate, PluginError>> {
+    /// with the variable it was read from, or why one can't be read.
+    async fn find(&self, lookup: Lookup) -> Vec<Result<(Option<String>, Candidate), PluginError>> {
         match lookup {
             Lookup::Vars {
                 vars, prefix, name, ..
@@ -360,7 +360,9 @@ impl<A: GoogleApi> GooglePlugin<A> {
                 Ok(found) => {
                     let mut candidates = Vec::with_capacity(found.len());
                     for found in found {
-                        candidates.push(candidate_from_vars(found, name).await);
+                        let var = found.var.clone();
+                        let candidate = candidate_from_vars(found, name).await;
+                        candidates.push(candidate.map(|candidate| (Some(var), candidate)));
                     }
                     candidates
                 }
@@ -368,8 +370,8 @@ impl<A: GoogleApi> GooglePlugin<A> {
                     "{var} must be {CONFIGURATION_NAME_RULE}."
                 )))],
             },
-            Lookup::Adc => self.find_adc().await.transpose().into_iter().collect(),
-            Lookup::Gcloud => self.find_gcloud().await.transpose().into_iter().collect(),
+            Lookup::Adc => unnamed(self.find_adc().await),
+            Lookup::Gcloud => unnamed(self.find_gcloud().await),
         }
     }
 
@@ -468,33 +470,55 @@ fn found(session: Session, from: Option<String>) -> DetectResult {
     DetectResult::found(identity, from.unwrap_or(session.method))
 }
 
+/// A credential that needs no variable to find it.
+fn unnamed(
+    found: Result<Option<Candidate>, PluginError>,
+) -> Vec<Result<(Option<String>, Candidate), PluginError>> {
+    found
+        .transpose()
+        .into_iter()
+        .map(|found| found.map(|candidate| (None, candidate)))
+        .collect()
+}
+
 /// Why detection found nothing: the first credential that lacked a
 /// required scope, since it names what's missing, else every failure.
 #[derive(Default)]
 struct Refusals {
     unmet: Option<PluginError>,
-    failures: Vec<PluginError>,
+    /// Each failure's kind and message.
+    failures: Vec<(ErrorKind, String)>,
 }
 
 impl Refusals {
-    fn add(&mut self, error: PluginError) {
-        if error.kind() != ErrorKind::RequirementNotMet {
-            self.failures.push(error);
-        } else if self.unmet.is_none() {
-            self.unmet = Some(error);
+    /// Keeps `error`, naming `var` if the credential that failed was read
+    /// from it.
+    fn add(&mut self, error: PluginError, var: Option<&str>) {
+        if error.kind() == ErrorKind::RequirementNotMet {
+            self.unmet.get_or_insert(error);
+            return;
         }
+        let message = var.map_or_else(
+            || error.message().to_owned(),
+            |var| format!("{var}: {}", error.message()),
+        );
+        self.failures.push((error.kind(), message));
     }
 
     fn answer(self) -> Result<DetectResult, PluginError> {
         if let Some(unmet) = self.unmet {
             return Err(unmet);
         }
-        let Some(first) = self.failures.first() else {
+        let Some(&(kind, _)) = self.failures.first() else {
             return Ok(DetectResult::not_found());
         };
-        let messages: Vec<&str> = self.failures.iter().map(PluginError::message).collect();
+        let messages: Vec<&str> = self
+            .failures
+            .iter()
+            .map(|(_, message)| message.as_str())
+            .collect();
         Err(PluginError::new(
-            first.kind(),
+            kind,
             format!(
                 "Credentials were found but can't be used: {}",
                 messages.join("; ")
@@ -769,12 +793,15 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
             };
             for candidate in self.find(lookup).await {
                 let proved = match candidate {
-                    Ok(candidate) => self.sign_in_with(candidate, &constraints).await,
-                    Err(error) => Err(error),
+                    Ok((var, candidate)) => self
+                        .sign_in_with(candidate, &constraints)
+                        .await
+                        .map_err(|error| (error, var)),
+                    Err(error) => Err((error, None)),
                 };
                 match proved {
                     Ok(session) => return Ok(found(session, from)),
-                    Err(error) => refusals.add(error),
+                    Err((error, var)) => refusals.add(error, var.as_deref()),
                 }
             }
         }

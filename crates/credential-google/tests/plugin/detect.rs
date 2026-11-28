@@ -292,6 +292,29 @@ async fn each_credential_a_source_holds_is_tried_in_turn() -> TestResult {
 }
 
 #[tokio::test]
+async fn each_failure_names_the_variable_it_came_from() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let vars = [
+        ("CI_GOOGLE_CREDENTIALS", "{not json"),
+        ("CI_GOOGLE_OAUTH_ACCESS_TOKEN", "ya29.revoked"),
+        ("CI_CLOUDSDK_AUTH_ACCESS_TOKEN", "ya29.revoked"),
+    ];
+    let mut app = App::start(&vars, &google())?;
+    app.configure(dir.path()).await?;
+
+    let sources = json!([{"kind": "env", "prefix": "CI_"}]);
+    let error = app
+        .error("detect", detect(&sources), "invalidParams")
+        .await?;
+    let message = at(&error, "/message");
+    let message = message.as_str().unwrap_or_default();
+    for (var, _) in vars {
+        assert_eq!(message.matches(var).count(), 1, "{var}: {message}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_pinned_project_wins_and_one_the_identity_cannot_read_does_not_match() -> TestResult {
     let dir = tempfile::tempdir()?;
     let google = google();
