@@ -122,11 +122,11 @@ pub(crate) enum Origin {
 
 impl Origin {
     /// The source a detected credential names: a values source's block, or
-    /// the origin as it shows.
+    /// `env` whatever its prefix.
     pub(crate) fn source(&self) -> String {
         match self {
             Self::Values { from } => from.clone(),
-            Self::Env(_) => self.to_string(),
+            Self::Env(_) => "env".to_owned(),
         }
     }
 
