@@ -16,7 +16,7 @@ use jsonschema::{Draft, Registry, Validator};
 use reqwest::Url;
 use runbooks_credential_google::{
     ApiError, GoogleApi, GooglePlugin, Host, OAuthError, Project, ProjectPage, Secret, Token,
-    TokenInfo, TokenRequest,
+    TokenExchange, TokenInfo, TokenRequest,
 };
 use runbooks_plugin_protocol::PROTOCOL_VERSION;
 use runbooks_plugin_transport::{OwnerOnly, ServeError, serve};
@@ -96,6 +96,8 @@ struct GoogleState {
     /// What `projects.get` answers when it isn't one of `projects`.
     denied: Vec<String>,
     token_requests: Vec<TokenRequest>,
+    /// Each STS exchange and impersonation, as a line.
+    federation: Vec<String>,
     page_sizes: Vec<u32>,
     /// Every search page is empty and names another.
     endless: bool,
@@ -147,6 +149,10 @@ impl Google {
 
     pub(crate) fn token_requests(&self) -> Vec<TokenRequest> {
         self.with(|state| state.token_requests.clone())
+    }
+
+    pub(crate) fn federation(&self) -> Vec<String> {
+        self.with(|state| state.federation.clone())
     }
 
     pub(crate) fn page_sizes(&self) -> Vec<u32> {
@@ -272,6 +278,52 @@ impl GoogleApi for Google {
                     expires_at: grant.expires_at,
                 }),
         )
+    }
+
+    /// Grants the token `tokens` holds under the subject token.
+    fn exchange(
+        &self,
+        exchange: &TokenExchange,
+    ) -> impl Future<Output = Result<Secret, ApiError>> + Send {
+        let subject = exchange.subject_token.expose();
+        future::ready(self.with(|state| {
+            state.federation.push(format!(
+                "exchange {subject} for {} as {}",
+                exchange.audience, exchange.subject_token_type
+            ));
+            match state.tokens.get(subject) {
+                Some(Ok(grant)) => Ok(Secret::new(grant.access_token)),
+                Some(Err(error)) => Err(ApiError::Refused(*error)),
+                None => Err(ApiError::Refused(OAuthError::InvalidGrant)),
+            }
+        }))
+    }
+
+    /// Grants the token `tokens` holds under `"{federated} as {account}"`,
+    /// or is denied as IAM Credentials denies an account it may not use.
+    fn impersonate(
+        &self,
+        federated: &Secret,
+        service_account: &str,
+        _scope: &str,
+    ) -> impl Future<Output = Result<Secret, ApiError>> + Send {
+        let federated = federated.expose();
+        future::ready(self.with(|state| {
+            state
+                .federation
+                .push(format!("impersonate {service_account} with {federated}"));
+            match state
+                .tokens
+                .get(&format!("{federated} as {service_account}"))
+            {
+                Some(Ok(grant)) => Ok(Secret::new(grant.access_token)),
+                Some(Err(_)) | None => Err(ApiError::Status {
+                    status: 403,
+                    rpc_status: Some("PERMISSION_DENIED".to_owned()),
+                    reasons: vec!["IAM_PERMISSION_DENIED".to_owned()],
+                }),
+            }
+        }))
     }
 
     fn search_projects(

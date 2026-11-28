@@ -10,7 +10,12 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
-use runbooks_credential_google::{GooglePlugin, HttpApi};
+use std::collections::BTreeMap;
+
+use reqwest::Url;
+use runbooks_credential_google::{
+    GoogleApi, GooglePlugin, HttpApi, Network, Secret, TokenExchange,
+};
 use runbooks_plugin_protocol::PROTOCOL_VERSION;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -47,7 +52,7 @@ CN = oauth2.googleapis.com
 basicConstraints = critical,CA:FALSE
 keyUsage = critical,digitalSignature
 extendedKeyUsage = serverAuth
-subjectAltName = DNS:oauth2.googleapis.com,DNS:cloudresourcemanager.googleapis.com
+subjectAltName = DNS:oauth2.googleapis.com,DNS:cloudresourcemanager.googleapis.com,DNS:sts.googleapis.com,DNS:iamcredentials.googleapis.com
 ";
 
 /// An EC P-256 key, its curve named: rustls takes only a named curve, and
@@ -61,8 +66,11 @@ const P256: [&str; 6] = [
     "ec_param_enc:named_curve",
 ];
 
-/// The longest request head the proxy reads.
+/// The longest request the proxy reads.
 const MAX_HEAD: u64 = 64 * 1024;
+
+const FEDERATED_TOKEN: &str = "ya29.SENTINEL-FEDERATED";
+const IMPERSONATED_TOKEN: &str = "ya29.impersonated";
 
 /// Writes to `dir` a new test CA, `ca.pem`, and a certificate it signs for
 /// Google's API hosts, `google.pem`, with its key, `google-key.pem`. All are
@@ -150,14 +158,15 @@ fn inspecting_proxy(dir: &Path) -> TestResult<(String, Arc<Mutex<Vec<String>>>)>
 }
 
 /// Accepts the tunnel `stream` asks for but reaches nowhere: it answers the
-/// one request inside itself, as tokeninfo would for the test's token.
+/// one request inside itself as Google would, from the answers in Google's
+/// reference docs.
 fn tunnel(
     stream: TcpStream,
     config: &Arc<ServerConfig>,
     seen: &Mutex<Vec<String>>,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(WAIT))?;
-    let connect = request_head((&stream).take(MAX_HEAD))?;
+    let connect = read_request((&stream).take(MAX_HEAD))?;
     seen.lock()
         .unwrap_or_else(PoisonError::into_inner)
         .push(connect.line);
@@ -165,25 +174,15 @@ fn tunnel(
 
     let connection = ServerConnection::new(Arc::clone(config)).map_err(io::Error::other)?;
     let mut tls = StreamOwned::new(connection, stream);
-    let request = request_head((&mut tls).take(MAX_HEAD))?;
-    let lacks_length = request.lacks_length();
-    seen.lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .push(request.line);
-    let (status, body) = if lacks_length {
-        (
-            "411 Length Required",
-            "POST requests require a Content-length header.".to_owned(),
-        )
-    } else {
-        let info = json!({
-            "email": USER_EMAIL,
-            "sub": "1234567890",
-            "scope": CLOUD_PLATFORM,
-            "exp": (NOW + 1800).to_string(),
-        });
-        ("200 OK", info.to_string())
-    };
+    let request = read_request((&mut tls).take(MAX_HEAD))?;
+    let (status, body) = answer(&request);
+    {
+        let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+        seen.push(request.line);
+        if !request.body.is_empty() {
+            seen.push(String::from_utf8_lossy(&request.body).into_owned());
+        }
+    }
     write!(
         tls,
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -193,29 +192,77 @@ fn tunnel(
     tls.flush()
 }
 
-/// A request's head: its request line and its header lines.
+/// What Google answers `request`: STS's token exchange, IAM Credentials'
+/// `generateAccessToken` for the federated token, or tokeninfo.
+fn answer(request: &Head) -> (&'static str, String) {
+    if request.lacks_length() {
+        return (
+            "411 Length Required",
+            "POST requests require a Content-length header.".to_owned(),
+        );
+    }
+    let bearer = request.header("authorization");
+    if request.line.starts_with("POST /v1/token ") {
+        // STS refuses a request with an Authorization header.
+        if bearer.is_some() {
+            return (
+                "400 Bad Request",
+                json!({"error": "invalid_request"}).to_string(),
+            );
+        }
+        let token = json!({
+            "access_token": FEDERATED_TOKEN,
+            "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+            "token_type": "Bearer",
+            "expires_in": 3599,
+        });
+        return ("200 OK", token.to_string());
+    }
+    if request.line.contains(":generateAccessToken ") {
+        if bearer != Some(&format!("Bearer {FEDERATED_TOKEN}")) {
+            let denied = json!({"error": {"code": 401, "status": "UNAUTHENTICATED"}});
+            return ("401 Unauthorized", denied.to_string());
+        }
+        let token =
+            json!({"accessToken": IMPERSONATED_TOKEN, "expireTime": "2027-01-15T09:00:00Z"});
+        return ("200 OK", token.to_string());
+    }
+    let info = json!({
+        "email": USER_EMAIL,
+        "sub": "1234567890",
+        "scope": CLOUD_PLATFORM,
+        "exp": (NOW + 1800).to_string(),
+    });
+    ("200 OK", info.to_string())
+}
+
+/// A request: its request line, its header lines and its body.
 struct Head {
     line: String,
     headers: Vec<String>,
+    body: Vec<u8>,
 }
 
 impl Head {
     /// Google answers 411 to a POST that gives its body no length.
     fn lacks_length(&self) -> bool {
         self.line.starts_with("POST ")
-            && !self.headers.iter().any(|header| {
-                header.split_once(':').is_some_and(|(name, _)| {
-                    name.eq_ignore_ascii_case("content-length")
-                        || name.eq_ignore_ascii_case("transfer-encoding")
-                })
-            })
+            && self.header("content-length").is_none()
+            && self.header("transfer-encoding").is_none()
+    }
+
+    fn header(&self, wanted: &str) -> Option<&str> {
+        self.headers.iter().find_map(|header| {
+            let (name, value) = header.split_once(':')?;
+            name.eq_ignore_ascii_case(wanted).then_some(value.trim())
+        })
     }
 }
 
-/// The head `stream` starts with. The client sends nothing past a tunnel's
-/// head until it is answered, and the tokeninfo request has no body, so
-/// nothing past the head is lost.
-fn request_head(stream: impl Read) -> io::Result<Head> {
+/// The request `stream` starts with, its body read to its Content-Length.
+/// The client sends nothing past a tunnel's head until it is answered, so
+/// nothing past the request is lost.
+fn read_request(stream: impl Read) -> io::Result<Head> {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line)?;
@@ -223,13 +270,22 @@ fn request_head(stream: impl Read) -> io::Result<Head> {
     loop {
         let mut header = String::new();
         if reader.read_line(&mut header)? == 0 || header.trim_end().is_empty() {
-            return Ok(Head {
-                line: line.trim_end().to_owned(),
-                headers,
-            });
+            break;
         }
         headers.push(header.trim_end().to_owned());
     }
+    let mut head = Head {
+        line: line.trim_end().to_owned(),
+        headers,
+        body: Vec::new(),
+    };
+    let length = head
+        .header("content-length")
+        .and_then(|length| length.parse().ok())
+        .unwrap_or(0);
+    head.body = vec![0; length];
+    reader.read_exact(&mut head.body)?;
+    Ok(head)
 }
 
 /// Starts the plugin with its real HTTPS client and a bare access token in
@@ -299,6 +355,72 @@ async fn with_its_ca_in_ca_bundle_file_the_plugin_reaches_google_through_it() ->
             "CONNECT oauth2.googleapis.com:443 HTTP/1.1",
             "POST /tokeninfo HTTP/1.1"
         ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_subject_token_is_exchanged_at_sts_and_impersonates_at_iam_credentials() -> TestResult {
+    const SA: &str = "ci@sandbox-1234.iam.gserviceaccount.com";
+    let dir = tempfile::tempdir()?;
+    make_certificates(dir.path())?;
+    let (proxy, seen) = inspecting_proxy(dir.path())?;
+    let api = HttpApi::new(&Network {
+        ca_bundle: Some(fs::read(dir.path().join("ca.pem"))?),
+        proxy: Some(proxy),
+    })?;
+    let audience = "//iam.googleapis.com/projects/123456789/locations/global/workloadIdentityPools/ci/providers/github";
+    let exchange = TokenExchange {
+        audience: audience.to_owned(),
+        subject_token_type: "urn:ietf:params:oauth:token-type:jwt".to_owned(),
+        subject_token: Secret::new("eyJ.subject"),
+        scope: CLOUD_PLATFORM,
+    };
+    let federated = api.exchange(&exchange).await?;
+    assert_eq!(federated.expose(), FEDERATED_TOKEN);
+    let impersonated = api.impersonate(&federated, SA, CLOUD_PLATFORM).await?;
+    assert_eq!(impersonated.expose(), IMPERSONATED_TOKEN);
+
+    let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let [sts, exchanged, form, iam, impersonating, scope] = seen.as_slice() else {
+        return Err(format!("{seen:?}").into());
+    };
+    assert_eq!(
+        [sts, exchanged, iam, impersonating],
+        [
+            "CONNECT sts.googleapis.com:443 HTTP/1.1",
+            "POST /v1/token HTTP/1.1",
+            "CONNECT iamcredentials.googleapis.com:443 HTTP/1.1",
+            &format!("POST /v1/projects/-/serviceAccounts/{SA}:generateAccessToken HTTP/1.1"),
+        ]
+    );
+    let form: BTreeMap<String, String> = Url::parse(&format!("http://form.invalid/?{form}"))?
+        .query_pairs()
+        .into_owned()
+        .collect();
+    assert_eq!(
+        form,
+        BTreeMap::from(
+            [
+                ("audience", audience),
+                (
+                    "grant_type",
+                    "urn:ietf:params:oauth:grant-type:token-exchange"
+                ),
+                (
+                    "requested_token_type",
+                    "urn:ietf:params:oauth:token-type:access_token"
+                ),
+                ("scope", CLOUD_PLATFORM),
+                ("subject_token", "eyJ.subject"),
+                ("subject_token_type", "urn:ietf:params:oauth:token-type:jwt"),
+            ]
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        )
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(scope)?,
+        json!({"scope": [CLOUD_PLATFORM]})
     );
     Ok(())
 }

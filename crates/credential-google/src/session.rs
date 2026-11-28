@@ -210,7 +210,9 @@ impl<A: GoogleApi> Prover<'_, A> {
             CredentialType::AccessToken => info
                 .expires_at
                 .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok()),
-            CredentialType::ServiceAccount | CredentialType::AuthorizedUser => None,
+            CredentialType::ServiceAccount
+            | CredentialType::AuthorizedUser
+            | CredentialType::ExternalAccount => None,
         };
         Ok(Session {
             credential,

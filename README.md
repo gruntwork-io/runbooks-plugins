@@ -7,7 +7,7 @@ The first are the credential plugins, which sign in to a cloud and hand a run it
 | Binary | Signs in to | How |
 |---|---|---|
 | `runbooks-credential-aws` | AWS | Environment, profiles, SSO device sign-in, role assumption |
-| `runbooks-credential-google` | Google Cloud | Environment, ADC, gcloud, browser sign-in |
+| `runbooks-credential-google` | Google Cloud | Environment, ADC, gcloud, browser sign-in, workload identity federation |
 | `runbooks-credential-azure` | Azure | `az` for a user, or a service principal |
 
 ## Status
