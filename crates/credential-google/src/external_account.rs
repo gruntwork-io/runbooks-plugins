@@ -18,6 +18,9 @@ const TOKEN_INFO_URL: &str = "https://sts.googleapis.com/v1/introspect";
 const UNIVERSE_DOMAIN: &str = "googleapis.com";
 const GENERATE_ACCESS_TOKEN: &str = ":generateAccessToken";
 const IMPERSONATION_URL: &str = "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/ACCOUNT:generateAccessToken";
+/// The keys that mark AIP-4117's other sources, in the order it tells them
+/// apart: an AWS source can hold `url` too.
+const OTHER_SOURCES: [&str; 3] = ["environment_id", "executable", "url"];
 
 /// A workload identity pool's credential, signed in as the service account
 /// it impersonates.
@@ -122,6 +125,12 @@ fn subject_file(source: Option<&Value>) -> Result<SubjectFile, DocumentError> {
     let Some(Value::Object(source)) = source else {
         return Err(DocumentError::Missing("credential_source"));
     };
+    if let Some(key) = OTHER_SOURCES
+        .into_iter()
+        .find(|key| source.contains_key(*key))
+    {
+        return Err(DocumentError::OtherSource(key));
+    }
     if source.keys().any(|key| key != "file" && key != "format") {
         return Err(DocumentError::UnsupportedSource);
     }
@@ -252,17 +261,36 @@ mod tests {
         Ok(parse(&fields))
     }
 
+    /// Each document with field `name` set to `value`, or removed if it is
+    /// null, is refused with `expected`.
+    fn assert_refused(cases: &[(&str, Value, &str)]) -> Result<(), Box<dyn Error>> {
+        for (name, value, expected) in cases {
+            let refused = parsed(name, value.clone())?
+                .err()
+                .map(|error| error.to_string());
+            assert_eq!(refused.as_deref(), Some(*expected), "{name}: {value}");
+        }
+        Ok(())
+    }
+
     #[test]
-    fn a_document_naming_anything_but_googles_endpoints_and_a_file_is_refused()
-    -> Result<(), Box<dyn Error>> {
+    fn a_document_naming_anything_but_googles_endpoints_is_refused() -> Result<(), Box<dyn Error>> {
         let impersonation = "has a service_account_impersonation_url other than https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/ACCOUNT:generateAccessToken";
-        let source =
-            "has a credential_source this plugin can't read: expected only file and format";
-        let cases = [
+        assert_refused(&[
             ("token_url", Value::Null, "is missing token_url"),
             (
                 "token_url",
                 json!("https://sts.example.invalid/v1/token"),
+                "has a token_url other than https://sts.googleapis.com/v1/token",
+            ),
+            (
+                "token_url",
+                json!("https://sts.googleapis.com.example.invalid/v1/token"),
+                "has a token_url other than https://sts.googleapis.com/v1/token",
+            ),
+            (
+                "token_url",
+                json!("http://sts.googleapis.com/v1/token"),
                 "has a token_url other than https://sts.googleapis.com/v1/token",
             ),
             (
@@ -271,8 +299,23 @@ mod tests {
                 "has a token_info_url other than https://sts.googleapis.com/v1/introspect",
             ),
             (
+                "token_info_url",
+                json!("https://sts.googleapis.com.example.invalid/v1/introspect"),
+                "has a token_info_url other than https://sts.googleapis.com/v1/introspect",
+            ),
+            (
+                "token_info_url",
+                json!("http://sts.googleapis.com/v1/introspect"),
+                "has a token_info_url other than https://sts.googleapis.com/v1/introspect",
+            ),
+            (
                 "universe_domain",
                 json!("example.invalid"),
+                "has a universe_domain other than googleapis.com",
+            ),
+            (
+                "universe_domain",
+                json!("googleapis.com.example.invalid"),
                 "has a universe_domain other than googleapis.com",
             ),
             (
@@ -290,6 +333,13 @@ mod tests {
             (
                 "service_account_impersonation_url",
                 json!(format!(
+                    "https://iamcredentials.googleapis.com.example.invalid/v1/projects/-/serviceAccounts/{ACCOUNT}:generateAccessToken"
+                )),
+                impersonation,
+            ),
+            (
+                "service_account_impersonation_url",
+                json!(format!(
                     "{SERVICE_ACCOUNTS_URL}../../outside:generateAccessToken"
                 )),
                 impersonation,
@@ -299,6 +349,17 @@ mod tests {
                 json!(format!("{SERVICE_ACCOUNTS_URL}:generateAccessToken")),
                 impersonation,
             ),
+        ])
+    }
+
+    #[test]
+    fn a_credential_source_other_than_a_file_is_refused_by_its_key() -> Result<(), Box<dyn Error>> {
+        let [url, aws, executable] = ["url", "environment_id", "executable"].map(|key| {
+            format!(
+                "has credential_source.{key}, which this plugin can't use: it reads a subject token from credential_source.file"
+            )
+        });
+        assert_refused(&[
             (
                 "credential_source",
                 Value::Null,
@@ -306,18 +367,28 @@ mod tests {
             ),
             (
                 "credential_source",
-                json!({"url": "https://token.example.invalid/"}),
-                source,
+                json!({"url": "https://token.example.invalid/", "headers": {}}),
+                &url,
             ),
             (
                 "credential_source",
-                json!({"file": token_file(), "environment_id": "aws1"}),
-                source,
+                json!({"file": token_file(), "url": "https://token.example.invalid/"}),
+                &url,
+            ),
+            (
+                "credential_source",
+                json!({"environment_id": "aws1", "region_url": "http://169.254.169.254/", "url": "http://169.254.169.254/"}),
+                &aws,
             ),
             (
                 "credential_source",
                 json!({"executable": {"command": token_file()}}),
-                source,
+                &executable,
+            ),
+            (
+                "credential_source",
+                json!({"file": token_file(), "certificate": {}}),
+                "has a credential_source this plugin can't read: expected only file and format",
             ),
             (
                 "credential_source",
@@ -334,14 +405,7 @@ mod tests {
                 json!({"file": token_file(), "format": {"type": "json"}}),
                 "is missing credential_source.format.subject_token_field_name",
             ),
-        ];
-        for (name, value, expected) in cases {
-            let refused = parsed(name, value.clone())?
-                .err()
-                .map(|error| error.to_string());
-            assert_eq!(refused.as_deref(), Some(expected), "{name}: {value}");
-        }
-        Ok(())
+        ])
     }
 
     #[test]

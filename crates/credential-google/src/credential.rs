@@ -144,6 +144,10 @@ pub(crate) enum DocumentError {
         "has no service_account_impersonation_url: this plugin signs in as a service account the workload identity pool impersonates"
     )]
     NoImpersonation,
+    #[error(
+        "has credential_source.{0}, which this plugin can't use: it reads a subject token from credential_source.file"
+    )]
+    OtherSource(&'static str),
     #[error("has a credential_source this plugin can't read: expected only file and format")]
     UnsupportedSource,
     #[error("has a credential_source.file that is not an absolute path")]
