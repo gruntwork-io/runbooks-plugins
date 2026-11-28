@@ -134,11 +134,18 @@ struct Ready {
     principal: Principal,
     /// The sign-in method or detection source it came from.
     method: String,
-    /// For a role IAM Identity Center gave: the login, to list other
-    /// targets and to get fresh keys.
-    sso: Option<SsoRole>,
-    /// For a profile's keys: the sign-in, to get fresh ones.
-    profile: Option<ProfileSignIn>,
+    renewal: Renewal,
+}
+
+/// How fresh keys are got.
+#[derive(Clone, Debug)]
+enum Renewal {
+    /// They aren't: static keys, or keys a source held.
+    Fixed,
+    /// From IAM Identity Center, whose login also lists other targets.
+    Sso(SsoRole),
+    /// By signing in with the profile again.
+    Profile(ProfileSignIn),
 }
 
 /// A sign-in with a profile, as it was asked for.
@@ -242,9 +249,9 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
         match self.current().1 {
             Session::SignedOut => Err(not_signed_in()),
             Session::Choosing(login) => Ok(*login),
-            Session::Ready(ready) => match ready.sso {
-                Some(sso) => Ok(sso.login),
-                None => Err(invalid_params(&format!(
+            Session::Ready(ready) => match ready.renewal {
+                Renewal::Sso(sso) => Ok(sso.login),
+                Renewal::Fixed | Renewal::Profile(_) => Err(invalid_params(&format!(
                     "AWS has no {level} to choose for these credentials: their account and role are fixed"
                 ))),
             },
@@ -257,7 +264,7 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
         match &mut state.session {
             Session::Choosing(login) => login.remember(accounts),
             Session::Ready(ready) => {
-                if let Some(sso) = &mut ready.sso {
+                if let Renewal::Sso(sso) = &mut ready.renewal {
                     sso.login.remember(accounts);
                 }
             }
@@ -302,8 +309,7 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
             region_not_enabled,
             principal,
             method,
-            sso: None,
-            profile: None,
+            renewal: Renewal::Fixed,
         })
     }
 
@@ -400,7 +406,7 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
                 &sign_in.pins,
             )
             .await?;
-        ready.profile = Some(sign_in);
+        ready.renewal = Renewal::Profile(sign_in);
         Ok(ready)
     }
 
@@ -487,7 +493,7 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
             ready.principal.account_name = Some(name.clone());
         }
         login.account = Some(account.clone());
-        ready.sso = Some(SsoRole {
+        ready.renewal = Renewal::Sso(SsoRole {
             login,
             account,
             role,
@@ -506,8 +512,10 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
         if expires_at - now > REFRESH_MARGIN {
             return Ok(ready);
         }
-        let fresh = if let Some(sso) = &ready.sso {
-            self.configured()?
+        let fresh = match &ready.renewal {
+            Renewal::Fixed => return Ok(ready),
+            Renewal::Sso(sso) => self
+                .configured()?
                 .aws
                 .role_credentials(
                     &sso.login.token,
@@ -520,11 +528,8 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
                     credentials,
                     ..ready.clone()
                 })
-                .map_err(|e| sso::sso_error(&e, "getting fresh keys for the role"))
-        } else if let Some(sign_in) = &ready.profile {
-            self.profile_sign_in_again(sign_in).await
-        } else {
-            return Ok(ready);
+                .map_err(|e| sso::sso_error(&e, "getting fresh keys for the role")),
+            Renewal::Profile(sign_in) => self.profile_sign_in_again(sign_in).await,
         };
         match fresh {
             Ok(fresh) => {
