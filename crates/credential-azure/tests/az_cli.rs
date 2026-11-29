@@ -9,6 +9,7 @@ mod scripted_az;
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 
 use runbooks_credential_azure::az::{
@@ -20,9 +21,12 @@ use runbooks_credential_azure::process_tree::Killer;
 use runbooks_credential_azure::service_principal::{
     Credential, FederatedToken, Secret, ServicePrincipal,
 };
+use runbooks_plugin_protocol::PROTOCOL_VERSION;
 use runbooks_plugin_protocol::credential::ErrorKind;
-use serde_json::json;
+use serde_json::{Value, json};
 use time::OffsetDateTime;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
@@ -562,7 +566,8 @@ async fn a_requested_federated_token_comes_through_the_proxy_onto_stdin() -> Tes
 }
 
 /// An ID token request that yields no token is an error, and az never
-/// runs. No message quotes the bearer token, the answer or the URL's path.
+/// runs. No redirect is followed, though each answer names one. No message
+/// quotes the bearer token, the answer or the URL's path.
 #[tokio::test]
 async fn an_id_token_request_that_yields_no_token_is_an_error() -> TestResult {
     let certs = tempfile::tempdir()?;
@@ -633,6 +638,7 @@ async fn an_id_token_request_that_yields_no_token_is_an_error() -> TestResult {
         ),
     ] {
         proxy.answer(status, body);
+        let seen = proxy.seen().len();
         let az = AzCli::new(
             Some(scripted.program()),
             scripted.env(),
@@ -644,12 +650,96 @@ async fn an_id_token_request_that_yields_no_token_is_an_error() -> TestResult {
             .err()
             .ok_or("a request that yields no token signed in")?;
         assert_eq!(error.kind(), kind, "{status} {ca:?}: {error}");
+        assert!(
+            proxy.seen().len() <= seen + 1,
+            "{status}: {:?}",
+            proxy.seen()
+        );
         let shown = format!("{error:?}");
         for quoted in [SECRET, BEARER, "/idtoken"] {
             assert!(!shown.contains(quoted), "{shown}");
         }
     }
     assert!(scripted.calls()?.is_empty(), "az runs only with a token");
+    Ok(())
+}
+
+/// A request whose answer stops partway fails at its deadline.
+#[tokio::test]
+async fn an_id_token_request_ends_at_its_deadline() -> TestResult {
+    let certs = tempfile::tempdir()?;
+    let proxy = IdTokenProxy::start(certs.path())?;
+    proxy.answer("200 OK", json!({"value": SECRET}).to_string());
+    proxy.stall();
+    let scripted = ScriptedAz::new()?;
+    let config = tempfile::tempdir()?;
+    let az = AzCli::new(
+        Some(scripted.program()),
+        scripted.env(),
+        scripted_az::killer(),
+        IdTokens::new(Some(proxy.ca.clone()), Some(proxy.url.clone()))
+            .timeout(Duration::from_millis(500)),
+    );
+    let dir = az_dir(config.path(), None);
+    let error = bounded(Box::pin(az.login_service_principal(&dir, &requested()?)))
+        .await?
+        .err()
+        .ok_or("a stalled request signed in")?;
+    assert_eq!(error.kind(), ErrorKind::Network, "{error}");
+    Ok(())
+}
+
+/// The binary, detecting a requested token with `HTTPS_PROXY` set and no
+/// `proxy` configured, goes straight to the URL, which `.example` never
+/// resolves.
+#[tokio::test]
+async fn an_id_token_request_never_goes_through_the_environments_proxy() -> TestResult {
+    let certs = tempfile::tempdir()?;
+    let proxy = IdTokenProxy::start(certs.path())?;
+    proxy.answer("200 OK", json!({"value": SECRET}).to_string());
+    let scripted = ScriptedAz::new()?;
+    let state = tempfile::tempdir()?;
+    let mut plugin = Command::new(env!("CARGO_BIN_EXE_runbooks-credential-azure"))
+        .env_clear()
+        .envs(std::env::var_os("SystemRoot").map(|root| ("SystemRoot", root)))
+        .env("PATH", scripted.program().parent().ok_or("no script dir")?)
+        .env("HTTPS_PROXY", &proxy.url)
+        .envs([
+            ("ARM_CLIENT_ID", CLIENT),
+            ("ARM_TENANT_ID", CONTOSO),
+            ("ARM_USE_OIDC", "true"),
+            (
+                "ACTIONS_ID_TOKEN_REQUEST_URL",
+                &format!("https://{HOST}/idtoken"),
+            ),
+            ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", BEARER),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdin = plugin.stdin.take().ok_or("no stdin")?;
+    let mut stdout = BufReader::new(plugin.stdout.take().ok_or("no stdout")?).lines();
+    let configure = json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "caller": "runbooks/0.31.0",
+        "stateDir": state.path(),
+        "caBundleFile": proxy.ca,
+        "callTimeoutsMillis": {"configure": 30_000, "detect": 120_000, "targets": 120_000, "select": 120_000, "env": 120_000, "signOut": 60_000, "signIn": 900_000},
+    });
+    let detect = json!({"sources": [{"kind": "env"}], "pins": {}, "requirements": []});
+    let mut answers = Vec::new();
+    for (id, (method, params)) in [(1, ("configure", configure)), (2, ("detect", detect))] {
+        let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        stdin.write_all(format!("{request}\n").as_bytes()).await?;
+        let line = bounded(stdout.next_line()).await??.ok_or("no answer")?;
+        answers.push(serde_json::from_str::<Value>(&line)?);
+    }
+    let kind = answers
+        .last()
+        .and_then(|detect| detect.pointer("/error/data/kind"));
+    assert_eq!(kind, Some(&json!("network")), "{answers:?}");
+    assert!(proxy.seen().is_empty(), "{:?}", proxy.seen());
     Ok(())
 }
 

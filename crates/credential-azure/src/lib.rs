@@ -140,7 +140,7 @@ mod tests {
         assert_eq!(
             shown[1],
             format!(
-                r#"AzCli {{ {fields}, id_tokens: IdTokens {{ ca_bundle_file: None, proxy: Some("<set>") }} }}"#
+                r#"AzCli {{ {fields}, id_tokens: IdTokens {{ ca_bundle_file: None, proxy: Some("<set>"), timeout: 30s }} }}"#
             )
         );
     }

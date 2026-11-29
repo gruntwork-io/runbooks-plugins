@@ -67,6 +67,10 @@ const MAX_HEAD: u64 = 64 * 1024;
 /// How long the proxy waits to read a request.
 const WAIT: Duration = Duration::from_secs(10);
 
+/// How long a stalled answer holds its tunnel open: longer than a test
+/// waits for a call.
+const STALL: Duration = Duration::from_secs(60);
+
 /// What the proxy saw of one tunnel: its `CONNECT` line, then the request
 /// line and `Authorization` header inside it.
 #[derive(Clone, Debug)]
@@ -81,13 +85,23 @@ pub(crate) struct IdTokenProxy {
     pub(crate) url: String,
     /// The CA that signs its certificate, for `caBundleFile`.
     pub(crate) ca: PathBuf,
-    answer: Arc<Mutex<(String, Vec<u8>)>>,
+    answer: Arc<Mutex<Answer>>,
     seen: Arc<Mutex<Vec<Seen>>>,
+}
+
+#[derive(Clone)]
+struct Answer {
+    status: String,
+    body: Vec<u8>,
+    /// Declares one byte more than `body` and holds the tunnel open for
+    /// [`STALL`].
+    stall: bool,
 }
 
 impl IdTokenProxy {
     /// Makes its certificates in `dir` and starts it, answering `200 OK`
-    /// with an empty JSON object until told otherwise.
+    /// with an empty JSON object until told otherwise. Every answer
+    /// redirects to another path on [`HOST`].
     pub(crate) fn start(dir: &Path) -> TestResult<Self> {
         make_certificates(dir)?;
         let chain =
@@ -104,7 +118,11 @@ impl IdTokenProxy {
         let proxy = Self {
             url: format!("http://{}", listener.local_addr()?),
             ca: dir.join("ca.pem"),
-            answer: Arc::new(Mutex::new(("200 OK".to_owned(), b"{}".to_vec()))),
+            answer: Arc::new(Mutex::new(Answer {
+                status: "200 OK".to_owned(),
+                body: b"{}".to_vec(),
+                stall: false,
+            })),
             seen: Arc::new(Mutex::new(Vec::new())),
         };
         let (answer, seen) = (Arc::clone(&proxy.answer), Arc::clone(&proxy.seen));
@@ -120,7 +138,16 @@ impl IdTokenProxy {
 
     /// Answers each request from now on with `status` and `body`.
     pub(crate) fn answer(&self, status: &str, body: impl Into<Vec<u8>>) {
-        *lock(&self.answer) = (status.to_owned(), body.into());
+        *lock(&self.answer) = Answer {
+            status: status.to_owned(),
+            body: body.into(),
+            stall: false,
+        };
+    }
+
+    /// Stops partway through each answer from now on.
+    pub(crate) fn stall(&self) {
+        lock(&self.answer).stall = true;
     }
 
     /// Every tunnel so far, oldest first.
@@ -138,7 +165,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 fn tunnel(
     stream: TcpStream,
     config: &Arc<ServerConfig>,
-    answer: &Mutex<(String, Vec<u8>)>,
+    answer: &Mutex<Answer>,
     seen: &Mutex<Vec<Seen>>,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(WAIT))?;
@@ -158,13 +185,21 @@ fn tunnel(
         request,
         authorization,
     });
-    let (status, body) = lock(answer).clone();
+    let Answer {
+        status,
+        body,
+        stall,
+    } = lock(answer).clone();
     write!(
         tls,
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
+        "HTTP/1.1 {status}\r\nLocation: https://{HOST}/redirected\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len() + usize::from(stall)
     )?;
     tls.write_all(&body)?;
+    tls.flush()?;
+    if stall {
+        thread::sleep(STALL);
+    }
     tls.conn.send_close_notify();
     tls.flush()
 }

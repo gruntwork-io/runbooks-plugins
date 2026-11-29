@@ -26,10 +26,8 @@ const MAX_ANSWER_BYTES: usize = 64 * 1024;
 /// The most a CA bundle may hold.
 const MAX_CA_BUNDLE_BYTES: u64 = 1024 * 1024;
 
-/// Each request's whole deadline, from connecting to the end of the answer.
+/// Each request's deadline, until its whole answer is read.
 const TIMEOUT: Duration = Duration::from_secs(30);
-
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A request for an ID token: its https URL, naming an audience, and the
 /// bearer token that authorizes it.
@@ -41,12 +39,12 @@ pub struct TokenRequest {
 
 impl TokenRequest {
     /// `url`, asking for azurerm's audience unless it names one. `None`
-    /// unless `url` is an https URL.
+    /// unless `url` is an https URL with no user name or password.
     #[must_use]
     pub fn new(url: &str, bearer: Secret) -> Option<Self> {
-        let mut url = Url::parse(url.trim())
-            .ok()
-            .filter(|url| url.scheme() == "https")?;
+        let mut url = Url::parse(url.trim()).ok().filter(|url| {
+            url.scheme() == "https" && url.username().is_empty() && url.password().is_none()
+        })?;
         if !url.query_pairs().any(|(name, _)| name == "audience") {
             url.query_pairs_mut().append_pair("audience", AUDIENCE);
         }
@@ -68,6 +66,7 @@ impl fmt::Debug for TokenRequest {
 pub struct IdTokens {
     ca_bundle_file: Option<PathBuf>,
     proxy: Option<String>,
+    timeout: Duration,
 }
 
 /// The proxy can hold a password.
@@ -76,19 +75,27 @@ impl fmt::Debug for IdTokens {
         f.debug_struct("IdTokens")
             .field("ca_bundle_file", &self.ca_bundle_file)
             .field("proxy", &self.proxy.as_ref().map(|_set| "<set>"))
+            .field("timeout", &self.timeout)
             .finish()
     }
 }
 
 impl IdTokens {
     /// Trusts `ca_bundle_file` beside the platform's roots, and goes through
-    /// `proxy`, never the environment's.
+    /// `proxy`, never the environment's. Each request has 30 seconds.
     #[must_use]
     pub const fn new(ca_bundle_file: Option<PathBuf>, proxy: Option<String>) -> Self {
         Self {
             ca_bundle_file,
             proxy,
+            timeout: TIMEOUT,
         }
+    }
+
+    /// Gives each request `timeout` instead.
+    #[must_use]
+    pub fn timeout(self, timeout: Duration) -> Self {
+        Self { timeout, ..self }
     }
 
     /// # Errors
@@ -116,8 +123,7 @@ impl IdTokens {
     /// reads the CA bundle.
     async fn client(&self) -> Result<Client, PluginError> {
         let mut builder = Client::builder()
-            .timeout(TIMEOUT)
-            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(self.timeout)
             .https_only(true)
             .redirect(Policy::none())
             .no_proxy();
@@ -268,6 +274,8 @@ mod tests {
                 Some("https://ids.example/run-path?audience=mine"),
             ),
             ("http://ids.example/run-path", None),
+            ("https://user@ids.example/run-path", None),
+            ("https://:secret@ids.example/run-path", None),
             ("ids.example/run-path", None),
         ] {
             let request = TokenRequest::new(url, bearer());
