@@ -322,7 +322,7 @@ pub trait GoogleApi: Send + Sync + 'static {
         access_token: &Secret,
     ) -> impl Future<Output = Result<TokenInfo, ApiError>> + Send;
 
-    /// The body `request` answers, up to [`MAX_RESPONSE_BYTES`].
+    /// The body `request` answers, up to [`MAX_SUBJECT_TOKEN_BYTES`].
     fn subject_token(
         &self,
         request: &SubjectRequest,

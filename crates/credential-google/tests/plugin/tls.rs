@@ -14,8 +14,8 @@ use std::collections::BTreeMap;
 
 use reqwest::Url;
 use runbooks_credential_google::{
-    FetchError, GoogleApi, GooglePlugin, HttpApi, MAX_SUBJECT_TOKEN_BYTES, Network, Secret,
-    SubjectRequest, TokenExchange,
+    ApiError, FetchError, GoogleApi, GooglePlugin, HttpApi, MAX_RESPONSE_BYTES,
+    MAX_SUBJECT_TOKEN_BYTES, Network, Secret, SubjectRequest, TokenExchange,
 };
 use runbooks_plugin_protocol::PROTOCOL_VERSION;
 use rustls::pki_types::pem::PemObject;
@@ -250,13 +250,21 @@ fn answer(request: &Head) -> (&'static str, String) {
             json!({"accessToken": IMPERSONATED_TOKEN, "expireTime": "2027-01-15T09:00:00Z"});
         return ("200 OK", token.to_string());
     }
-    let info = json!({
+    let mut info = json!({
         "email": USER_EMAIL,
         "sub": "1234567890",
         "scope": CLOUD_PLATFORM,
         "exp": (NOW + 1800).to_string(),
-    });
-    ("200 OK", info.to_string())
+    })
+    .to_string();
+    // A `Bearer pad-N` token's answer is padded with spaces to N bytes.
+    if let Some(size) = bearer
+        .and_then(|bearer| bearer.strip_prefix("Bearer pad-"))
+        .and_then(|size| size.parse::<usize>().ok())
+    {
+        info.push_str(&" ".repeat(size.saturating_sub(info.len())));
+    }
+    ("200 OK", info)
 }
 
 /// A request: its request line, its header lines and its body.
@@ -479,6 +487,22 @@ async fn a_url_source_is_fetched_through_the_proxy_with_its_headers() -> TestRes
         ]
         .repeat(2)
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_google_answer_is_read_up_to_max_response_bytes() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    make_certificates(dir.path())?;
+    let (proxy, _seen) = inspecting_proxy(dir.path())?;
+    let api = HttpApi::new(&Network {
+        ca_bundle: Some(fs::read(dir.path().join("ca.pem"))?),
+        proxy: Some(proxy),
+    })?;
+    let padded = |size: usize| Secret::new(format!("pad-{size}"));
+    api.token_info(&padded(MAX_RESPONSE_BYTES)).await?;
+    let larger = api.token_info(&padded(MAX_RESPONSE_BYTES + 1)).await;
+    assert!(matches!(larger, Err(ApiError::TooLarge)), "{larger:?}");
     Ok(())
 }
 
