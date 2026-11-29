@@ -184,6 +184,11 @@ impl Session {
                 if let Some(Credential::Certificate(copy)) = through_az {
                     values.file("AZURE_CLIENT_CERTIFICATE_PATH", path(copy));
                 }
+                // The person's own file, not one under stateDir. A resumed
+                // session signs in from it again.
+                if let Some(Credential::FederatedToken(FederatedToken::File(file))) = through_az {
+                    values.both("AZURE_FEDERATED_TOKEN_FILE", path(file));
+                }
             }
         }
         values.both("AZURE_AUTH_TYPE", self.method.name().to_owned());

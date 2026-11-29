@@ -21,8 +21,8 @@ use crate::support::{
 };
 
 const SECRET: &str = "typed-Secret~value.42";
-const FEDERATED_TOKEN: &str = "eyJ.federated-token.sig";
-const OIDC_FILE: &str = if cfg!(windows) {
+pub(crate) const FEDERATED_TOKEN: &str = "eyJ.federated-token.sig";
+pub(crate) const OIDC_FILE: &str = if cfg!(windows) {
     r"C:\oidc\token"
 } else {
     "/oidc/token"
