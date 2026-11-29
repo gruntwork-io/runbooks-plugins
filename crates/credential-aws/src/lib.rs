@@ -33,6 +33,7 @@
 //! [`AwsPlugin`] answers the protocol; [`Aws`] is everything it asks AWS.
 
 mod aws;
+mod credential;
 mod detect;
 mod error;
 mod identity;
@@ -48,8 +49,9 @@ mod sso;
 mod test_tls;
 
 pub use aws::{
-    AssumeRole, Aws, AwsCredentials, AwsError, AwsErrorKind, CallerIdentity, DeviceAuthorization,
-    Network, NetworkError, SdkAws, Service, SsoAccount, SsoToken, TokenPoll,
+    AssumeRole, AssumeRoleWithWebIdentity, Aws, AwsCredentials, AwsError, AwsErrorKind,
+    CallerIdentity, DeviceAuthorization, Network, NetworkError, SdkAws, Service, SsoAccount,
+    SsoToken, TokenPoll,
 };
 pub use detect::Environment;
 pub use identity::{AccountId, InvalidAccountId};

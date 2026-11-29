@@ -180,6 +180,10 @@ source_profile = dev
 role_arn = arn:aws:iam::123456789012:role/ci
 credential_source = Environment
 
+[profile eks]
+role_arn = arn:aws:iam::123456789012:role/eks
+web_identity_token_file = /abs/path/token
+
 [profile sso-dev]
 sso_session = corp
 sso_account_id = 123456789012
@@ -200,7 +204,7 @@ role_arn = arn:aws:iam::123456789012:role/x
     let configured = app
         .ok("configure", configure_params(&json!({})), "configureResult")
         .await?;
-    let listed: Vec<(String, String)> = ["ci", "default", "deploy", "dev"]
+    let listed: Vec<(String, String)> = ["ci", "default", "deploy", "dev", "eks"]
         .iter()
         .map(|name| ((*name).to_owned(), (*name).to_owned()))
         .collect();
@@ -386,6 +390,201 @@ aws_secret_access_key = test-secret-access-key-value
     Ok(())
 }
 
+/// A renewal reads the token written since.
+#[tokio::test]
+async fn a_web_identity_profile_reads_its_token_file_at_each_sign_in() -> TestResult {
+    let tokens = tempfile::tempdir()?;
+    let token_file = tokens.path().join("token");
+    fs::write(&token_file, "test-oidc-token-1\n")?;
+    let config = format!(
+        "
+[profile ci]
+role_arn = {OPS_ROLE}
+web_identity_token_file = {}
+role_session_name = ci-run
+duration_seconds = 900
+
+[profile deploy]
+role_arn = {DEPLOY_ROLE}
+source_profile = ci
+region = us-gov-east-1
+",
+        token_file.display()
+    );
+    let (_home, env) = home(&config, "", &[])?;
+    let aws = FakeAws::default()
+        .assumes(OPS_ROLE, vec![Ok(assumed("ASIAOPS", IN_AN_HOUR))])
+        .assumes(
+            DEPLOY_ROLE,
+            vec![
+                Ok(assumed("ASIAOLD", IN_TWO_MINUTES)),
+                Ok(assumed("ASIANEW", IN_AN_HOUR)),
+            ],
+        )
+        .caller("ASIAOLD", ACCOUNT, DEPLOY_ARN)?
+        .caller("ASIANEW", ACCOUNT, DEPLOY_ARN)?;
+    let mut app = App::start(aws.clone(), env).await?;
+    app.ok("signIn", profile_sign_in("deploy", &[])?, "signInResult")
+        .await?;
+    fs::write(&token_file, "test-oidc-token-2")?;
+    let env = app.ok("env", json!({}), "envResult").await?;
+    assert_eq!(
+        values_of(&env)?.get("AWS_ACCESS_KEY_ID").ok_or("no key")?.0,
+        "ASIANEW"
+    );
+    let now = OffsetDateTime::parse(NOW, &Rfc3339)?.unix_timestamp();
+    let deploy = format!("assume {DEPLOY_ROLE} as runbooks-{now} with ASIAOPS in us-gov-west-1");
+    assert_eq!(
+        aws.sso_log(),
+        [
+            format!(
+                "assume {OPS_ROLE} as ci-run with token test-oidc-token-1 in us-gov-west-1 for 900s"
+            ),
+            deploy.clone(),
+            format!(
+                "assume {OPS_ROLE} as ci-run with token test-oidc-token-2 in us-gov-west-1 for 900s"
+            ),
+            deploy,
+        ]
+    );
+    Ok(())
+}
+
+/// Signing in again reads the same file, so only a new token there helps.
+#[tokio::test]
+async fn an_expired_or_refused_web_identity_token_names_its_file() -> TestResult {
+    let tokens = tempfile::tempdir()?;
+    let token_file = tokens.path().join("token");
+    fs::write(&token_file, "test-oidc-token")?;
+    let config = format!(
+        "
+[profile ci]
+role_arn = {OPS_ROLE}
+web_identity_token_file = {}
+",
+        token_file.display()
+    );
+    let (_home, env) = home(&config, "", &[])?;
+    let sts = |kind, detail| Err(AwsError::new(Service::Sts, kind, detail));
+    let aws = FakeAws::default().assumes(
+        OPS_ROLE,
+        vec![
+            sts(
+                AwsErrorKind::Expired,
+                "ExpiredTokenException: Token expired",
+            ),
+            sts(
+                AwsErrorKind::Refused,
+                "IDPRejectedClaim: Incorrect token audience",
+            ),
+        ],
+    );
+    let mut app = App::start(aws, env).await?;
+    let file = token_file.display().to_string();
+    for (kind, says) in [
+        ("expired", "write a new token there, then sign in again"),
+        (
+            "accessDenied",
+            "check that the role's trust policy accepts its claims",
+        ),
+    ] {
+        let error = app
+            .fails("signIn", profile_sign_in("ci", &[])?, kind)
+            .await?;
+        let message = message(&error)?;
+        assert!(
+            message.starts_with(&format!(
+                "profile \"ci\"'s web_identity_token_file {file}: "
+            )),
+            "{error}"
+        );
+        assert!(message.contains(says), "{error}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_web_identity_profile_the_block_cannot_use_says_why_before_aws_is_called() -> TestResult {
+    let tokens = tempfile::tempdir()?;
+    let token = tokens.path().join("token");
+    fs::write(&token, "test-oidc-token")?;
+    let empty = tokens.path().join("empty");
+    fs::write(&empty, " \n")?;
+    let large = tokens.path().join("large");
+    fs::write(&large, "x".repeat(20_001))?;
+    let binary = tokens.path().join("binary");
+    fs::write(&binary, [0xff, 0xfe, 0x00])?;
+    let missing = tokens.path().join("missing");
+    let role = "role_arn = arn:aws:iam::123456789012:role/deploy";
+    let config = format!(
+        "
+[profile roleless]
+web_identity_token_file = {token}
+
+[profile relative]
+{role}
+web_identity_token_file = token
+
+[profile both]
+{role}
+source_profile = default
+web_identity_token_file = {token}
+
+[profile missing]
+{role}
+web_identity_token_file = {missing}
+
+[profile empty]
+{role}
+web_identity_token_file = {empty}
+
+[profile large]
+{role}
+web_identity_token_file = {large}
+
+[profile binary]
+{role}
+web_identity_token_file = {binary}
+",
+        token = token.display(),
+        missing = missing.display(),
+        empty = empty.display(),
+        large = large.display(),
+        binary = binary.display(),
+    );
+    let (_home, env) = home(&config, KEYS, &[])?;
+    let aws = FakeAws::default();
+    let mut app = App::start(aws.clone(), env).await?;
+    for (profile, says) in [
+        ("roleless", "has web_identity_token_file but no role_arn"),
+        (
+            "relative",
+            "profile \"relative\"'s web_identity_token_file token is not an absolute path",
+        ),
+        (
+            "both",
+            "more than one of source_profile, credential_source and web_identity_token_file",
+        ),
+        (
+            "missing",
+            &format!(
+                "profile \"missing\"'s web_identity_token_file {} does not exist",
+                missing.display()
+            ),
+        ),
+        ("empty", "is empty"),
+        ("large", "is larger than 20000 bytes"),
+        ("binary", "is not UTF-8"),
+    ] {
+        let error = app
+            .fails("signIn", profile_sign_in(profile, &[])?, "invalidParams")
+            .await?;
+        assert!(message(&error)?.contains(says), "{profile}: {error}");
+    }
+    assert_eq!(aws.sso_log(), Vec::<String>::new());
+    Ok(())
+}
+
 #[tokio::test]
 async fn the_overrides_name_the_files_and_tilde_is_the_home_directory() -> TestResult {
     let (home_dir, _) = home("", "", &[])?;
@@ -487,7 +686,10 @@ region = eu-west-1
             "imds",
             "credential_source \"Ec2InstanceMetadata\", which this block cannot reach",
         ),
-        ("sourceless", "neither source_profile nor credential_source"),
+        (
+            "sourceless",
+            "no source_profile, credential_source or web_identity_token_file",
+        ),
         ("ghostly", "there is no AWS profile \"ghost\""),
         ("slow", "duration_seconds is not a whole number"),
         ("nothing", "profile \"nothing\" has no keys"),
