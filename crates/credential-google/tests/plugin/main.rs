@@ -2,6 +2,7 @@
 //! Google, and checks every line it writes against the protocol schema.
 
 mod detect;
+mod external_account;
 mod gcloud;
 mod oauth;
 mod resume;

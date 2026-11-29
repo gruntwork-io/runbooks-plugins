@@ -1,5 +1,5 @@
-//! Google's APIs: the OAuth token and tokeninfo endpoints, and Cloud Resource
-//! Manager. [`GoogleApi`] is the only way the plugin reaches the network, and
+//! Google's APIs: the OAuth token and tokeninfo endpoints, STS, IAM
+//! Credentials, and Cloud Resource Manager. [`GoogleApi`] is the only way the plugin reaches the network, and
 //! [`HttpApi`] is the real one. Nothing outside this module names `reqwest`.
 
 use std::future::Future;
@@ -17,6 +17,12 @@ use crate::Secret;
 /// refresh token anywhere else.
 pub const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const TOKEN_INFO_URL: &str = "https://oauth2.googleapis.com/tokeninfo";
+/// Where every subject token is exchanged. An `external_account` document
+/// that names another `token_url` is refused.
+pub(crate) const STS_URL: &str = "https://sts.googleapis.com/v1/token";
+/// The service accounts a federated token impersonates are under here.
+pub(crate) const SERVICE_ACCOUNTS_URL: &str =
+    "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/";
 const PROJECTS_URL: &str = "https://cloudresourcemanager.googleapis.com/v3/projects";
 
 /// Each call's whole deadline, from connecting to the end of the body.
@@ -57,6 +63,19 @@ pub enum TokenRequest {
         /// The redirect URI the sign-in URL named.
         redirect_uri: String,
     },
+}
+
+/// An external identity's subject token, to exchange at Google's STS.
+#[derive(Clone, Debug)]
+pub struct TokenExchange {
+    /// The workload identity pool provider's resource name.
+    pub audience: String,
+    /// The RFC 8693 type of `subject_token`.
+    pub subject_token_type: String,
+    /// The token the external identity provider issued.
+    pub subject_token: Secret,
+    /// The scope the federated token is granted.
+    pub scope: &'static str,
 }
 
 /// What the token endpoint grants.
@@ -182,6 +201,21 @@ pub trait GoogleApi: Send + Sync + 'static {
         &self,
         access_token: &Secret,
     ) -> impl Future<Output = Result<TokenInfo, ApiError>> + Send;
+
+    /// Exchanges a subject token at Google's STS for a federated access token.
+    fn exchange(
+        &self,
+        exchange: &TokenExchange,
+    ) -> impl Future<Output = Result<Secret, ApiError>> + Send;
+
+    /// An access token for `service_account` with `scope`, granted to the
+    /// holder of `federated`.
+    fn impersonate(
+        &self,
+        federated: &Secret,
+        service_account: &str,
+        scope: &str,
+    ) -> impl Future<Output = Result<Secret, ApiError>> + Send;
 
     /// One page of the projects the token can see.
     fn search_projects(
@@ -331,6 +365,59 @@ impl GoogleApi for HttpApi {
         })
     }
 
+    async fn exchange(&self, exchange: &TokenExchange) -> Result<Secret, ApiError> {
+        let body = form(&[
+            (
+                "grant_type",
+                "urn:ietf:params:oauth:grant-type:token-exchange",
+            ),
+            ("audience", &exchange.audience),
+            ("scope", exchange.scope),
+            (
+                "requested_token_type",
+                "urn:ietf:params:oauth:token-type:access_token",
+            ),
+            ("subject_token", exchange.subject_token.expose()),
+            ("subject_token_type", &exchange.subject_token_type),
+        ])?;
+        let response = self
+            .client
+            .post(STS_URL)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(body)
+            .send()
+            .await
+            .map_err(|error| classify(&error))?;
+        let token: TokenBody = parse(response).await?;
+        Ok(token.access_token)
+    }
+
+    async fn impersonate(
+        &self,
+        federated: &Secret,
+        service_account: &str,
+        scope: &str,
+    ) -> Result<Secret, ApiError> {
+        let mut url = Url::parse(SERVICE_ACCOUNTS_URL).map_err(|_bad| ApiError::Malformed)?;
+        url.path_segments_mut()
+            .map_err(|()| ApiError::Malformed)?
+            .pop_if_empty()
+            .push(&format!("{service_account}:generateAccessToken"));
+        let body = serde_json::to_vec(&serde_json::json!({ "scope": [scope] }))
+            .map_err(|_unencodable| ApiError::Malformed)?;
+        let response = self
+            .client
+            .post(url)
+            .bearer_auth(federated.expose())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|error| classify(&error))?;
+        let token: ImpersonatedBody = parse(response).await?;
+        Ok(token.access_token)
+    }
+
     async fn search_projects(
         &self,
         access_token: &Secret,
@@ -471,6 +558,13 @@ struct TokenBody {
     access_token: Secret,
     #[serde(default)]
     refresh_token: Option<Secret>,
+}
+
+/// What `generateAccessToken` answers.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImpersonatedBody {
+    access_token: Secret,
 }
 
 #[derive(Deserialize)]

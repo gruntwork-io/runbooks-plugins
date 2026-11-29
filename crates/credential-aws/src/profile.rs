@@ -1,7 +1,8 @@
 //! The `profile` method: a named profile from the shared AWS files, with
-//! static keys, or a role it assumes with another profile's keys or the
-//! environment's, as the AWS CLI resolves `role_arn` with `source_profile`
-//! and `credential_source = Environment`.
+//! static keys, or a role it assumes with another profile's keys, the
+//! environment's, or an OIDC token, as the AWS CLI resolves `role_arn` with
+//! `source_profile`, `credential_source = Environment` and
+//! `web_identity_token_file`.
 
 use std::collections::HashMap;
 use std::num::ParseIntError;
@@ -11,6 +12,7 @@ use runbooks_plugin_protocol::credential::FieldChoicesItem;
 use time::OffsetDateTime;
 
 use crate::aws::{AssumeRole, AwsCredentials, PROFILE_FILE_VARIABLES, ProfileSettings, Profiles};
+use crate::credential::{Credential, WebIdentity, default_session_name};
 use crate::detect::{AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN, Environment};
 use crate::secret::Secret;
 
@@ -20,12 +22,20 @@ pub(crate) const METHOD: &str = "profile";
 /// How a profile's keys are got.
 #[derive(Clone, Debug)]
 pub(crate) struct Plan {
-    pub base: AwsCredentials,
+    /// Where the chain's first keys come from.
+    pub base: Credential,
     /// The roles to assume, each with the keys the one before it gave,
-    /// starting from `base`.
+    /// starting from `base`'s.
     pub roles: Vec<AssumeRole>,
     /// The named profile's own region.
     pub region: Option<String>,
+}
+
+/// Where a role's profile says its keys come from.
+enum RoleSource<'a> {
+    Profile(&'a str),
+    CredentialSource(&'a str),
+    WebIdentity(&'a str),
 }
 
 /// A profile the block cannot sign in with. Names profiles and settings,
@@ -51,17 +61,23 @@ pub(crate) enum ProfileError {
     )]
     Unsupported { name: String, setting: &'static str },
     #[error(
-        "profile {name:?} has no keys: give it aws_access_key_id and aws_secret_access_key, or role_arn with source_profile or credential_source"
+        "profile {name:?} has no keys: give it aws_access_key_id and aws_secret_access_key, or role_arn with source_profile, credential_source or web_identity_token_file"
     )]
     NoKeys { name: String },
     #[error("profile {name:?} has aws_access_key_id but no aws_secret_access_key: add it")]
     MissingSecret { name: String },
     #[error(
-        "profile {name:?} has role_arn but neither source_profile nor credential_source: add one"
+        "profile {name:?} has role_arn but no source_profile, credential_source or web_identity_token_file: add one"
     )]
     NoSource { name: String },
-    #[error("profile {name:?} has both source_profile and credential_source: keep one")]
-    BothSources { name: String },
+    #[error(
+        "profile {name:?} has more than one of source_profile, credential_source and web_identity_token_file: keep one"
+    )]
+    ManySources { name: String },
+    #[error(
+        "profile {name:?} has web_identity_token_file but no role_arn: add the role the token assumes"
+    )]
+    NoRole { name: String },
     #[error(
         "profile {name:?} takes its keys from credential_source {from:?}, which this block cannot reach: use credential_source = Environment, or source_profile"
     )]
@@ -122,7 +138,9 @@ const fn usable(settings: &ProfileSettings) -> bool {
     !settings.sso
         && (settings.access_key_id.is_some()
             || (settings.role_arn.is_some()
-                && (settings.source_profile.is_some() || settings.credential_source.is_some())))
+                && (settings.source_profile.is_some()
+                    || settings.credential_source.is_some()
+                    || settings.web_identity_token_file.is_some())))
 }
 
 /// The variables of `env` that say where the files are.
@@ -170,7 +188,10 @@ pub(crate) fn plan<'a>(
         // The AWS CLI's order: a role first, then static keys.
         let Some(role_arn) = &settings.role_arn else {
             if let Some(keys) = static_keys(current, settings)? {
-                break keys;
+                break Credential::Keys(keys);
+            }
+            if settings.web_identity_token_file.is_some() {
+                return Err(ProfileError::NoRole { name: at() });
             }
             return Err(match (settings.sso, settings.unsupported) {
                 (true, _) if current == name => ProfileError::Sso { name: at() },
@@ -194,41 +215,54 @@ pub(crate) fn plan<'a>(
             .map(|seconds| seconds.parse().map(Duration::from_secs))
             .transpose()
             .map_err(|source| ProfileError::Duration { name: at(), source })?;
-        roles.push(AssumeRole {
+        let role = AssumeRole {
             role_arn: role_arn.clone(),
             session_name: settings
                 .role_session_name
                 .clone()
-                .unwrap_or_else(|| format!("runbooks-{}", now.unix_timestamp())),
+                .unwrap_or_else(|| default_session_name(now)),
             external_id: settings.external_id.clone(),
             duration,
-        });
-        match (&settings.source_profile, &settings.credential_source) {
-            (Some(_), Some(_)) => return Err(ProfileError::BothSources { name: at() }),
-            (None, None) => return Err(ProfileError::NoSource { name: at() }),
-            (None, Some(source)) if source == "Environment" => {
-                break environment_keys(current, env)?;
+        };
+        match role_source(current, settings)? {
+            // AssumeRoleWithWebIdentity takes no external ID.
+            RoleSource::WebIdentity(file) => {
+                break Credential::WebIdentity(WebIdentity::new(
+                    format!("profile {current:?}'s web_identity_token_file"),
+                    file,
+                    role.role_arn,
+                    role.session_name,
+                    role.duration,
+                ));
             }
-            (None, Some(source)) => {
+            RoleSource::CredentialSource("Environment") => {
+                roles.push(role);
+                break Credential::Keys(environment_keys(current, env)?);
+            }
+            RoleSource::CredentialSource(source) => {
                 return Err(ProfileError::CredentialSource {
                     name: at(),
                     from: source.chars().take(64).collect(),
                 });
             }
             // A profile may name itself to assume its role with its own keys.
-            (Some(source), None) if source == current => {
-                break static_keys(current, settings)?
-                    .ok_or_else(|| ProfileError::NoKeys { name: at() })?;
+            RoleSource::Profile(source) if source == current => {
+                roles.push(role);
+                break Credential::Keys(
+                    static_keys(current, settings)?
+                        .ok_or_else(|| ProfileError::NoKeys { name: at() })?,
+                );
             }
-            (Some(source), None) => {
+            RoleSource::Profile(source) => {
+                roles.push(role);
                 // Each step is to a profile not yet seen, so the walk ends.
-                if seen.contains(&source.as_str()) {
+                if seen.contains(&source) {
                     return Err(ProfileError::Cycle {
                         name: name.to_owned(),
                     });
                 }
                 settings = profiles.get(source).ok_or_else(|| missing(source))?;
-                current = source.as_str();
+                current = source;
             }
         }
     };
@@ -238,6 +272,28 @@ pub(crate) fn plan<'a>(
         roles,
         region: start.region.clone(),
     })
+}
+
+/// The one source a role's profile names for its keys.
+fn role_source<'a>(
+    name: &str,
+    settings: &'a ProfileSettings,
+) -> Result<RoleSource<'a>, ProfileError> {
+    match (
+        settings.source_profile.as_deref(),
+        settings.credential_source.as_deref(),
+        settings.web_identity_token_file.as_deref(),
+    ) {
+        (Some(profile), None, None) => Ok(RoleSource::Profile(profile)),
+        (None, Some(source), None) => Ok(RoleSource::CredentialSource(source)),
+        (None, None, Some(file)) => Ok(RoleSource::WebIdentity(file)),
+        (None, None, None) => Err(ProfileError::NoSource {
+            name: name.to_owned(),
+        }),
+        _ => Err(ProfileError::ManySources {
+            name: name.to_owned(),
+        }),
+    }
 }
 
 fn static_keys(

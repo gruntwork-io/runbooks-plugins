@@ -10,6 +10,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::aws::AwsCredentials;
+use crate::credential::{Credential, WebIdentity, default_session_name};
 use crate::region::{InvalidRegion, Region};
 use crate::secret::Secret;
 
@@ -20,6 +21,9 @@ pub(crate) const AWS_REGION: &str = "AWS_REGION";
 const AWS_DEFAULT_REGION: &str = "AWS_DEFAULT_REGION";
 /// When temporary keys expire, as the AWS SDKs read it.
 pub(crate) const AWS_CREDENTIAL_EXPIRATION: &str = "AWS_CREDENTIAL_EXPIRATION";
+const AWS_ROLE_ARN: &str = "AWS_ROLE_ARN";
+const AWS_WEB_IDENTITY_TOKEN_FILE: &str = "AWS_WEB_IDENTITY_TOKEN_FILE";
+const AWS_ROLE_SESSION_NAME: &str = "AWS_ROLE_SESSION_NAME";
 
 /// The process environment `main` read at start. Its values include keys,
 /// so `Debug` shows only how many there are.
@@ -153,7 +157,7 @@ impl fmt::Display for Origin {
 #[derive(Clone, Debug)]
 pub(crate) struct Found {
     pub origin: Origin,
-    pub credentials: AwsCredentials,
+    pub credential: Credential,
     /// The region the source names, if it names one.
     pub region: Option<Region>,
 }
@@ -183,12 +187,19 @@ pub(crate) fn parse_sources(sources: Vec<Source>) -> Result<Vec<DetectSource>, I
 }
 
 impl DetectSource {
-    /// The credential this source holds: both keys must be set.
+    /// The credential this source holds: both keys, else, as the AWS SDKs
+    /// read them, a role and its token file. A web identity's session is
+    /// named for `now` when the source names none.
     ///
     /// # Errors
     ///
-    /// [`UnreadableSource`] when it holds keys and a region that is not one.
-    pub(crate) fn read(&self, env: &Environment) -> Result<Option<Found>, UnreadableSource> {
+    /// [`UnreadableSource`] when it holds a credential and a region that is
+    /// not one.
+    pub(crate) fn read(
+        &self,
+        env: &Environment,
+        now: OffsetDateTime,
+    ) -> Result<Option<Found>, UnreadableSource> {
         match self {
             Self::Env(prefix) => {
                 let p = prefix.as_ref().map_or("", |EnvPrefix(p)| p.as_str());
@@ -198,6 +209,7 @@ impl DetectSource {
                     |base| name(base),
                     &[AWS_REGION, AWS_DEFAULT_REGION],
                     Origin::Env(prefix.clone()),
+                    now,
                 )
             }
             Self::Values { values, from } => read(
@@ -205,6 +217,7 @@ impl DetectSource {
                 str::to_owned,
                 &[AWS_REGION],
                 Origin::Values { from: from.clone() },
+                now,
             ),
         }
     }
@@ -215,10 +228,9 @@ fn read<'a>(
     name: impl Fn(&str) -> String,
     region_names: &[&str],
     origin: Origin,
+    now: OffsetDateTime,
 ) -> Result<Option<Found>, UnreadableSource> {
-    let (Some(access_key_id), Some(secret_access_key)) =
-        (get(AWS_ACCESS_KEY_ID), get(AWS_SECRET_ACCESS_KEY))
-    else {
+    let Some(credential) = keys(&get).or_else(|| web_identity(&get, &name, now)) else {
         return Ok(None);
     };
     let region = region_names
@@ -231,28 +243,70 @@ fn read<'a>(
             })
         })
         .transpose()?;
+    Ok(Some(Found {
+        origin,
+        credential,
+        region,
+    }))
+}
+
+fn keys<'a>(get: &impl Fn(&str) -> Option<&'a str>) -> Option<Credential> {
+    let (Some(access_key_id), Some(secret_access_key)) =
+        (get(AWS_ACCESS_KEY_ID), get(AWS_SECRET_ACCESS_KEY))
+    else {
+        return None;
+    };
     // One that is not a date is ignored, as the app did.
     let expires_at = get(AWS_CREDENTIAL_EXPIRATION)
         .and_then(|value| OffsetDateTime::parse(value, &Rfc3339).ok());
-    Ok(Some(Found {
-        origin,
-        credentials: AwsCredentials {
-            access_key_id: access_key_id.to_owned(),
-            secret_access_key: Secret::new(secret_access_key),
-            session_token: get(AWS_SESSION_TOKEN).map(Secret::new),
-            expires_at,
-        },
-        region,
+    Some(Credential::Keys(AwsCredentials {
+        access_key_id: access_key_id.to_owned(),
+        secret_access_key: Secret::new(secret_access_key),
+        session_token: get(AWS_SESSION_TOKEN).map(Secret::new),
+        expires_at,
     }))
+}
+
+fn web_identity<'a>(
+    get: &impl Fn(&str) -> Option<&'a str>,
+    name: &impl Fn(&str) -> String,
+    now: OffsetDateTime,
+) -> Option<Credential> {
+    let (Some(role_arn), Some(token_file)) = (get(AWS_ROLE_ARN), get(AWS_WEB_IDENTITY_TOKEN_FILE))
+    else {
+        return None;
+    };
+    Some(Credential::WebIdentity(WebIdentity::new(
+        name(AWS_WEB_IDENTITY_TOKEN_FILE),
+        token_file,
+        role_arn.to_owned(),
+        get(AWS_ROLE_SESSION_NAME).map_or_else(|| default_session_name(now), str::to_owned),
+        None,
+    )))
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::path::Path;
 
     use runbooks_plugin_protocol::credential::Source;
+    use time::OffsetDateTime;
 
-    use super::{DetectSource, Environment, InvalidSource, Origin, parse_sources};
+    use super::{DetectSource, Environment, Found, InvalidSource, Origin, parse_sources};
+    use crate::aws::AwsCredentials;
+    use crate::credential::Credential;
+    use crate::secret::Secret;
+
+    const NOW: OffsetDateTime = OffsetDateTime::UNIX_EPOCH;
+
+    /// The keys a source holds.
+    fn keys(found: Option<Found>) -> Result<AwsCredentials, Box<dyn std::error::Error>> {
+        match found.map(|found| found.credential) {
+            Some(Credential::Keys(keys)) => Ok(keys),
+            _ => Err("keys".into()),
+        }
+    }
 
     fn vars(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs
@@ -276,7 +330,7 @@ mod tests {
             return Err("one source".into());
         };
         // PROD_ has no secret key, and the unprefixed one is never used.
-        assert!(prod.read(&env)?.is_none());
+        assert!(prod.read(&env, NOW)?.is_none());
 
         let env = Environment::new(vars(&[
             ("PROD_AWS_ACCESS_KEY_ID", "AKIAPROD"),
@@ -284,15 +338,16 @@ mod tests {
             ("PROD_AWS_DEFAULT_REGION", "us-gov-west-1"),
             ("PROD_AWS_CREDENTIAL_EXPIRATION", "2026-11-24T22:00:00Z"),
         ]));
-        let found = prod.read(&env)?.ok_or("found")?;
+        let found = prod.read(&env, NOW)?.ok_or("found")?;
         assert_eq!(found.origin.to_string(), "env:PROD_");
-        assert_eq!(found.credentials.access_key_id, "AKIAPROD");
-        assert_eq!(found.credentials.secret_access_key.expose(), "prod-secret");
         assert_eq!(
-            found.region.map(|r| r.to_string()).as_deref(),
+            found.region.as_ref().map(ToString::to_string).as_deref(),
             Some("us-gov-west-1")
         );
-        assert!(found.credentials.expires_at.is_some());
+        let keys = keys(Some(found))?;
+        assert_eq!(keys.access_key_id, "AKIAPROD");
+        assert_eq!(keys.secret_access_key.expose(), "prod-secret");
+        assert!(keys.expires_at.is_some());
         Ok(())
     }
 
@@ -307,7 +362,7 @@ mod tests {
             ]),
             from: "keys".to_owned(),
         };
-        let found = source.read(&Environment::default())?.ok_or("found")?;
+        let found = source.read(&Environment::default(), NOW)?.ok_or("found")?;
         assert_eq!(
             found.origin,
             Origin::Values {
@@ -319,9 +374,47 @@ mod tests {
             ("values".to_owned(), "keys".to_owned()),
             "the method is values, and the source is the block"
         );
-        assert!(found.credentials.session_token.is_none());
-        assert!(found.credentials.expires_at.is_none());
         assert!(found.region.is_none());
+        let keys = keys(Some(found))?;
+        assert!(keys.session_token.is_none());
+        assert!(keys.expires_at.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_role_and_its_token_file_are_read_when_there_are_no_keys()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pair = [
+            ("CI_AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/ci"),
+            ("CI_AWS_WEB_IDENTITY_TOKEN_FILE", "/abs/path/token"),
+            ("CI_AWS_ROLE_SESSION_NAME", "ci-run"),
+        ];
+        let sources = parse_sources(vec![Source::Env {
+            prefix: Some("CI_".to_owned()),
+        }])?;
+        let [ci] = sources.as_slice() else {
+            return Err("one source".into());
+        };
+        let read = |pairs: &[(&str, &str)]| ci.read(&Environment::new(vars(pairs)), NOW);
+        let Some(Credential::WebIdentity(web)) = read(&pair)?.map(|found| found.credential) else {
+            return Err("a web identity".into());
+        };
+        assert_eq!(web.setting(), "CI_AWS_WEB_IDENTITY_TOKEN_FILE");
+        assert_eq!(web.token_file(), Path::new("/abs/path/token"));
+        let request = web.request(Secret::new("test-oidc-token"));
+        assert_eq!(request.role_arn, "arn:aws:iam::123456789012:role/ci");
+        assert_eq!(request.session_name, "ci-run");
+
+        let keys = [
+            ("CI_AWS_ACCESS_KEY_ID", "AKIA"),
+            ("CI_AWS_SECRET_ACCESS_KEY", "secret"),
+        ];
+        assert!(matches!(
+            read(&[pair.as_slice(), &keys].concat())?.map(|found| found.credential),
+            Some(Credential::Keys(_))
+        ));
+        assert!(read(&pair[..1])?.is_none());
+        assert!(read(&pair[1..])?.is_none());
         Ok(())
     }
 
@@ -332,7 +425,10 @@ mod tests {
             ("AWS_SECRET_ACCESS_KEY", "secret"),
             ("AWS_REGION", "US-EAST-1"),
         ]));
-        let error = DetectSource::Env(None).read(&env).err().ok_or("an error")?;
+        let error = DetectSource::Env(None)
+            .read(&env, NOW)
+            .err()
+            .ok_or("an error")?;
         assert_eq!(error.variable, "AWS_REGION");
         assert_eq!(error.source.value.as_deref(), Some("US-EAST-1"));
         Ok(())

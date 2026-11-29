@@ -11,6 +11,7 @@
 mod api;
 mod credential;
 mod crypto;
+mod external_account;
 mod files;
 mod gcloud;
 mod oauth;
@@ -22,7 +23,7 @@ mod sources;
 
 pub use api::{
     ApiError, GoogleApi, HttpApi, MAX_RESPONSE_BYTES, Network, NetworkError, OAuthError, Project,
-    ProjectPage, TIMEOUT, TOKEN_URL, Token, TokenInfo, TokenRequest,
+    ProjectPage, TIMEOUT, TOKEN_URL, Token, TokenExchange, TokenInfo, TokenRequest,
 };
 pub use plugin::{Connect, GooglePlugin, Host, MAX_PAGES, MAX_PROJECTS};
 pub use secret::Secret;
