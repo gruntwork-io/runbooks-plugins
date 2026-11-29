@@ -23,9 +23,10 @@ use runbooks_plugin_protocol::credential::{
 };
 use runbooks_plugin_transport::{CredentialPlugin, PluginError, Prompts};
 use serde_json::Map;
+use time::OffsetDateTime;
 use tokio::sync::{Mutex, oneshot};
 
-use crate::az::{Az, AzDir, Interactive, Listing};
+use crate::az::{Az, AzDir, Interactive, Listing, Token};
 use crate::choose::{self, Pins, Resolution, TenantPin};
 use crate::claims::Principal;
 use crate::describe::{self, CLI_SOURCE, SUBSCRIPTION_LEVEL, TENANT_LEVEL};
@@ -77,6 +78,8 @@ pub struct AzurePlugin<C: Connect> {
     /// person's own `az` login is.
     host: Host,
     connect: C,
+    /// The clock, for a federated sign-in's expiry.
+    now: fn() -> OffsetDateTime,
     configured: OnceLock<Configured<C::Az>>,
     /// The block's sign-in. Every call but the interactive part of `signIn`
     /// holds it, so calls change it one at a time.
@@ -101,11 +104,13 @@ struct Configured<A> {
 
 impl<C: Connect> AzurePlugin<C> {
     /// `host` is the environment `main` read: the `cli` source copies its
-    /// `az` login, and the `env` source reads its variables.
-    pub fn new(host: Host, connect: C) -> Self {
+    /// `az` login, and the `env` source reads its variables. `now` is the
+    /// clock.
+    pub fn new(host: Host, connect: C, now: fn() -> OffsetDateTime) -> Self {
         Self {
             host,
             connect,
+            now,
             configured: OnceLock::new(),
             session: Mutex::new(None),
         }
@@ -452,7 +457,10 @@ async fn establish<A: Az>(
     constraints: &Constraints,
     service_principal: Option<ServicePrincipal>,
 ) -> Result<Session, PluginError> {
-    let home = az.principal(&dir, None).await?;
+    let Token {
+        principal: home,
+        expires_at,
+    } = az.token(&dir, None).await?;
     let tenant = match &constraints.tenant {
         None => None,
         Some(TenantRef::Id(id)) => Some(TenantPin {
@@ -460,7 +468,7 @@ async fn establish<A: Az>(
             written: id.to_string(),
         }),
         Some(domain @ TenantRef::Domain(written)) => Some(TenantPin {
-            id: az.principal(&dir, Some(domain)).await?.tenant_id,
+            id: az.token(&dir, Some(domain)).await?.principal.tenant_id,
             written: written.clone(),
         }),
     };
@@ -489,6 +497,7 @@ async fn establish<A: Az>(
         roles: constraints.roles.clone(),
         stage: Stage::Choosing { tenant: None },
         service_principal,
+        token_expires_at: expires_at,
     };
     session.stage = match resolution {
         Resolution::Chosen {
@@ -500,6 +509,17 @@ async fn establish<A: Az>(
     Ok(session)
 }
 
+/// Signs `principal` in to `dir` again, so a token file is read afresh, and
+/// answers the new access token's expiry.
+async fn renew<A: Az>(
+    az: &A,
+    dir: &AzDir,
+    principal: &ServicePrincipal,
+) -> Result<Option<OffsetDateTime>, PluginError> {
+    az.login_service_principal(dir, principal).await?;
+    Ok(az.token(dir, None).await?.expires_at)
+}
+
 /// Signs `session` in to `tenant`, makes `subscription` the default for a
 /// bare `az`, and checks the required roles there.
 async fn commit<A: Az>(
@@ -509,8 +529,9 @@ async fn commit<A: Az>(
     subscription: Option<&SubscriptionId>,
 ) -> Result<Chosen, PluginError> {
     let principal = az
-        .principal(&session.dir, Some(&TenantRef::Id(tenant.clone())))
-        .await?;
+        .token(&session.dir, Some(&TenantRef::Id(tenant.clone())))
+        .await?
+        .principal;
     if let Some(subscription) = subscription {
         az.set_subscription(&session.dir, subscription).await?;
     }
@@ -775,20 +796,23 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
     }
 
     async fn env(&self) -> Result<EnvResult, PluginError> {
-        let held = self.session.lock().await;
-        let session = held.as_ref().ok_or_else(not_signed_in)?;
+        let mut held = self.session.lock().await;
+        let session = held.as_mut().ok_or_else(not_signed_in)?;
         let Stage::Ready(chosen) = &session.stage else {
             return Err(PluginError::new(
                 ErrorKind::NotSignedIn,
                 "Choose a tenant and subscription first.",
             ));
         };
+        if let Some(principal) = session.renewal((self.now)()) {
+            session.token_expires_at = renew(&self.configured()?.az, &session.dir, principal)
+                .await
+                .map_err(|error| error.context("renewing the federated sign-in"))?;
+        }
         let values = session.env(chosen);
+        let expires_at = session.expires_at().map(Into::into);
         drop(held);
-        Ok(EnvResult {
-            expires_at: None,
-            values,
-        })
+        Ok(EnvResult { expires_at, values })
     }
 
     async fn sign_out(&self) -> Result<SignOutResult, PluginError> {

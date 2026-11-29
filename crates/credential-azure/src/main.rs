@@ -7,11 +7,12 @@ use std::process::ExitCode;
 use runbooks_credential_azure::host::Host;
 use runbooks_credential_azure::{AzurePlugin, InstalledAz};
 use runbooks_plugin_transport::serve_stdio;
+use time::OffsetDateTime;
 
 fn main() -> ExitCode {
     let host = Host::new(std::env::vars_os(), cfg!(windows));
     let az = InstalledAz::new(host.find_program("az"), host.az_env(), host.tree_killer());
-    let plugin = AzurePlugin::new(host, az);
+    let plugin = AzurePlugin::new(host, az, OffsetDateTime::now_utc);
 
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()

@@ -23,7 +23,7 @@ use crate::hanging_az::{self, HangingAz};
 use crate::scripted_az::{self, DEVICE_LINE, ScriptedAz, token};
 use crate::support::{
     App, TestResult, WAIT, assert_valid, at, detect_params, env_value, error_kind, error_message,
-    host, runbooks_limits, sign_in_dirs, sign_in_params,
+    host, now, runbooks_limits, sign_in_dirs, sign_in_params,
 };
 
 fn installed(scripted: &ScriptedAz) -> InstalledAz {
@@ -35,7 +35,7 @@ fn installed(scripted: &ScriptedAz) -> InstalledAz {
 }
 
 async fn start(az: InstalledAz, state: &Path) -> Result<App, Box<dyn Error>> {
-    let mut app = App::start(AzurePlugin::new(host([]), az))?;
+    let mut app = App::start(AzurePlugin::new(host([]), az, now))?;
     app.configure(state).await?;
     Ok(app)
 }
@@ -257,7 +257,7 @@ async fn with_no_az_on_path_detecting_a_credential_is_tool_missing() -> TestResu
 
 /// Each method's `unavailable` in `configure`'s answer, or null.
 async fn unavailable(az: InstalledAz, state: &Path) -> Result<Vec<Value>, Box<dyn Error>> {
-    let mut app = App::start(AzurePlugin::new(host([]), az))?;
+    let mut app = App::start(AzurePlugin::new(host([]), az, now))?;
     let configured = app.configure(state).await?;
     Ok(configured
         .pointer("/methods")
@@ -397,7 +397,7 @@ async fn detect_fetches_the_subscriptions_of_the_persons_login_again() -> TestRe
         "AZURE_CONFIG_DIR".into(),
         local.path().as_os_str().to_owned(),
     )]);
-    let mut app = App::start(AzurePlugin::new(host, installed(&scripted)))?;
+    let mut app = App::start(AzurePlugin::new(host, installed(&scripted), now))?;
     app.configure(state.path()).await?;
     let cli = detect_params(
         &json!([{"kind": "named", "name": "cli"}]),
@@ -434,7 +434,7 @@ async fn a_local_login_az_cannot_use_is_not_found() -> TestResult {
         "AZURE_CONFIG_DIR".into(),
         local.path().as_os_str().to_owned(),
     )]);
-    let mut app = App::start(AzurePlugin::new(host, installed(&scripted)))?;
+    let mut app = App::start(AzurePlugin::new(host, installed(&scripted), now))?;
     app.configure(state.path()).await?;
     let cli = detect_params(
         &json!([{"kind": "named", "name": "cli"}]),

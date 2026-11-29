@@ -14,6 +14,7 @@ use runbooks_plugin_protocol::credential::ErrorKind;
 use runbooks_plugin_transport::PluginError;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use time::OffsetDateTime;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::oneshot;
@@ -123,6 +124,15 @@ pub struct Tenant {
     pub name: Option<String>,
 }
 
+/// What an access token from `az account get-access-token` says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Token {
+    /// Who it was issued to.
+    pub principal: Principal,
+    /// When it expires, if `az` says.
+    pub expires_at: Option<OffsetDateTime>,
+}
+
 /// The Azure CLI, in Azure's terms. Every call names the config directory
 /// of the sign-in it is about. Dropping a call's future stops its `az`.
 pub trait Az: Send + Sync + 'static {
@@ -149,12 +159,12 @@ pub trait Az: Send + Sync + 'static {
         principal: &ServicePrincipal,
     ) -> impl Future<Output = Result<(), PluginError>> + Send;
 
-    /// Who `dir` is signed in as, in `tenant` or in its default tenant.
-    fn principal(
+    /// `dir`'s access token, in `tenant` or in its default tenant.
+    fn token(
         &self,
         dir: &AzDir,
         tenant: Option<&TenantRef>,
-    ) -> impl Future<Output = Result<Principal, PluginError>> + Send;
+    ) -> impl Future<Output = Result<Token, PluginError>> + Send;
 
     /// The subscriptions and tenants `dir`'s login can use, from `listing`.
     fn accounts(
@@ -421,21 +431,19 @@ impl Az for AzCli {
             .map(drop)
     }
 
-    async fn principal(
-        &self,
-        dir: &AzDir,
-        tenant: Option<&TenantRef>,
-    ) -> Result<Principal, PluginError> {
+    async fn token(&self, dir: &AzDir, tenant: Option<&TenantRef>) -> Result<Token, PluginError> {
         #[derive(Deserialize)]
-        struct Token {
+        struct Answer {
             #[serde(rename = "accessToken")]
             access_token: String,
+            /// Unix seconds. An older `az` doesn't give it.
+            expires_on: Option<i64>,
         }
         let mut args = vec!["account", "get-access-token"];
         if let Some(tenant) = tenant {
             args.extend(["--tenant", tenant.as_str()]);
         }
-        let token: Token = self
+        let answer: Answer = self
             .run_json(dir, "az account get-access-token", &args)
             .await
             .map_err(|error| match tenant {
@@ -448,11 +456,26 @@ impl Az for AzCli {
                 ),
                 _ => error,
             })?;
-        principal_of_token(&token.access_token).ok_or_else(|| {
+        let principal = principal_of_token(&answer.access_token).ok_or_else(|| {
             PluginError::new(
                 ErrorKind::Internal,
                 "the Azure CLI's token does not say who is signed in",
             )
+        })?;
+        let expires_at = answer
+            .expires_on
+            .map(|seconds| {
+                OffsetDateTime::from_unix_timestamp(seconds).map_err(|error| {
+                    PluginError::new(
+                        ErrorKind::Internal,
+                        format!("the Azure CLI's token expiry {seconds} is not a time: {error}"),
+                    )
+                })
+            })
+            .transpose()?;
+        Ok(Token {
+            principal,
+            expires_at,
         })
     }
 
