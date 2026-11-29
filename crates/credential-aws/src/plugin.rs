@@ -633,6 +633,7 @@ impl<A: Aws, C: Clock> CredentialPlugin for AwsPlugin<A, C> {
             let region = found.region.unwrap_or_else(|| default_region.clone());
             let origin = found.origin.to_string();
             let source = found.origin.source();
+            let variables = found.origin.variables();
             match self
                 .check(
                     found.credentials,
@@ -649,7 +650,7 @@ impl<A: Aws, C: Clock> CredentialPlugin for AwsPlugin<A, C> {
                     return Ok(DetectResult::found(identity, source));
                 }
                 Err(error) => {
-                    first_failure.get_or_insert(error);
+                    first_failure.get_or_insert_with(|| error.context(&variables));
                 }
             }
         }
