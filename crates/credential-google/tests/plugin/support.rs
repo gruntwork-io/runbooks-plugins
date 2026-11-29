@@ -15,8 +15,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jsonschema::{Draft, Registry, Validator};
 use reqwest::Url;
 use runbooks_credential_google::{
-    ApiError, GoogleApi, GooglePlugin, Host, OAuthError, Project, ProjectPage, Secret, Token,
-    TokenExchange, TokenInfo, TokenRequest,
+    ApiError, FetchError, GoogleApi, GooglePlugin, Host, OAuthError, Project, ProjectPage, Secret,
+    SubjectRequest, Token, TokenExchange, TokenInfo, TokenRequest,
 };
 use runbooks_plugin_protocol::PROTOCOL_VERSION;
 use runbooks_plugin_transport::{OwnerOnly, ServeError, serve};
@@ -96,7 +96,9 @@ struct GoogleState {
     /// What `projects.get` answers when it isn't one of `projects`.
     denied: Vec<String>,
     token_requests: Vec<TokenRequest>,
-    /// Each STS exchange and impersonation, as a line.
+    /// What a subject token URL answers: its body, or an HTTP status.
+    urls: HashMap<String, Result<String, u16>>,
+    /// Each subject token fetch, STS exchange and impersonation, as a line.
     federation: Vec<String>,
     page_sizes: Vec<u32>,
     /// Every search page is empty and names another.
@@ -134,6 +136,11 @@ impl Google {
                 state: state.map(str::to_owned),
             });
         });
+        self
+    }
+
+    pub(crate) fn url(&self, url: &str, answer: Result<String, u16>) -> &Self {
+        self.with(|state| state.urls.insert(url.to_owned(), answer));
         self
     }
 
@@ -278,6 +285,22 @@ impl GoogleApi for Google {
                     expires_at: grant.expires_at,
                 }),
         )
+    }
+
+    /// Answers with what `urls` holds for the URL, or 404.
+    fn subject_token(
+        &self,
+        request: &SubjectRequest,
+    ) -> impl Future<Output = Result<Vec<u8>, FetchError>> + Send {
+        let url = request.url();
+        future::ready(self.with(|state| {
+            state.federation.push(format!("fetch {url}"));
+            match state.urls.get(url) {
+                Some(Ok(body)) => Ok(body.clone().into_bytes()),
+                Some(Err(status)) => Err(FetchError::Status(*status)),
+                None => Err(FetchError::Status(404)),
+            }
+        }))
     }
 
     /// Grants the token `tokens` holds under the subject token.

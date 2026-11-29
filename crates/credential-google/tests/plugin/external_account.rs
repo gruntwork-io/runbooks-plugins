@@ -14,6 +14,9 @@ const JWT: &str = "urn:ietf:params:oauth:token-type:jwt";
 const SUBJECT_TOKEN: &str = "eyJ.SENTINEL-SUBJECT-TOKEN";
 const FEDERATED_TOKEN: &str = "ya29.SENTINEL-FEDERATED";
 const IMPERSONATED_TOKEN: &str = "ya29.impersonated";
+/// An OIDC token request URL, as GitHub Actions gives one.
+const TOKEN_REQUEST_URL: &str = "https://token.actions.example.invalid/idtoken?audience=sts";
+const REQUEST_TOKEN: &str = "SENTINEL-REQUEST-TOKEN";
 
 /// What `gcloud iam workload-identity-pools create-cred-config` writes for
 /// a token in `token_file`.
@@ -151,6 +154,102 @@ async fn an_account_named_by_unique_id_is_a_service_account() -> TestResult {
     Ok(())
 }
 
+/// What google-github-actions/auth writes, at `dir/credentials.json`: a
+/// `url` source on GitHub's OIDC token request URL, whose answer's `value`
+/// is the subject token.
+fn url_account(dir: &Path) -> TestResult<String> {
+    let mut document: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&external_account(&dir.join("token"))?)?;
+    document.insert(
+        "credential_source".to_owned(),
+        json!({
+            "url": TOKEN_REQUEST_URL,
+            "headers": {"Authorization": format!("Bearer {REQUEST_TOKEN}")},
+            "format": {"type": "json", "subject_token_field_name": "value"},
+        }),
+    );
+    let path = dir.join("credentials.json");
+    std::fs::write(&path, serde_json::to_vec(&document)?)?;
+    Ok(path.to_str().ok_or("a UTF-8 path")?.to_owned())
+}
+
+#[tokio::test]
+async fn a_url_source_answers_the_subject_token_to_exchange() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = url_account(dir.path())?;
+    let google = pool();
+    google.url(
+        TOKEN_REQUEST_URL,
+        Ok(json!({"count": 1, "value": SUBJECT_TOKEN}).to_string()),
+    );
+    let mut app = App::start(&[("GOOGLE_APPLICATION_CREDENTIALS", &path)], &google)?;
+    app.configure(&dir.path().join("state")).await?;
+
+    let found = app
+        .ok("detect", "detectResult", detect(&json!([{"kind": "env"}])))
+        .await?;
+    assert_eq!(at(&found, "/identity/principal"), json!(POOL_SA), "{found}");
+    assert_eq!(
+        google.federation(),
+        [
+            format!("fetch {TOKEN_REQUEST_URL}"),
+            format!("exchange {SUBJECT_TOKEN} for {AUDIENCE} as {JWT}"),
+            format!("impersonate {POOL_SA} with {FEDERATED_TOKEN}"),
+        ]
+    );
+    for (method, line) in app.close().await? {
+        for token in [
+            REQUEST_TOKEN,
+            SUBJECT_TOKEN,
+            FEDERATED_TOKEN,
+            IMPERSONATED_TOKEN,
+        ] {
+            assert!(!line.contains(token), "{method}: {line}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_url_that_refuses_or_answers_no_token_is_named_without_its_address() -> TestResult {
+    let cases = [
+        (
+            Err(401),
+            "accessDenied",
+            "credential_source.url answered HTTP 401: check its headers",
+        ),
+        (
+            Err(503),
+            "network",
+            "credential_source.url answered HTTP 503. Try again.",
+        ),
+        (
+            Ok(json!({"count": 1}).to_string()),
+            "invalidParams",
+            "credential_source.url's answer is not a JSON object with a string \"value\"",
+        ),
+    ];
+    for (answer, kind, expected) in cases {
+        let dir = tempfile::tempdir()?;
+        let path = url_account(dir.path())?;
+        let google = pool();
+        google.url(TOKEN_REQUEST_URL, answer);
+        let mut app = App::start(&[("GOOGLE_APPLICATION_CREDENTIALS", &path)], &google)?;
+        app.configure(&dir.path().join("state")).await?;
+        let error = app
+            .error("detect", detect(&json!([{"kind": "env"}])), kind)
+            .await?;
+        let message = at(&error, "/message");
+        let message = message.as_str().ok_or("message")?;
+        assert!(
+            message.contains(expected) && !message.contains("token.actions.example.invalid"),
+            "{error}"
+        );
+        assert_eq!(google.federation(), [format!("fetch {TOKEN_REQUEST_URL}")]);
+    }
+    Ok(())
+}
+
 /// The message detect fails with, for the document in `dir` after `google`
 /// answers.
 async fn refusal(dir: &Path, google: &crate::support::Google, kind: &str) -> TestResult<String> {
@@ -170,7 +269,7 @@ async fn a_refused_exchange_or_impersonation_says_what_to_fix() -> TestResult {
     let message = refusal(dir.path(), &google(), "accessDenied").await?;
     assert!(
         message.contains(&format!("credential_source.file {}", token_file.display()))
-            && message.contains("write a fresh token"),
+            && message.contains("check that it hasn't expired"),
         "{message}"
     );
 

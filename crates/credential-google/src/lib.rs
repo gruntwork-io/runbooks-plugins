@@ -22,8 +22,9 @@ mod settings;
 mod sources;
 
 pub use api::{
-    ApiError, GoogleApi, HttpApi, MAX_RESPONSE_BYTES, Network, NetworkError, OAuthError, Project,
-    ProjectPage, TIMEOUT, TOKEN_URL, Token, TokenExchange, TokenInfo, TokenRequest,
+    ApiError, FetchError, GoogleApi, HttpApi, MAX_RESPONSE_BYTES, MAX_SUBJECT_TOKEN_BYTES, Network,
+    NetworkError, OAuthError, Project, ProjectPage, SubjectRequest, SubjectRequestError, TIMEOUT,
+    TOKEN_URL, Token, TokenExchange, TokenInfo, TokenRequest,
 };
 pub use plugin::{Connect, GooglePlugin, Host, MAX_PAGES, MAX_PROJECTS};
 pub use secret::Secret;

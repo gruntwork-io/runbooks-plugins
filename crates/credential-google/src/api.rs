@@ -1,11 +1,15 @@
 //! Google's APIs: the OAuth token and tokeninfo endpoints, STS, IAM
-//! Credentials, and Cloud Resource Manager. [`GoogleApi`] is the only way the plugin reaches the network, and
-//! [`HttpApi`] is the real one. Nothing outside this module names `reqwest`.
+//! Credentials, and Cloud Resource Manager, plus the URL an
+//! `external_account` names for its subject token. [`GoogleApi`] is the
+//! only way the plugin reaches the network, and [`HttpApi`] is the real one.
+//! Nothing outside this module names `reqwest`.
 
+use std::fmt;
 use std::future::Future;
 use std::io;
 use std::time::Duration;
 
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, Response, StatusCode, Url, header};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -31,6 +35,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The largest answer read. Google's are a few kilobytes; a page of 1000
 /// projects is about 300.
 pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+/// The largest subject token read, from a file or a URL's answer. An OIDC
+/// token is a few kilobytes.
+pub const MAX_SUBJECT_TOKEN_BYTES: usize = 64 * 1024;
 
 /// A request to the token endpoint.
 #[derive(Clone, Debug)]
@@ -76,6 +83,119 @@ pub struct TokenExchange {
     pub subject_token: Secret,
     /// The scope the federated token is granted.
     pub scope: &'static str,
+}
+
+/// A `url` `credential_source`: the GET whose answer holds a subject token.
+#[derive(Clone)]
+pub struct SubjectRequest {
+    url: Url,
+    headers: HeaderMap,
+}
+
+/// Why [`SubjectRequest::new`] refused its URL or a header.
+#[derive(Debug, thiserror::Error)]
+pub enum SubjectRequestError {
+    /// The URL is not an `https` URL.
+    #[error("is not an https URL")]
+    NotHttps,
+    /// A header's name or value can't be sent over HTTP.
+    #[error("has a header HTTP can't send")]
+    Header,
+}
+
+impl SubjectRequest {
+    /// A GET of `url` with `headers`, whose values are kept secret.
+    ///
+    /// # Errors
+    ///
+    /// [`SubjectRequestError`] if `url` isn't `https`, or HTTP can't carry a
+    /// header's name or value.
+    pub fn new<'a>(
+        url: &str,
+        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<Self, SubjectRequestError> {
+        let url = Url::parse(url)
+            .ok()
+            .filter(|url| url.scheme() == "https")
+            .ok_or(SubjectRequestError::NotHttps)?;
+        let mut map = HeaderMap::new();
+        for (name, value) in headers {
+            let name = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_invalid| SubjectRequestError::Header)?;
+            let mut value =
+                HeaderValue::from_str(value).map_err(|_invalid| SubjectRequestError::Header)?;
+            value.set_sensitive(true);
+            map.append(name, value);
+        }
+        Ok(Self { url, headers: map })
+    }
+
+    /// The URL, as parsed.
+    #[must_use]
+    pub fn url(&self) -> &str {
+        self.url.as_str()
+    }
+}
+
+/// Shows only the host: the URL's query and the headers can hold secrets.
+impl fmt::Debug for SubjectRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SubjectRequest")
+            .field("host", &self.url.host_str())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why a [`SubjectRequest`] got no subject token. Carries nothing of the
+/// URL, which can hold a secret.
+#[derive(Debug, thiserror::Error)]
+pub enum FetchError {
+    /// The URL answered with an error status.
+    #[error("answered HTTP {0}")]
+    Status(u16),
+    /// The connection failed.
+    #[error("could not be reached")]
+    Connect,
+    /// The TLS handshake failed.
+    #[error("failed the TLS handshake")]
+    Tls,
+    /// No answer within [`TIMEOUT`].
+    #[error("did not answer within {} seconds", TIMEOUT.as_secs())]
+    TimedOut,
+    /// The answer is larger than [`MAX_SUBJECT_TOKEN_BYTES`].
+    #[error("answered more than {MAX_SUBJECT_TOKEN_BYTES} bytes")]
+    TooLarge,
+}
+
+/// Why a request got no answer to read.
+#[derive(Clone, Copy, Debug)]
+enum Failure {
+    Connect,
+    Tls,
+    TimedOut,
+    TooLarge,
+}
+
+impl From<Failure> for ApiError {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::Connect => Self::Connect,
+            Failure::Tls => Self::Tls,
+            Failure::TimedOut => Self::TimedOut,
+            Failure::TooLarge => Self::TooLarge,
+        }
+    }
+}
+
+impl From<Failure> for FetchError {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::Connect => Self::Connect,
+            Failure::Tls => Self::Tls,
+            Failure::TimedOut => Self::TimedOut,
+            Failure::TooLarge => Self::TooLarge,
+        }
+    }
 }
 
 /// What the token endpoint grants.
@@ -201,6 +321,12 @@ pub trait GoogleApi: Send + Sync + 'static {
         &self,
         access_token: &Secret,
     ) -> impl Future<Output = Result<TokenInfo, ApiError>> + Send;
+
+    /// The body `request` answers, up to [`MAX_SUBJECT_TOKEN_BYTES`].
+    fn subject_token(
+        &self,
+        request: &SubjectRequest,
+    ) -> impl Future<Output = Result<Vec<u8>, FetchError>> + Send;
 
     /// Exchanges a subject token at Google's STS for a federated access token.
     fn exchange(
@@ -365,6 +491,21 @@ impl GoogleApi for HttpApi {
         })
     }
 
+    async fn subject_token(&self, request: &SubjectRequest) -> Result<Vec<u8>, FetchError> {
+        let response = self
+            .client
+            .get(request.url.clone())
+            .headers(request.headers.clone())
+            .send()
+            .await
+            .map_err(|error| classify(&error))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(FetchError::Status(status.as_u16()));
+        }
+        Ok(read_body(response, MAX_SUBJECT_TOKEN_BYTES).await?)
+    }
+
     async fn exchange(&self, exchange: &TokenExchange) -> Result<Secret, ApiError> {
         let body = form(&[
             (
@@ -484,9 +625,9 @@ fn form(pairs: &[(&str, &str)]) -> Result<String, ApiError> {
     Ok(scratch.query().unwrap_or_default().to_owned())
 }
 
-fn classify(error: &reqwest::Error) -> ApiError {
+fn classify(error: &reqwest::Error) -> Failure {
     if error.is_timeout() {
-        return ApiError::TimedOut;
+        return Failure::TimedOut;
     }
     // rustls reports a failed handshake through tokio-rustls as an
     // `InvalidData` I/O error; nothing else on the connect path does.
@@ -496,24 +637,30 @@ fn classify(error: &reqwest::Error) -> ApiError {
             .downcast_ref::<io::Error>()
             .is_some_and(|io| io.kind() == io::ErrorKind::InvalidData)
         {
-            return ApiError::Tls;
+            return Failure::Tls;
         }
         source = current.source();
     }
-    ApiError::Connect
+    Failure::Connect
 }
 
-/// The response's JSON if its status is a success, or its error as typed
-/// fields. The body is read up to [`MAX_RESPONSE_BYTES`].
-async fn parse<T: DeserializeOwned>(mut response: Response) -> Result<T, ApiError> {
-    let status = response.status();
+/// The body, up to `limit` bytes.
+async fn read_body(mut response: Response, limit: usize) -> Result<Vec<u8>, Failure> {
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|error| classify(&error))? {
-        if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
-            return Err(ApiError::TooLarge);
+        if body.len() + chunk.len() > limit {
+            return Err(Failure::TooLarge);
         }
         body.extend_from_slice(&chunk);
     }
+    Ok(body)
+}
+
+/// The response's JSON if its status is a success, or its error as typed
+/// fields.
+async fn parse<T: DeserializeOwned>(response: Response) -> Result<T, ApiError> {
+    let status = response.status();
+    let body = read_body(response, MAX_RESPONSE_BYTES).await?;
     if status.is_success() {
         // serde's message can quote the body, which may hold a token.
         return serde_json::from_slice(&body).map_err(|_mismatch| ApiError::Malformed);
@@ -665,8 +812,8 @@ mod tests {
     use tokio::task::JoinHandle;
 
     use super::{
-        ApiError, GoogleApi, HttpApi, Network, NetworkError, OAuthError, StatusCode, error_from,
-        form,
+        ApiError, GoogleApi, HeaderValue, HttpApi, Network, NetworkError, OAuthError, StatusCode,
+        SubjectRequest, error_from, form,
     };
     use crate::Secret;
 
@@ -734,6 +881,21 @@ mod tests {
             "{head}"
         );
         assert!(!head.contains(TOKEN), "the proxy saw the token: {head}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_subject_request_shows_only_its_host_and_marks_its_headers_sensitive() -> TestResult {
+        let request = SubjectRequest::new(
+            "https://token.example.invalid/idtoken?sig=SENTINEL-QUERY",
+            [("Authorization", "Bearer SENTINEL-HEADER")],
+        )?;
+        let shown = format!("{request:?}");
+        assert!(
+            shown.contains("token.example.invalid") && !shown.contains("SENTINEL"),
+            "{shown}"
+        );
+        assert!(request.headers.values().all(HeaderValue::is_sensitive));
         Ok(())
     }
 

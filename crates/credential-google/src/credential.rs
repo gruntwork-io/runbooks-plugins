@@ -145,13 +145,21 @@ pub(crate) enum DocumentError {
     )]
     NoImpersonation,
     #[error(
-        "has credential_source.{0}, which this plugin can't use: it reads a subject token from credential_source.file"
+        "has credential_source.{0}, which this plugin can't use: it reads a subject token from credential_source.file or credential_source.url"
     )]
     OtherSource(&'static str),
-    #[error("has a credential_source this plugin can't read: expected only file and format")]
-    UnsupportedSource,
+    #[error("has both credential_source.file and credential_source.url: expected one")]
+    FileAndUrl,
+    #[error("has a credential_source this plugin can't read: expected only {}", .0.join(", "))]
+    UnsupportedSource(&'static [&'static str]),
     #[error("has a credential_source.file that is not an absolute path")]
     RelativeFile,
+    #[error("has a credential_source.url that is not an https URL")]
+    NotHttpsUrl,
+    #[error(
+        "has credential_source.headers that HTTP can't send: expected an object of header names and string values"
+    )]
+    BadHeaders,
     #[error("has a credential_source.format type other than text or json")]
     UnsupportedFormat,
 }
@@ -342,7 +350,7 @@ pub(crate) fn api_error(error: &ApiError, origin: Origin) -> PluginError {
         ),
         (ApiError::Refused(OAuthError::InvalidGrant), Origin::ExternalAccount) => (
             ErrorKind::AccessDenied,
-            "Google's Security Token Service refused the subject token: write a fresh token there, or check that the workload identity pool provider accepts its issuer, audience and attribute condition.".to_owned(),
+            "Google's Security Token Service refused the subject token: check that it hasn't expired, and that the workload identity pool provider accepts its issuer, audience and attribute condition.".to_owned(),
         ),
         (
             ApiError::Refused(OAuthError::InvalidGrant | OAuthError::InvalidToken),
