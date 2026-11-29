@@ -350,7 +350,7 @@ pub(crate) fn api_error(error: &ApiError, origin: Origin) -> PluginError {
         ),
         (ApiError::Refused(OAuthError::InvalidGrant), Origin::ExternalAccount) => (
             ErrorKind::AccessDenied,
-            "Google's Security Token Service refused the subject token: write a fresh token there, or check that the workload identity pool provider accepts its issuer, audience and attribute condition.".to_owned(),
+            "Google's Security Token Service refused the subject token: check that it hasn't expired, and that the workload identity pool provider accepts its issuer, audience and attribute condition.".to_owned(),
         ),
         (
             ApiError::Refused(OAuthError::InvalidGrant | OAuthError::InvalidToken),

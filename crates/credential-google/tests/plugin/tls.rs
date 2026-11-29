@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 
 use reqwest::Url;
 use runbooks_credential_google::{
-    FetchError, GoogleApi, GooglePlugin, HttpApi, MAX_RESPONSE_BYTES, Network, Secret,
+    FetchError, GoogleApi, GooglePlugin, HttpApi, MAX_SUBJECT_TOKEN_BYTES, Network, Secret,
     SubjectRequest, TokenExchange,
 };
 use runbooks_plugin_protocol::PROTOCOL_VERSION;
@@ -483,7 +483,7 @@ async fn a_url_source_is_fetched_through_the_proxy_with_its_headers() -> TestRes
 }
 
 #[tokio::test]
-async fn an_answer_is_read_up_to_max_response_bytes() -> TestResult {
+async fn a_subject_tokens_answer_is_read_up_to_max_subject_token_bytes() -> TestResult {
     let dir = tempfile::tempdir()?;
     make_certificates(dir.path())?;
     let (proxy, _seen) = inspecting_proxy(dir.path())?;
@@ -497,9 +497,11 @@ async fn an_answer_is_read_up_to_max_response_bytes() -> TestResult {
             [],
         )
     };
-    let body = api.subject_token(&bytes(MAX_RESPONSE_BYTES)?).await?;
-    assert_eq!(body.len(), MAX_RESPONSE_BYTES);
-    let larger = api.subject_token(&bytes(MAX_RESPONSE_BYTES + 1)?).await;
+    let body = api.subject_token(&bytes(MAX_SUBJECT_TOKEN_BYTES)?).await?;
+    assert_eq!(body.len(), MAX_SUBJECT_TOKEN_BYTES);
+    let larger = api
+        .subject_token(&bytes(MAX_SUBJECT_TOKEN_BYTES + 1)?)
+        .await;
     assert!(matches!(larger, Err(FetchError::TooLarge)), "{larger:?}");
     Ok(())
 }

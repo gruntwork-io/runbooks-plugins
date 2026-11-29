@@ -9,14 +9,11 @@ use serde_json::{Map, Value};
 
 use crate::Secret;
 use crate::api::{
-    ApiError, FetchError, GoogleApi, SERVICE_ACCOUNTS_URL, STS_URL, SubjectRequest,
-    SubjectRequestError, TokenExchange,
+    ApiError, FetchError, GoogleApi, MAX_SUBJECT_TOKEN_BYTES, SERVICE_ACCOUNTS_URL, STS_URL,
+    SubjectRequest, SubjectRequestError, TokenExchange,
 };
 use crate::credential::{CLOUD_PLATFORM_SCOPE, DocumentError, Origin, api_error, required, string};
 use crate::files::{self, ReadError};
-
-/// The largest subject token file read. An OIDC token is a few kilobytes.
-const MAX_SUBJECT_TOKEN_BYTES: usize = 64 * 1024;
 const TOKEN_INFO_URL: &str = "https://sts.googleapis.com/v1/introspect";
 const UNIVERSE_DOMAIN: &str = "googleapis.com";
 const GENERATE_ACCESS_TOKEN: &str = ":generateAccessToken";

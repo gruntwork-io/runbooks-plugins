@@ -269,7 +269,7 @@ async fn a_refused_exchange_or_impersonation_says_what_to_fix() -> TestResult {
     let message = refusal(dir.path(), &google(), "accessDenied").await?;
     assert!(
         message.contains(&format!("credential_source.file {}", token_file.display()))
-            && message.contains("write a fresh token"),
+            && message.contains("check that it hasn't expired"),
         "{message}"
     );
 

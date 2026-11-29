@@ -35,6 +35,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The largest answer read. Google's are a few kilobytes; a page of 1000
 /// projects is about 300.
 pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+/// The largest subject token read, from a file or a URL's answer. An OIDC
+/// token is a few kilobytes.
+pub const MAX_SUBJECT_TOKEN_BYTES: usize = 64 * 1024;
 
 /// A request to the token endpoint.
 #[derive(Clone, Debug)]
@@ -159,8 +162,8 @@ pub enum FetchError {
     /// No answer within [`TIMEOUT`].
     #[error("did not answer within {} seconds", TIMEOUT.as_secs())]
     TimedOut,
-    /// The answer is larger than [`MAX_RESPONSE_BYTES`].
-    #[error("answered more than {MAX_RESPONSE_BYTES} bytes")]
+    /// The answer is larger than [`MAX_SUBJECT_TOKEN_BYTES`].
+    #[error("answered more than {MAX_SUBJECT_TOKEN_BYTES} bytes")]
     TooLarge,
 }
 
@@ -500,7 +503,7 @@ impl GoogleApi for HttpApi {
         if !status.is_success() {
             return Err(FetchError::Status(status.as_u16()));
         }
-        Ok(read_body(response).await?)
+        Ok(read_body(response, MAX_SUBJECT_TOKEN_BYTES).await?)
     }
 
     async fn exchange(&self, exchange: &TokenExchange) -> Result<Secret, ApiError> {
@@ -641,11 +644,11 @@ fn classify(error: &reqwest::Error) -> Failure {
     Failure::Connect
 }
 
-/// The body, up to [`MAX_RESPONSE_BYTES`].
-async fn read_body(mut response: Response) -> Result<Vec<u8>, Failure> {
+/// The body, up to `limit` bytes.
+async fn read_body(mut response: Response, limit: usize) -> Result<Vec<u8>, Failure> {
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|error| classify(&error))? {
-        if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
+        if body.len() + chunk.len() > limit {
             return Err(Failure::TooLarge);
         }
         body.extend_from_slice(&chunk);
@@ -657,7 +660,7 @@ async fn read_body(mut response: Response) -> Result<Vec<u8>, Failure> {
 /// fields.
 async fn parse<T: DeserializeOwned>(response: Response) -> Result<T, ApiError> {
     let status = response.status();
-    let body = read_body(response).await?;
+    let body = read_body(response, MAX_RESPONSE_BYTES).await?;
     if status.is_success() {
         // serde's message can quote the body, which may hold a token.
         return serde_json::from_slice(&body).map_err(|_mismatch| ApiError::Malformed);
@@ -809,7 +812,7 @@ mod tests {
     use tokio::task::JoinHandle;
 
     use super::{
-        ApiError, GoogleApi, HttpApi, Network, NetworkError, OAuthError, StatusCode,
+        ApiError, GoogleApi, HeaderValue, HttpApi, Network, NetworkError, OAuthError, StatusCode,
         SubjectRequest, error_from, form,
     };
     use crate::Secret;
@@ -882,7 +885,7 @@ mod tests {
     }
 
     #[test]
-    fn a_subject_request_shows_only_its_host() -> TestResult {
+    fn a_subject_request_shows_only_its_host_and_marks_its_headers_sensitive() -> TestResult {
         let request = SubjectRequest::new(
             "https://token.example.invalid/idtoken?sig=SENTINEL-QUERY",
             [("Authorization", "Bearer SENTINEL-HEADER")],
@@ -892,6 +895,7 @@ mod tests {
             shown.contains("token.example.invalid") && !shown.contains("SENTINEL"),
             "{shown}"
         );
+        assert!(request.headers.values().all(HeaderValue::is_sensitive));
         Ok(())
     }
 
