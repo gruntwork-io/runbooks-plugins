@@ -150,7 +150,8 @@ async fn each_call_runs_az_quietly_in_the_sign_ins_config_dir() -> TestResult {
     assert_eq!(token.principal.tenant_id, tenant);
     assert_eq!(
         token.expires_at.map(OffsetDateTime::unix_timestamp),
-        Some(EXPIRES_ON)
+        Some(EXPIRES_ON - 5 * 60),
+        "az serves a token until 5 minutes before its expires_on"
     );
     let tenants = bounded(Box::pin(az.tenants(&dir))).await??;
     assert_eq!(

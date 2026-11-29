@@ -41,6 +41,11 @@ const MAX_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 /// lines, up to this many bytes. The rest is read and dropped.
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 
+/// How long before `expires_on` `az` stops serving a cached access token:
+/// MSAL's `if expires_in < 5*60:  # Then consider it expired`
+/// (`msal/application.py`, MSAL 1.39.0 in azure-cli 2.93.0).
+const CACHE_MARGIN: time::Duration = time::Duration::minutes(5);
+
 /// The most a federated token file may hold. An OIDC token is a few
 /// kilobytes.
 pub const MAX_FEDERATED_TOKEN_BYTES: u64 = 64 * 1024;
@@ -129,7 +134,8 @@ pub struct Tenant {
 pub struct Token {
     /// Who it was issued to.
     pub principal: Principal,
-    /// When it expires, if `az` says.
+    /// When `az` stops serving it, 5 minutes before it expires, if `az` says
+    /// when that is.
     pub expires_at: Option<OffsetDateTime>,
 }
 
@@ -465,12 +471,16 @@ impl Az for AzCli {
         let expires_at = answer
             .expires_on
             .map(|seconds| {
-                OffsetDateTime::from_unix_timestamp(seconds).map_err(|error| {
-                    PluginError::new(
-                        ErrorKind::Internal,
-                        format!("the Azure CLI's token expiry {seconds} is not a time: {error}"),
-                    )
-                })
+                OffsetDateTime::from_unix_timestamp(seconds)
+                    .map(|expires_on| expires_on.saturating_sub(CACHE_MARGIN))
+                    .map_err(|error| {
+                        PluginError::new(
+                            ErrorKind::Internal,
+                            format!(
+                                "the Azure CLI's token expiry {seconds} is not a time: {error}"
+                            ),
+                        )
+                    })
             })
             .transpose()?;
         Ok(Token {
