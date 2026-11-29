@@ -254,7 +254,7 @@ impl<C: Connect> AzurePlugin<C> {
 
     /// A service principal from the environment or an earlier block, signed
     /// in to a new directory, if the pins allow it. Its subscription is the
-    /// block's unless the block pins one.
+    /// block's unless the block pins one. An error names its variables.
     async fn detect_service_principal(
         &self,
         configured: &Configured<C::Az>,
@@ -275,7 +275,7 @@ impl<C: Connect> AzurePlugin<C> {
             .sign_in_service_principal(configured, found.principal, &constraints)
             .await;
         // A secret that az refuses is an error the person should see.
-        unusable_is_none(session, &[])
+        unusable_is_none(session, &[]).map_err(|error| error.context(&found.variables))
     }
 
     /// What an earlier block's outputs hold: each service principal, tried
