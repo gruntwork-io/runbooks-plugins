@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 use crate::Secret;
 use crate::api::{ApiError, GoogleApi, OAuthError, TOKEN_URL, TokenRequest};
 use crate::crypto::{self, CryptoError, JwtClaims};
+use crate::external_account::{self, ExternalAccount};
 
 pub(crate) const CLOUD_PLATFORM_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
 /// The largest credentials document read. Google's are about 2 KB.
@@ -44,6 +45,7 @@ pub(crate) enum DocumentKind {
         refresh_token: Secret,
         quota_project_id: Option<String>,
     },
+    ExternalAccount(ExternalAccount),
 }
 
 /// How the credential was obtained, as `GOOGLE_AUTH_TYPE` names it.
@@ -51,6 +53,7 @@ pub(crate) enum DocumentKind {
 pub(crate) enum CredentialType {
     ServiceAccount,
     AuthorizedUser,
+    ExternalAccount,
     AccessToken,
 }
 
@@ -59,6 +62,7 @@ impl CredentialType {
         match self {
             Self::ServiceAccount => "service_account",
             Self::AuthorizedUser => "authorized_user",
+            Self::ExternalAccount => "external_account",
             Self::AccessToken => "access_token",
         }
     }
@@ -67,7 +71,7 @@ impl CredentialType {
     /// they are exempt from the `scopes` requirement.
     pub(crate) const fn is_service_account(self) -> bool {
         match self {
-            Self::ServiceAccount => true,
+            Self::ServiceAccount | Self::ExternalAccount => true,
             Self::AuthorizedUser | Self::AccessToken => false,
         }
     }
@@ -80,6 +84,7 @@ impl Credential {
             Self::Document(document) => match document.kind {
                 DocumentKind::ServiceAccount { .. } => CredentialType::ServiceAccount,
                 DocumentKind::AuthorizedUser { .. } => CredentialType::AuthorizedUser,
+                DocumentKind::ExternalAccount(_) => CredentialType::ExternalAccount,
             },
         }
     }
@@ -93,6 +98,7 @@ impl Credential {
                 DocumentKind::AuthorizedUser {
                     quota_project_id, ..
                 } => quota_project_id.clone(),
+                DocumentKind::ExternalAccount(_) => None,
             },
         }
     }
@@ -104,6 +110,10 @@ impl Credential {
                 kind: DocumentKind::ServiceAccount { client_email, .. },
                 ..
             }) => Some(client_email.clone()),
+            Self::Document(Document {
+                kind: DocumentKind::ExternalAccount(account),
+                ..
+            }) => account.email().map(str::to_owned),
             Self::Document(_) | Self::AccessToken(_) => None,
         }
     }
@@ -121,13 +131,29 @@ pub(crate) enum DocumentError {
     )]
     NoType,
     #[error(
-        "has type {0}, which this plugin can't use: expected service_account or authorized_user"
+        "has type {0}, which this plugin can't use: expected service_account, authorized_user or external_account"
     )]
     UnsupportedType(String),
     #[error("has type {0}: expected a service account key, of type service_account")]
     NotServiceAccountKey(String),
     #[error("is missing {0}")]
     Missing(&'static str),
+    #[error("has a {0} other than {1}")]
+    NotGoogle(&'static str, &'static str),
+    #[error(
+        "has no service_account_impersonation_url: this plugin signs in as a service account the workload identity pool impersonates"
+    )]
+    NoImpersonation,
+    #[error(
+        "has credential_source.{0}, which this plugin can't use: it reads a subject token from credential_source.file"
+    )]
+    OtherSource(&'static str),
+    #[error("has a credential_source this plugin can't read: expected only file and format")]
+    UnsupportedSource,
+    #[error("has a credential_source.file that is not an absolute path")]
+    RelativeFile,
+    #[error("has a credential_source.format type other than text or json")]
+    UnsupportedFormat,
 }
 
 /// The document types a parse takes.
@@ -167,6 +193,9 @@ fn parse(text: String, accepted: Accepted) -> Result<Document, DocumentError> {
             refresh_token: Secret::new(required(&fields, "refresh_token")?),
             quota_project_id: string(&fields, "quota_project_id"),
         },
+        (Some("external_account"), Accepted::AnyDocument) => {
+            DocumentKind::ExternalAccount(external_account::parse(&fields)?)
+        }
         (Some(other), Accepted::ServiceAccountKey) => {
             return Err(DocumentError::NotServiceAccountKey(type_name(other)));
         }
@@ -181,7 +210,7 @@ fn parse(text: String, accepted: Accepted) -> Result<Document, DocumentError> {
 }
 
 /// A non-empty string field, trimmed.
-fn string(fields: &Map<String, Value>, name: &str) -> Option<String> {
+pub(crate) fn string(fields: &Map<String, Value>, name: &str) -> Option<String> {
     fields
         .get(name)
         .and_then(Value::as_str)
@@ -190,7 +219,10 @@ fn string(fields: &Map<String, Value>, name: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn required(fields: &Map<String, Value>, name: &'static str) -> Result<String, DocumentError> {
+pub(crate) fn required(
+    fields: &Map<String, Value>,
+    name: &'static str,
+) -> Result<String, DocumentError> {
     string(fields, name).ok_or(DocumentError::Missing(name))
 }
 
@@ -215,6 +247,7 @@ pub(crate) enum Origin {
     /// Application Default Credentials, which gcloud refreshes.
     Adc,
     ServiceAccountKey,
+    ExternalAccount,
     AccessToken,
 }
 
@@ -223,6 +256,7 @@ impl Origin {
         match credential.credential_type() {
             CredentialType::ServiceAccount => Self::ServiceAccountKey,
             CredentialType::AuthorizedUser => Self::Adc,
+            CredentialType::ExternalAccount => Self::ExternalAccount,
             CredentialType::AccessToken => Self::AccessToken,
         }
     }
@@ -263,6 +297,9 @@ pub(crate) async fn access_token<A: GoogleApi>(
                 client_secret: client_secret.clone(),
                 refresh_token: refresh_token.clone(),
             },
+            DocumentKind::ExternalAccount(account) => {
+                return external_account::access_token(api, account).await;
+            }
         },
     };
     let token = api
@@ -302,6 +339,10 @@ pub(crate) fn api_error(error: &ApiError, origin: Origin) -> PluginError {
         (ApiError::Refused(OAuthError::InvalidGrant), Origin::ServiceAccountKey) => (
             ErrorKind::Expired,
             "This service account key has been disabled, deleted, or revoked. Generate a new key, or check that the service account still exists.".to_owned(),
+        ),
+        (ApiError::Refused(OAuthError::InvalidGrant), Origin::ExternalAccount) => (
+            ErrorKind::AccessDenied,
+            "Google's Security Token Service refused the subject token: write a fresh token there, or check that the workload identity pool provider accepts its issuer, audience and attribute condition.".to_owned(),
         ),
         (
             ApiError::Refused(OAuthError::InvalidGrant | OAuthError::InvalidToken),
