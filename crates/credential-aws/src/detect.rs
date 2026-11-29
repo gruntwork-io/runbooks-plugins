@@ -129,6 +129,14 @@ impl Origin {
             Self::Env(_) => self.to_string(),
         }
     }
+
+    /// The variables a credential from here was read from.
+    pub(crate) fn variables(&self) -> String {
+        match self {
+            Self::Env(Some(EnvPrefix(prefix))) => format!("{prefix}AWS_*"),
+            Self::Env(None) | Self::Values { .. } => "AWS_*".to_owned(),
+        }
+    }
 }
 
 impl fmt::Display for Origin {

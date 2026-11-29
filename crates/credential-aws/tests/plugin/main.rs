@@ -1151,22 +1151,21 @@ async fn keys_aws_refuses_fail_detect_with_its_reason() -> TestResult {
         "ExpiredToken: The security token included in the request is expired",
     );
     let env = environment(&[
-        ("AWS_ACCESS_KEY_ID", "AKIAOLD"),
-        ("AWS_SECRET_ACCESS_KEY", SECRET),
+        ("PROD_AWS_ACCESS_KEY_ID", "AKIAOLD"),
+        ("PROD_AWS_SECRET_ACCESS_KEY", SECRET),
     ]);
     let mut app = App::start(aws, env).await?;
     let error = app
         .fails(
             "detect",
-            json!({"sources": [{"kind": "env"}], "pins": {}, "requirements": []}),
+            json!({"sources": [{"kind": "env", "prefix": "PROD_"}], "pins": {}, "requirements": []}),
             "expired",
         )
         .await?;
+    let message = at(&error, "/message");
+    let message = message.as_str().ok_or("message")?;
     assert!(
-        at(&error, "/message")
-            .as_str()
-            .ok_or("message")?
-            .contains("ExpiredToken"),
+        message.starts_with("PROD_AWS_*: ") && message.contains("ExpiredToken"),
         "{error}"
     );
 
@@ -1178,12 +1177,18 @@ async fn keys_aws_refuses_fail_detect_with_its_reason() -> TestResult {
         ]),
     )
     .await?;
-    app.fails(
-        "detect",
-        json!({"sources": [{"kind": "env"}], "pins": {}, "requirements": []}),
-        "network",
-    )
-    .await?;
+    let error = app
+        .fails(
+            "detect",
+            json!({"sources": [{"kind": "env"}], "pins": {}, "requirements": []}),
+            "network",
+        )
+        .await?;
+    let message = at(&error, "/message");
+    assert!(
+        message.as_str().ok_or("message")?.starts_with("AWS_*: "),
+        "{error}"
+    );
     Ok(())
 }
 
