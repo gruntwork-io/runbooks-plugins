@@ -11,8 +11,8 @@ use runbooks_plugin_transport::{PluginError, shown_name};
 use std::path::PathBuf;
 
 use crate::describe::{
-    self, CERTIFICATE_FIELD, CLIENT_ID_FIELD, CLIENT_SECRET_FIELD, SUBSCRIPTION_LEVEL,
-    TENANT_FIELD, TENANT_LEVEL,
+    self, CERTIFICATE_FIELD, CLIENT_ID_FIELD, CLIENT_SECRET_FIELD, FEDERATED_TOKEN_FIELD,
+    SUBSCRIPTION_LEVEL, TENANT_FIELD, TENANT_LEVEL,
 };
 use crate::ids::{ClientId, SubscriptionId, TenantId, TenantRef};
 use crate::roles::RoleRequirement;
@@ -204,23 +204,25 @@ pub(crate) fn service_principal(
     let secret = fields
         .get(CLIENT_SECRET_FIELD)
         .filter(|value| !value.trim().is_empty());
-    let credential = match (secret, field(CERTIFICATE_FIELD).map(PathBuf::from)) {
-        (Some(_), Some(_)) => Err(format!(
-            "fill in fields.{CLIENT_SECRET_FIELD} or fields.{CERTIFICATE_FIELD}, not both"
+    let certificate = field(CERTIFICATE_FIELD).map(PathBuf::from);
+    let credential = match (secret, certificate, field(FEDERATED_TOKEN_FIELD)) {
+        (None, None, None) => Err(format!(
+            "a service principal needs fields.{CLIENT_SECRET_FIELD}, fields.{CERTIFICATE_FIELD} or fields.{FEDERATED_TOKEN_FIELD}"
         )),
-        (None, None) => Err(format!(
-            "a service principal needs fields.{CLIENT_SECRET_FIELD} or fields.{CERTIFICATE_FIELD}"
-        )),
-        (Some(secret), None) => Ok(Credential::Secret(Secret::new(secret.clone()))),
-        (None, Some(path)) if is_pkcs12(&path) => Err(format!(
+        (Some(secret), None, None) => Ok(Credential::Secret(Secret::new(secret.clone()))),
+        (None, Some(path), None) if is_pkcs12(&path) => Err(format!(
             "fields.{CERTIFICATE_FIELD}: {}",
             pkcs12_message(&path)
         )),
-        (None, Some(path)) if !path.is_absolute() => Err(format!(
+        (None, Some(path), None) if !path.is_absolute() => Err(format!(
             "fields.{CERTIFICATE_FIELD} must be an absolute path, not {}",
             path.display()
         )),
-        (None, Some(path)) => Ok(Credential::Certificate(path)),
+        (None, Some(path), None) => Ok(Credential::Certificate(path)),
+        (None, None, Some(token)) => Ok(Credential::FederatedToken(Secret::new(token.to_owned()))),
+        _more_than_one => Err(format!(
+            "fill in only one of fields.{CLIENT_SECRET_FIELD}, fields.{CERTIFICATE_FIELD} and fields.{FEDERATED_TOKEN_FIELD}"
+        )),
     };
     let mut problems = Problems::default();
     for problem in [
@@ -321,7 +323,7 @@ mod tests {
     const TENANT: &str = "11111111-1111-4111-8111-111111111111";
 
     #[test]
-    fn a_service_principal_takes_a_secret_or_a_pem_certificate()
+    fn a_service_principal_takes_a_secret_a_pem_certificate_or_a_federated_token()
     -> Result<(), Box<dyn std::error::Error>> {
         let pinned = Constraints {
             tenant: TenantRef::parse(TENANT),
@@ -351,6 +353,16 @@ mod tests {
         ]);
         let principal = service_principal(&fields, &Constraints::default())?;
         assert_eq!(principal.credential, Credential::Certificate(pem.into()));
+        let fields = map(&[
+            ("clientId", CLIENT),
+            ("tenantId", TENANT),
+            ("federatedToken", " eyJ.token.sig "),
+        ]);
+        let principal = service_principal(&fields, &Constraints::default())?;
+        assert_eq!(
+            principal.credential,
+            Credential::FederatedToken(Secret::new("eyJ.token.sig".to_owned()))
+        );
         Ok(())
     }
 
@@ -369,15 +381,27 @@ mod tests {
                     ("clientSecret", "s3cr3t"),
                     ("clientCertificatePath", "/sp.pem"),
                 ]),
-                vec!["fields.clientId must be the app's client ID", "not both"],
+                vec!["fields.clientId must be the app's client ID", "only one of"],
+            ),
+            (
+                map(&[
+                    ("clientId", CLIENT),
+                    ("tenantId", TENANT),
+                    ("clientSecret", "s3cr3t"),
+                    ("federatedToken", "s3cr3t-token"),
+                ]),
+                vec!["only one of"],
             ),
             (
                 map(&[
                     ("clientId", CLIENT),
                     ("tenantId", TENANT),
                     ("clientSecret", " "),
+                    ("federatedToken", " "),
                 ]),
-                vec!["needs fields.clientSecret or"],
+                vec![
+                    "needs fields.clientSecret, fields.clientCertificatePath or fields.federatedToken",
+                ],
             ),
             (
                 map(&[

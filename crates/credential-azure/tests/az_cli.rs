@@ -350,44 +350,56 @@ async fn a_token_az_cant_get_for_a_tenant_says_to_sign_in_with_it() -> TestResul
 }
 
 #[tokio::test]
-async fn a_service_principal_secret_goes_on_stdin_and_never_into_a_message() -> TestResult {
-    let scripted = ScriptedAz::new()?;
-    let config = tempfile::tempdir()?;
-    let dir = az_dir(config.path(), None);
-    let az = AzCli::new(
-        Some(scripted.program()),
-        scripted.env(),
-        scripted_az::killer(),
-    );
-    let principal = service_principal(Credential::Secret(Secret::new(SECRET.to_owned())))?;
+async fn a_secret_or_federated_token_goes_on_stdin_and_never_into_a_message() -> TestResult {
+    for (credential, flag) in [
+        (
+            Credential::Secret(Secret::new(SECRET.to_owned())),
+            "--password=@-",
+        ),
+        (
+            Credential::FederatedToken(Secret::new(SECRET.to_owned())),
+            "--federated-token=@-",
+        ),
+    ] {
+        let scripted = ScriptedAz::new()?;
+        let config = tempfile::tempdir()?;
+        let dir = az_dir(config.path(), None);
+        let az = AzCli::new(
+            Some(scripted.program()),
+            scripted.env(),
+            scripted_az::killer(),
+        );
+        let principal = service_principal(credential)?;
 
-    az.login_service_principal(&dir, &principal).await?;
-    assert_eq!(scripted.stdin()?, SECRET);
-    let calls = scripted.calls()?;
-    let call = calls.first().ok_or("no call")?;
-    assert!(
-        call.args.starts_with(&format!(
-            "login --service-principal --username {CLIENT} --tenant {CONTOSO} --allow-no-subscriptions"
-        )),
-        "{call:?}"
-    );
-    assert!(call.args.contains("--password=@-"), "{call:?}");
-    assert!(!call.args.contains(SECRET), "{call:?}");
+        az.login_service_principal(&dir, &principal).await?;
+        assert_eq!(scripted.stdin()?, SECRET);
+        let calls = scripted.calls()?;
+        let call = calls.first().ok_or("no call")?;
+        assert!(
+            call.args.starts_with(&format!(
+                "login --service-principal --username {CLIENT} --tenant {CONTOSO} --allow-no-subscriptions"
+            )),
+            "{call:?}"
+        );
+        assert!(call.args.contains(flag), "{call:?}");
+        assert_eq!(call.args.matches("=@-").count(), 1, "{call:?}");
+        assert!(!call.args.contains(SECRET), "{call:?}");
 
-    // An az that repeats what it read: the message must not.
-    scripted.respond("login.fail", "")?;
-    scripted.respond(
-        "login.err",
-        &format!("ERROR: AADSTS7000215: Invalid client secret provided: {SECRET}\n"),
-    )?;
-    let error = az
-        .login_service_principal(&dir, &principal)
-        .await
-        .err()
-        .ok_or("a refused secret signed in")?;
-    assert_eq!(error.kind(), ErrorKind::AccessDenied);
-    assert!(error.message().contains("AADSTS7000215"), "{error}");
-    assert!(!format!("{error:?}").contains(SECRET), "{error:?}");
+        // An az that repeats what it read: the message must not.
+        scripted.respond("login.fail", "")?;
+        scripted.respond(
+            "login.err",
+            &format!("ERROR: AADSTS7000215: Invalid client secret provided: {SECRET}\n"),
+        )?;
+        let error = az
+            .login_service_principal(&dir, &principal)
+            .await
+            .err()
+            .ok_or("a refused credential signed in")?;
+        assert_eq!(error.kind(), ErrorKind::AccessDenied);
+        assert!(error.message().contains("AADSTS7000215"), "{error}");
+        assert!(!format!("{error:?}").contains(SECRET), "{error:?}");
+    }
     Ok(())
 }
 

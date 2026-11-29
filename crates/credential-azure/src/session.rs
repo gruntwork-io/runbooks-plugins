@@ -141,14 +141,16 @@ impl Session {
                 values.secret("AZURE_CLIENT_SECRET", secret.expose());
                 values.both("ARM_TENANT_ID", chosen.tenant.id.to_string());
             }
-            certificate @ (Some(Credential::Certificate(_)) | None) => {
+            through_az @ (Some(Credential::Certificate(_) | Credential::FederatedToken(_))
+            | None) => {
                 // No ARM_TENANT_ID: the azurerm backend passes it to `az
                 // account get-access-token` as --tenant beside --subscription,
                 // which the Azure CLI refuses. The sign-in in AZURE_CONFIG_DIR
                 // already has the tenant. azurerm reads only PKCS#12
-                // certificates, so a PEM one goes through az too.
+                // certificates, so a PEM one goes through az too, as does a
+                // federated token, which az keeps.
                 values.both("ARM_USE_CLI", "true".to_owned());
-                if let Some(Credential::Certificate(copy)) = certificate {
+                if let Some(Credential::Certificate(copy)) = through_az {
                     values.file("AZURE_CLIENT_CERTIFICATE_PATH", path(copy));
                 }
             }
