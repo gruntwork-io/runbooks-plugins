@@ -7,8 +7,8 @@
 
 use std::error::Error;
 use std::ffi::OsString;
-use std::fs;
 use std::path::PathBuf;
+use std::{fs, io};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -131,8 +131,13 @@ impl ScriptedAz {
         Ok(stdin.trim_end_matches(['\r', '\n']).to_owned())
     }
 
+    /// Every run so far, oldest first. The script writes its file at its
+    /// first run.
     pub(crate) fn calls(&self) -> Result<Vec<ScriptCall>, Box<dyn Error>> {
-        let calls = fs::read_to_string(self.dir.path().join("calls"))?;
+        let calls = match fs::read_to_string(self.dir.path().join("calls")) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+            read => read?,
+        };
         Ok(calls
             .lines()
             .filter_map(|line| {

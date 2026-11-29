@@ -394,16 +394,24 @@ async fn detect_signs_in_with_an_oidc_token_file_from_the_environment() -> TestR
 }
 
 /// env answers a federated sign-in's token expiry. Within the refresh
-/// window, or when az doesn't say when, a token from a file signs in again
-/// and env answers the new expiry. A token given as is can't be renewed,
-/// and az renews a secret's sign-in itself.
+/// window, or when az doesn't say when, a token from a file or a request
+/// signs in again and env answers the new expiry. A token given as is can't
+/// be renewed, and az renews a secret's sign-in itself.
 #[tokio::test]
-async fn env_renews_a_federated_token_file_within_the_refresh_window() -> TestResult {
+async fn env_renews_a_federated_token_file_or_request_within_the_refresh_window() -> TestResult {
     let window = refresh_window()?;
     let after = |left: Duration| now().saturating_add(left);
     let file = [
         ("ARM_USE_OIDC", "true"),
         ("ARM_OIDC_TOKEN_FILE_PATH", OIDC_FILE),
+    ];
+    let request = [
+        ("ARM_USE_OIDC", "true"),
+        (
+            "ACTIONS_ID_TOKEN_REQUEST_URL",
+            "https://ids.example/idtoken",
+        ),
+        ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "test-request-bearer"),
     ];
     let token = [
         ("ARM_USE_OIDC", "true"),
@@ -419,6 +427,7 @@ async fn env_renews_a_federated_token_file_within_the_refresh_window() -> TestRe
         ),
         (&file[..], Some(window), 2, Some(after(Duration::HOUR))),
         (&file[..], None, 2, Some(after(Duration::HOUR))),
+        (&request[..], Some(window), 2, Some(after(Duration::HOUR))),
         (&token[..], Some(window), 1, Some(after(window))),
         (&secret[..], Some(window), 1, None),
     ] {
