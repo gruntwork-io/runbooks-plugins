@@ -26,10 +26,11 @@ pub(crate) const CLIENT_SECRET_FIELD: &str = "clientSecret";
 pub(crate) const CERTIFICATE_FIELD: &str = "clientCertificatePath";
 pub(crate) const FEDERATED_TOKEN_FIELD: &str = "federatedToken";
 
-/// Every env and output name the plugin may set. The base environment
-/// strips them all, so a value from the app's own environment or an earlier
-/// block never leaks into a run that this sign-in does not set it for.
-pub(crate) const NAMES: [&str; 19] = [
+/// Every env and output name the plugin may set or reads a credential from.
+/// The base environment strips them all, so a value from the app's own
+/// environment or an earlier block never leaks into a run that this sign-in
+/// does not set it for.
+pub(crate) const NAMES: [&str; 23] = [
     "AZURE_CONFIG_DIR",
     "AZURE_EXTENSION_DIR",
     "AZURE_TENANT_ID",
@@ -40,9 +41,13 @@ pub(crate) const NAMES: [&str; 19] = [
     "ARM_CLIENT_ID",
     "ARM_CLIENT_SECRET",
     "ARM_CLIENT_CERTIFICATE_PATH",
+    "ARM_USE_OIDC",
+    "ARM_OIDC_TOKEN",
+    "ARM_OIDC_TOKEN_FILE_PATH",
     "AZURE_CLIENT_ID",
     "AZURE_CLIENT_SECRET",
     "AZURE_CLIENT_CERTIFICATE_PATH",
+    "AZURE_FEDERATED_TOKEN_FILE",
     "AZURE_AUTH_TYPE",
     "AZURE_PRINCIPAL_NAME",
     "AZURE_PRINCIPAL_OBJECT_ID",
