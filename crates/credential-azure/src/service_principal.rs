@@ -1,14 +1,15 @@
 //! A service principal: an app's client id in its tenant, with a client
-//! secret or a PEM certificate. It comes from `signIn`'s fields, the
-//! environment, or an earlier block's outputs.
+//! secret, a PEM certificate or a federated token. It comes from `signIn`'s
+//! fields, the environment, or an earlier block's outputs.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::ids::{ClientId, TenantRef};
 
-/// A client secret. It goes to `az` on standard input and to a run through
-/// `env`, and nowhere else: `Debug` hides it and it has no `Display`.
+/// A client secret or a federated token. It goes to `az` on standard input,
+/// a client secret also to a run through `env`, and nowhere else: `Debug`
+/// hides it and it has no `Display`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Secret(String);
 
@@ -50,6 +51,9 @@ pub enum Credential {
     Secret(Secret),
     /// A PEM file holding the certificate and its private key.
     Certificate(PathBuf),
+    /// A token from an identity provider that the app trusts through a
+    /// federated credential.
+    FederatedToken(Secret),
 }
 
 /// An app that signs in as itself.
@@ -59,7 +63,7 @@ pub struct ServicePrincipal {
     pub client_id: ClientId,
     /// The tenant it signs in to.
     pub tenant: TenantRef,
-    /// Its secret or certificate.
+    /// Its secret, certificate or federated token.
     pub credential: Credential,
 }
 

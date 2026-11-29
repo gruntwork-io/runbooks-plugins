@@ -19,6 +19,7 @@ use crate::support::{
 };
 
 const SECRET: &str = "typed-Secret~value.42";
+const FEDERATED_TOKEN: &str = "eyJ.federated-token.sig";
 
 struct Fixture {
     app: App,
@@ -249,6 +250,54 @@ async fn a_certificate_is_used_through_the_blocks_own_copy() -> TestResult {
     for name in ["ARM_TENANT_ID", "ARM_CLIENT_SECRET", "AZURE_CLIENT_SECRET"] {
         assert_eq!(env_value(&env, name), None, "{name}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_federated_token_signs_in_through_az_and_reaches_no_line() -> TestResult {
+    let mut fixture = Fixture::new(World::service_principal()?, &[]).await?;
+    let typed = fields(&[
+        ("clientId", CLIENT),
+        ("tenantId", CONTOSO),
+        ("federatedToken", FEDERATED_TOKEN),
+    ]);
+    fixture
+        .app
+        .result(
+            "signIn",
+            sign_in_params("service_principal", &typed, &json!({})),
+        )
+        .await?;
+    fixture
+        .app
+        .result(
+            "select",
+            json!({"targets": {"tenant": CONTOSO, "subscription": PROD}}),
+        )
+        .await?;
+    let logins = fixture.logins();
+    let (_, _, _, credential) = logins.last().ok_or("no login")?;
+    assert_eq!(
+        credential,
+        &Credential::FederatedToken(Secret::new(FEDERATED_TOKEN.to_owned()))
+    );
+
+    let env = fixture.env().await?;
+    for (name, value) in [
+        ("ARM_USE_CLI", Some("true")),
+        ("AZURE_CLIENT_ID", Some(CLIENT)),
+        ("AZURE_AUTH_TYPE", Some("service_principal")),
+        ("ARM_TENANT_ID", None),
+        ("ARM_CLIENT_SECRET", None),
+        ("AZURE_CLIENT_SECRET", None),
+    ] {
+        assert_eq!(env_value(&env, name), value, "{name}");
+    }
+    let written = fixture.app.close().await?;
+    assert!(
+        !written.iter().any(|line| line.contains(FEDERATED_TOKEN)),
+        "{written:?}"
+    );
     Ok(())
 }
 

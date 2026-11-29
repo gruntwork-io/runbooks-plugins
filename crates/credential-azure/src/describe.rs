@@ -19,10 +19,12 @@ pub(crate) const CLI_SOURCE: &str = "cli";
 /// service principal.
 pub(crate) const TENANT_FIELD: &str = "tenantId";
 
-/// A service principal's fields. It takes a secret or a certificate.
+/// A service principal's fields. It takes a secret, a certificate or a
+/// federated token.
 pub(crate) const CLIENT_ID_FIELD: &str = "clientId";
 pub(crate) const CLIENT_SECRET_FIELD: &str = "clientSecret";
 pub(crate) const CERTIFICATE_FIELD: &str = "clientCertificatePath";
+pub(crate) const FEDERATED_TOKEN_FIELD: &str = "federatedToken";
 
 /// Every env and output name the plugin may set. The base environment
 /// strips them all, so a value from the app's own environment or an earlier
@@ -83,10 +85,12 @@ pub(crate) fn method(method: SignInMethod, unavailable: Option<&MethodUnavailabl
                     false,
                     false,
                 ),
+                field(FEDERATED_TOKEN_FIELD, "Federated Token", false, true),
             ],
             vec![vec![
                 CLIENT_SECRET_FIELD.to_owned(),
                 CERTIFICATE_FIELD.to_owned(),
+                FEDERATED_TOKEN_FIELD.to_owned(),
             ]],
         ),
     };

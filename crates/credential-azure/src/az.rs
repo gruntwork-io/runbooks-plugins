@@ -370,8 +370,8 @@ impl Az for AzCli {
         .map(drop)
     }
 
-    /// The secret goes on standard input (`--password=@-`), never in the
-    /// arguments, where other processes can read it.
+    /// A secret or federated token goes on standard input (`=@-`), never in
+    /// the arguments, where other processes can read it.
     async fn login_service_principal(
         &self,
         dir: &AzDir,
@@ -388,12 +388,14 @@ impl Az for AzCli {
             "-o",
             "none",
         ];
-        let command = "az login --service-principal";
-        match &principal.credential {
+        let input = match &principal.credential {
             Credential::Secret(secret) => {
                 args.push("--password=@-");
-                self.run(dir, command, &args, AZ_TIMEOUT, Some(secret), |_| ())
-                    .await
+                Some(secret)
+            }
+            Credential::FederatedToken(token) => {
+                args.push("--federated-token=@-");
+                Some(token)
             }
             Credential::Certificate(path) => {
                 let path = path.to_str().ok_or_else(|| {
@@ -403,11 +405,13 @@ impl Az for AzCli {
                     )
                 })?;
                 args.extend(["--certificate", path]);
-                self.run(dir, command, &args, AZ_TIMEOUT, None, |_| ())
-                    .await
+                None
             }
-        }
-        .map(drop)
+        };
+        let command = "az login --service-principal";
+        self.run(dir, command, &args, AZ_TIMEOUT, input, |_| ())
+            .await
+            .map(drop)
     }
 
     async fn principal(
@@ -656,8 +660,10 @@ fn failure(command: &str, stderr: &[String]) -> PluginError {
         "aadsts50079",
         "aadsts50158",
         "aadsts53003",
-        // A wrong secret or certificate, an app or tenant that isn't there.
+        // A wrong secret, certificate or federated token, an app or tenant
+        // that isn't there.
         "aadsts7000215",
+        "aadsts70021",
         "aadsts700027",
         "aadsts700016",
         "aadsts90002",
@@ -873,6 +879,12 @@ mod tests {
                     "ERROR: AADSTS7000222: The provided client secret keys for app 'x' are expired.",
                 ],
                 ErrorKind::Expired,
+            ),
+            (
+                vec![
+                    "ERROR: AADSTS70021: No matching federated identity record found for presented assertion.",
+                ],
+                ErrorKind::AccessDenied,
             ),
             (
                 vec!["ERROR: The subscription of 'x' doesn't exist in cloud 'AzureCloud'."],

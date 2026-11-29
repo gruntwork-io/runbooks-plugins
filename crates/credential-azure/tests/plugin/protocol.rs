@@ -123,7 +123,7 @@ async fn configure_offers_the_methods_levels_and_every_name() -> TestResult {
         .filter(|field| field["secret"] == true)
         .map(|field| &field["name"])
         .collect();
-    assert_eq!(secret_fields, ["clientSecret"]);
+    assert_eq!(secret_fields, ["clientSecret", "federatedToken"]);
     let levels: Vec<&Value> = result
         .pointer("/levels")
         .and_then(Value::as_array)
@@ -160,7 +160,8 @@ async fn configure_offers_the_methods_levels_and_every_name() -> TestResult {
 
 /// The schema can't say a group names only its own method's fields.
 #[tokio::test]
-async fn a_service_principal_takes_one_of_a_secret_and_a_certificate() -> TestResult {
+async fn a_service_principal_takes_one_of_a_secret_a_certificate_and_a_federated_token()
+-> TestResult {
     let state = tempfile::tempdir()?;
     let mut app = App::start(AzurePlugin::new(
         host([]),
@@ -184,6 +185,7 @@ async fn a_service_principal_takes_one_of_a_secret_and_a_certificate() -> TestRe
     let credential = [vec![
         "clientSecret".to_owned(),
         "clientCertificatePath".to_owned(),
+        "federatedToken".to_owned(),
     ]];
     assert_eq!(
         groups,
