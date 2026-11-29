@@ -134,11 +134,21 @@ struct Ready {
     principal: Principal,
     /// The sign-in method or detection source it came from.
     method: String,
-    /// For a role IAM Identity Center gave: the login, to list other
-    /// targets and to get fresh keys.
-    sso: Option<SsoRole>,
-    /// For a profile's keys: the sign-in, to get fresh ones.
-    profile: Option<ProfileSignIn>,
+    renewal: Renewal,
+}
+
+/// How fresh keys are got.
+#[derive(Clone, Debug)]
+enum Renewal {
+    /// They aren't: static keys, or keys a source held.
+    Fixed,
+    /// From IAM Identity Center, whose login also lists other targets.
+    Sso(SsoRole),
+    /// By signing in with the profile again.
+    Profile(ProfileSignIn),
+    /// By assuming a detected web identity's role again. Its ARN fixes the
+    /// account and role the pins were checked against.
+    WebIdentity(WebIdentity),
 }
 
 /// A sign-in with a profile, as it was asked for.
@@ -242,11 +252,13 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
         match self.current().1 {
             Session::SignedOut => Err(not_signed_in()),
             Session::Choosing(login) => Ok(*login),
-            Session::Ready(ready) => match ready.sso {
-                Some(sso) => Ok(sso.login),
-                None => Err(invalid_params(&format!(
-                    "AWS has no {level} to choose for these credentials: their account and role are fixed"
-                ))),
+            Session::Ready(ready) => match ready.renewal {
+                Renewal::Sso(sso) => Ok(sso.login),
+                Renewal::Fixed | Renewal::Profile(_) | Renewal::WebIdentity(_) => {
+                    Err(invalid_params(&format!(
+                        "AWS has no {level} to choose for these credentials: their account and role are fixed"
+                    )))
+                }
             },
         }
     }
@@ -257,7 +269,7 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
         match &mut state.session {
             Session::Choosing(login) => login.remember(accounts),
             Session::Ready(ready) => {
-                if let Some(sso) = &mut ready.sso {
+                if let Renewal::Sso(sso) = &mut ready.renewal {
                     sso.login.remember(accounts);
                 }
             }
@@ -302,8 +314,7 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
             region_not_enabled,
             principal,
             method,
-            sso: None,
-            profile: None,
+            renewal: Renewal::Fixed,
         })
     }
 
@@ -355,6 +366,45 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
             .await
     }
 
+    /// The role's keys, with the token its file holds now.
+    async fn assume_web_identity(
+        &self,
+        web: &WebIdentity,
+        home: &Region,
+    ) -> Result<AwsCredentials, PluginError> {
+        let request = web.request(read_web_identity_token(web).await?);
+        self.configured()?
+            .aws
+            .assume_role_with_web_identity(&request, home)
+            .await
+            .map_err(|e| {
+                error::web_identity(
+                    &e,
+                    web,
+                    &format!("assuming role {} in {home}", request.role_arn),
+                )
+            })
+    }
+
+    /// Assumes a detected web identity's role in the partition of `region`,
+    /// and checks the keys.
+    async fn sign_in_with_web_identity(
+        &self,
+        web: WebIdentity,
+        pins: Pins,
+        region: Region,
+        method: String,
+    ) -> Result<Ready, PluginError> {
+        let credentials = self
+            .assume_web_identity(&web, &region.partition_home())
+            .await?;
+        let mut ready = self
+            .check(credentials, region.clone(), &region, method, &pins)
+            .await?;
+        ready.renewal = Renewal::WebIdentity(web);
+        Ok(ready)
+    }
+
     /// Gets the profile's keys, assuming each role in its chain in the
     /// partition of the run's region, and checks them.
     async fn sign_in_with_profile(
@@ -367,20 +417,7 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
         let home = region.partition_home();
         let mut credentials = match plan.base {
             Credential::Keys(keys) => keys,
-            Credential::WebIdentity(web) => {
-                let request = web.request(read_web_identity_token(&web).await?);
-                configured
-                    .aws
-                    .assume_role_with_web_identity(&request, &home)
-                    .await
-                    .map_err(|e| {
-                        error::web_identity(
-                            &e,
-                            &web,
-                            &format!("assuming role {} in {home}", request.role_arn),
-                        )
-                    })?
-            }
+            Credential::WebIdentity(web) => self.assume_web_identity(&web, &home).await?,
         };
         for role in &plan.roles {
             credentials = configured
@@ -400,7 +437,7 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
                 &sign_in.pins,
             )
             .await?;
-        ready.profile = Some(sign_in);
+        ready.renewal = Renewal::Profile(sign_in);
         Ok(ready)
     }
 
@@ -487,7 +524,7 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
             ready.principal.account_name = Some(name.clone());
         }
         login.account = Some(account.clone());
-        ready.sso = Some(SsoRole {
+        ready.renewal = Renewal::Sso(SsoRole {
             login,
             account,
             role,
@@ -496,7 +533,8 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
     }
 
     /// The keys, fresh ones first when these are about to expire: a role's
-    /// from IAM Identity Center, a profile's by signing in with it again.
+    /// from IAM Identity Center, a profile's by signing in with it again, a
+    /// web identity's by assuming its role again.
     /// Keys that still work are kept if fresh ones cannot be got.
     async fn refreshed(&self, generation: u64, ready: Ready) -> Result<Ready, PluginError> {
         let Some(expires_at) = ready.credentials.expires_at else {
@@ -506,8 +544,10 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
         if expires_at - now > REFRESH_MARGIN {
             return Ok(ready);
         }
-        let fresh = if let Some(sso) = &ready.sso {
-            self.configured()?
+        let fresh = match &ready.renewal {
+            Renewal::Fixed => return Ok(ready),
+            Renewal::Sso(sso) => self
+                .configured()?
                 .aws
                 .role_credentials(
                     &sso.login.token,
@@ -520,11 +560,17 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
                     credentials,
                     ..ready.clone()
                 })
-                .map_err(|e| sso::sso_error(&e, "getting fresh keys for the role"))
-        } else if let Some(sign_in) = &ready.profile {
-            self.profile_sign_in_again(sign_in).await
-        } else {
-            return Ok(ready);
+                .map_err(|e| sso::sso_error(&e, "getting fresh keys for the role")),
+            Renewal::Profile(sign_in) => self.profile_sign_in_again(sign_in).await,
+            Renewal::WebIdentity(web) => {
+                self.sign_in_with_web_identity(
+                    web.clone(),
+                    Pins::default(),
+                    ready.region.clone(),
+                    ready.method.clone(),
+                )
+                .await
+            }
         };
         match fresh {
             Ok(fresh) => {
@@ -673,7 +719,7 @@ impl<A: Aws, C: Clock> CredentialPlugin for AwsPlugin<A, C> {
 
         let mut first_failure = None;
         for source in &sources {
-            let found = match source.read(&self.env) {
+            let found = match source.read(&self.env, self.clock.now()) {
                 Ok(Some(found)) => found,
                 Ok(None) => continue,
                 Err(unreadable) => {
@@ -685,16 +731,17 @@ impl<A: Aws, C: Clock> CredentialPlugin for AwsPlugin<A, C> {
             let origin = found.origin.to_string();
             let source = found.origin.source();
             let variables = found.origin.variables();
-            match self
-                .check(
-                    found.credentials,
-                    region.clone(),
-                    &region,
-                    origin.clone(),
-                    &pins,
-                )
-                .await
-            {
+            let checked = match found.credential {
+                Credential::Keys(keys) => {
+                    self.check(keys, region.clone(), &region, origin, &pins)
+                        .await
+                }
+                Credential::WebIdentity(web) => {
+                    self.sign_in_with_web_identity(web, pins.clone(), region, origin)
+                        .await
+                }
+            };
+            match checked {
                 Ok(ready) => {
                     let identity = ready.identity();
                     self.set(Session::Ready(Box::new(ready)));

@@ -12,7 +12,7 @@ use runbooks_plugin_protocol::credential::FieldChoicesItem;
 use time::OffsetDateTime;
 
 use crate::aws::{AssumeRole, AwsCredentials, PROFILE_FILE_VARIABLES, ProfileSettings, Profiles};
-use crate::credential::{Credential, WebIdentity};
+use crate::credential::{Credential, WebIdentity, default_session_name};
 use crate::detect::{AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN, Environment};
 use crate::secret::Secret;
 
@@ -220,7 +220,7 @@ pub(crate) fn plan<'a>(
             session_name: settings
                 .role_session_name
                 .clone()
-                .unwrap_or_else(|| format!("runbooks-{}", now.unix_timestamp())),
+                .unwrap_or_else(|| default_session_name(now)),
             external_id: settings.external_id.clone(),
             duration,
         };

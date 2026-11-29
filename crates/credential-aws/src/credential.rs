@@ -3,8 +3,15 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use time::OffsetDateTime;
+
 use crate::aws::{AssumeRoleWithWebIdentity, AwsCredentials};
 use crate::secret::Secret;
+
+/// A role session's name when its source names none.
+pub(crate) fn default_session_name(now: OffsetDateTime) -> String {
+    format!("runbooks-{}", now.unix_timestamp())
+}
 
 #[derive(Clone, Debug)]
 pub(crate) enum Credential {
