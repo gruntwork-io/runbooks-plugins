@@ -6,6 +6,7 @@ use runbooks_plugin_protocol::credential::ErrorKind;
 use runbooks_plugin_transport::PluginError;
 
 use crate::aws::{AwsError, AwsErrorKind};
+use crate::credential::WebIdentity;
 
 /// Kind `invalidParams`: the call named something the plugin does not have.
 pub(crate) fn invalid_params(error: &impl ToString) -> PluginError {
@@ -67,4 +68,31 @@ pub(crate) fn aws(error: &AwsError, doing: &str) -> PluginError {
         ),
     };
     PluginError::new(kind, message)
+}
+
+/// STS failing `web`'s `AssumeRoleWithWebIdentity`. Signing in again reads
+/// the same file, so an expired or refused token's error names it.
+pub(crate) fn web_identity(error: &AwsError, web: &WebIdentity, doing: &str) -> PluginError {
+    let detail = &error.detail;
+    let file = format!("{} {}", web.setting(), web.token_file().display());
+    match error.kind {
+        AwsErrorKind::Expired => PluginError::new(
+            ErrorKind::Expired,
+            format!(
+                "{file}: the token has expired ({detail}): write a new token there, then sign in again"
+            ),
+        ),
+        AwsErrorKind::Refused => PluginError::new(
+            ErrorKind::AccessDenied,
+            format!(
+                "{file}: AWS STS refused the token while {doing} ({detail}): write a new token there, or check that the role's trust policy accepts its claims"
+            ),
+        ),
+        AwsErrorKind::NotFound
+        | AwsErrorKind::Unavailable
+        | AwsErrorKind::Network
+        | AwsErrorKind::TimedOut
+        | AwsErrorKind::Tls
+        | AwsErrorKind::Unexpected => aws(error, doing),
+    }
 }

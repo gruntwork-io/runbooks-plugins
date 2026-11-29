@@ -21,8 +21,9 @@ use rustls::pki_types::pem::PemObject;
 use time::OffsetDateTime;
 
 use super::{
-    AssumeRole, Aws, AwsCredentials, AwsError, AwsErrorKind, CallerIdentity, DeviceAuthorization,
-    Network, NetworkError, Service, SsoAccount, SsoToken, TokenPoll,
+    AssumeRole, AssumeRoleWithWebIdentity, Aws, AwsCredentials, AwsError, AwsErrorKind,
+    CallerIdentity, DeviceAuthorization, Network, NetworkError, Service, SsoAccount, SsoToken,
+    TokenPoll,
 };
 use crate::identity::AccountId;
 use crate::region::Region;
@@ -217,32 +218,36 @@ impl Aws for SdkAws {
         region: &Region,
     ) -> Result<AwsCredentials, AwsError> {
         let sts = self.sts_client(credentials, region);
-        let duration = request
-            .duration
-            .map(|duration| i32::try_from(duration.as_secs()).unwrap_or(i32::MAX));
         let answer = sts
             .assume_role()
             .role_arn(&request.role_arn)
             .role_session_name(&request.session_name)
             .set_external_id(request.external_id.clone())
-            .set_duration_seconds(duration)
+            .set_duration_seconds(request.duration.map(duration_seconds))
             .send()
             .await
             .map_err(|error| classify(Service::Sts, &error))?;
-        let keys = answer.credentials().ok_or_else(|| {
-            AwsError::new(
-                Service::Sts,
-                AwsErrorKind::Unexpected,
-                "AssumeRole answered without Credentials",
-            )
-        })?;
-        let expiration = keys.expiration();
-        Ok(AwsCredentials {
-            access_key_id: keys.access_key_id().to_owned(),
-            secret_access_key: Secret::new(keys.secret_access_key()),
-            session_token: Some(Secret::new(keys.session_token())),
-            expires_at: OffsetDateTime::from_unix_timestamp(expiration.secs()).ok(),
-        })
+        temporary_keys(answer.credentials(), "AssumeRole")
+    }
+
+    async fn assume_role_with_web_identity(
+        &self,
+        request: &AssumeRoleWithWebIdentity,
+        region: &Region,
+    ) -> Result<AwsCredentials, AwsError> {
+        let mut config =
+            aws_sdk_sts::config::Builder::from(&self.shared).region(sdk_region(region));
+        config.set_endpoint_url(self.endpoint.clone());
+        let answer = aws_sdk_sts::Client::from_conf(config.build())
+            .assume_role_with_web_identity()
+            .role_arn(&request.role_arn)
+            .role_session_name(&request.session_name)
+            .web_identity_token(request.token.expose())
+            .set_duration_seconds(request.duration.map(duration_seconds))
+            .send()
+            .await
+            .map_err(|error| classify(Service::Sts, &error))?;
+        temporary_keys(answer.credentials(), "AssumeRoleWithWebIdentity")
     }
 
     async fn start_device_authorization(
@@ -517,6 +522,30 @@ fn sdk_credentials(credentials: &AwsCredentials) -> Credentials {
     )
 }
 
+fn duration_seconds(duration: Duration) -> i32 {
+    i32::try_from(duration.as_secs()).unwrap_or(i32::MAX)
+}
+
+/// The keys an STS `operation` answered with.
+fn temporary_keys(
+    keys: Option<&aws_sdk_sts::types::Credentials>,
+    operation: &str,
+) -> Result<AwsCredentials, AwsError> {
+    let keys = keys.ok_or_else(|| {
+        AwsError::new(
+            Service::Sts,
+            AwsErrorKind::Unexpected,
+            format!("{operation} answered without Credentials"),
+        )
+    })?;
+    Ok(AwsCredentials {
+        access_key_id: keys.access_key_id().to_owned(),
+        secret_access_key: Secret::new(keys.secret_access_key()),
+        session_token: Some(Secret::new(keys.session_token())),
+        expires_at: OffsetDateTime::from_unix_timestamp(keys.expiration().secs()).ok(),
+    })
+}
+
 fn timeouts() -> TimeoutConfig {
     TimeoutConfig::builder()
         .operation_timeout(CALL_TIMEOUT)
@@ -577,16 +606,19 @@ fn kind_of_code(code: &str, server_error: bool) -> AwsErrorKind {
         | "AccessDenied"
         | "AccessDeniedException"
         | "UnrecognizedClientException"
-        | "ForbiddenException" => AwsErrorKind::Refused,
+        | "ForbiddenException"
+        | "InvalidIdentityToken"
+        | "IDPRejectedClaim" => AwsErrorKind::Refused,
         // SSO answers UnauthorizedException for an access token that has
         // expired or been revoked.
         "ExpiredToken" | "ExpiredTokenException" | "RequestExpired" | "UnauthorizedException" => {
             AwsErrorKind::Expired
         }
         "ResourceNotFoundException" => AwsErrorKind::NotFound,
-        "Throttling" | "ThrottlingException" | "TooManyRequestsException" => {
-            AwsErrorKind::Unavailable
-        }
+        "Throttling"
+        | "ThrottlingException"
+        | "TooManyRequestsException"
+        | "IDPCommunicationError" => AwsErrorKind::Unavailable,
         _ if server_error => AwsErrorKind::Unavailable,
         _ => AwsErrorKind::Unexpected,
     }
@@ -641,10 +673,10 @@ mod tests {
     use rustls::{ServerConfig, ServerConnection, StreamOwned};
     use time::OffsetDateTime;
 
-    use super::{SdkAws, classify, seconds};
+    use super::{SdkAws, classify, duration_seconds, seconds};
     use crate::aws::{
-        Aws, AwsCredentials, AwsError, AwsErrorKind, Network, NetworkError, Service, SsoAccount,
-        SsoToken,
+        AssumeRoleWithWebIdentity, Aws, AwsCredentials, AwsError, AwsErrorKind, Network,
+        NetworkError, Service, SsoAccount, SsoToken,
     };
     use crate::identity::AccountId;
     use crate::region::Region;
@@ -684,6 +716,9 @@ mod tests {
             (403, "AccessDenied", AwsErrorKind::Refused),
             (400, "ExpiredToken", AwsErrorKind::Expired),
             (400, "RequestExpired", AwsErrorKind::Expired),
+            (400, "InvalidIdentityToken", AwsErrorKind::Refused),
+            (403, "IDPRejectedClaim", AwsErrorKind::Refused),
+            (400, "IDPCommunicationError", AwsErrorKind::Unavailable),
             (400, "Throttling", AwsErrorKind::Unavailable),
             (503, "ServiceUnavailable", AwsErrorKind::Unavailable),
             (400, "SomeNewError", AwsErrorKind::Unexpected),
@@ -1103,6 +1138,73 @@ mod tests {
         Ok(())
     }
 
+    fn web_identity_request(token: &str) -> AssumeRoleWithWebIdentity {
+        AssumeRoleWithWebIdentity {
+            role_arn: "arn:aws:iam::123456789012:role/ci".to_owned(),
+            session_name: "ci-run".to_owned(),
+            duration: Some(Duration::from_mins(15)),
+            token: Secret::new(token),
+        }
+    }
+
+    /// STS's answer to `AssumeRoleWithWebIdentity` with the request's role,
+    /// session, lifetime and token, and its refusal of any other.
+    fn web_identity_sts(_target: &str, body: &str) -> String {
+        let expected = [
+            "Action=AssumeRoleWithWebIdentity",
+            "RoleArn=arn%3Aaws%3Aiam%3A%3A123456789012%3Arole%2Fci",
+            "RoleSessionName=ci-run",
+            "DurationSeconds=900",
+            "WebIdentityToken=test-oidc-token",
+        ];
+        if expected
+            .iter()
+            .all(|part| body.split('&').any(|got| got == *part))
+        {
+            xml(
+                200,
+                "<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult><Credentials><AccessKeyId>ASIAWEB</AccessKeyId><SecretAccessKey>test-sdk-web-secret</SecretAccessKey><SessionToken>test-sdk-web-token</SessionToken><Expiration>2026-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>",
+            )
+        } else {
+            xml(
+                400,
+                "<ErrorResponse><Error><Type>Sender</Type><Code>InvalidIdentityToken</Code><Message>unexpected request</Message></Error></ErrorResponse>",
+            )
+        }
+    }
+
+    fn xml(status: u16, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status} Fake\r\ncontent-type: text/xml\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// The request is unsigned and carries the token; the keys expire when
+    /// STS says.
+    #[tokio::test]
+    async fn a_web_identity_is_exchanged_unsigned_for_a_roles_keys() -> TestResult {
+        let sts = FakeSso::start(web_identity_sts)?;
+        let region = Region::parse("eu-west-1")?;
+        let keys = sts
+            .aws
+            .assume_role_with_web_identity(&web_identity_request("test-oidc-token"), &region)
+            .await?;
+        assert_eq!(keys.access_key_id, "ASIAWEB");
+        assert_eq!(keys.secret_access_key.expose(), "test-sdk-web-secret");
+        assert_eq!(
+            keys.session_token.as_ref().map(Secret::expose),
+            Some("test-sdk-web-token")
+        );
+        assert_eq!(
+            keys.expires_at,
+            Some(OffsetDateTime::from_unix_timestamp(1_767_225_600)?)
+        );
+        // No Authorization header signed it.
+        assert_eq!(sts.requests(), ["/ with "]);
+        Ok(())
+    }
+
     /// IAM Identity Center's refusals: a role the person may not use, a
     /// token it no longer takes, and an account or role it does not know.
     #[tokio::test]
@@ -1367,6 +1469,9 @@ mod tests {
         let account = production()?;
         let failures = [
             aws.caller_identity(&keys, &region).await.err(),
+            aws.assume_role_with_web_identity(&web_identity_request(PROXY_MUST_NOT_SEE), &region)
+                .await
+                .err(),
             aws.start_device_authorization("https://my-org.awsapps.com/start", &region)
                 .await
                 .err(),
@@ -1380,6 +1485,7 @@ mod tests {
         assert_eq!(
             kinds,
             [
+                Some((Service::Sts, AwsErrorKind::Network)),
                 Some((Service::Sts, AwsErrorKind::Network)),
                 Some((Service::SsoOidc, AwsErrorKind::Network)),
                 Some((Service::Sso, AwsErrorKind::Network)),
@@ -1497,5 +1603,11 @@ mod tests {
         assert_eq!(seconds(1), Some(Duration::from_secs(1)));
         assert_eq!(seconds(0), None);
         assert_eq!(seconds(-5), None);
+    }
+
+    #[test]
+    fn a_duration_too_long_for_sts_is_sent_as_the_longest_it_reads() {
+        assert_eq!(duration_seconds(Duration::from_secs(3600)), 3600);
+        assert_eq!(duration_seconds(Duration::MAX), i32::MAX);
     }
 }

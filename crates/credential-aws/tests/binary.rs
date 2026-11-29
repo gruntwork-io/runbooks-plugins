@@ -5,8 +5,8 @@
 use std::error::Error;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -22,6 +22,8 @@ type TestResult = Result<(), Box<dyn Error>>;
 const WAIT: Duration = Duration::from_secs(30);
 
 const SECRET: &str = "test-secret-access-key-as-long-as-a-real";
+
+const TOKEN: &str = "test-oidc-token";
 
 /// The member of `value` at JSON Pointer `pointer`, or `null` if there is none.
 fn at(value: &Value, pointer: &str) -> Value {
@@ -67,10 +69,15 @@ fn refuse(stream: &TcpStream, seen: &Mutex<Vec<String>>) -> std::io::Result<()> 
 }
 
 /// The hosts the proxy was asked to tunnel to, a retry's repeats once.
-/// Fails if any request showed the secret.
+/// Fails if any request showed the secret or the token.
 fn tunnels(asked: &Mutex<Vec<String>>) -> Vec<String> {
     let asked = asked.lock().unwrap_or_else(PoisonError::into_inner).clone();
-    assert!(asked.iter().all(|head| !head.contains(SECRET)), "{asked:?}");
+    assert!(
+        asked
+            .iter()
+            .all(|head| !head.contains(SECRET) && !head.contains(TOKEN)),
+        "{asked:?}"
+    );
     let mut hosts: Vec<String> = asked
         .iter()
         .map(|head| head.strip_prefix("CONNECT ").unwrap_or(head))
@@ -80,20 +87,21 @@ fn tunnels(asked: &Mutex<Vec<String>>) -> Vec<String> {
     hosts
 }
 
-#[test]
-fn the_binary_answers_over_stdio_and_reports_an_unreachable_aws_as_network() -> TestResult {
-    let (proxy, asked) = refusing_proxy()?;
-    // The environment's proxy, on a port that was free a moment ago, is
-    // not the plugin's: only the app's `proxy` is.
-    let closed_port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
-    let env_proxy = format!("http://127.0.0.1:{closed_port}");
+/// Whether `answer` is a network error whose message holds each of `names`.
+fn is_network_naming(answer: &Value, names: &[&str]) -> bool {
+    at(answer, "/error/data/kind") == "network"
+        && answer
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .is_some_and(|message| names.iter().all(|name| message.contains(name)))
+}
+
+/// The binary that ships, with `vars` its whole environment.
+fn plugin(vars: &[(&str, &str)]) -> std::io::Result<Child> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_runbooks-credential-aws"));
     command
         .env_clear()
-        .env("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE")
-        .env("AWS_SECRET_ACCESS_KEY", SECRET)
-        .env("HTTPS_PROXY", &env_proxy)
-        .env("ALL_PROXY", &env_proxy)
+        .envs(vars.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -101,10 +109,15 @@ fn the_binary_answers_over_stdio_and_reports_an_unreachable_aws_as_network() -> 
     if let Some(root) = std::env::var_os("SystemRoot") {
         command.env("SystemRoot", root);
     }
-    let mut child = command.spawn()?;
+    command.spawn()
+}
+
+type Answer = Result<Value, Box<dyn Error>>;
+
+/// A call to `child`: it writes the request and reads one answer.
+fn speak(child: &mut Child) -> Result<impl FnMut(i64, &str, Value) -> Answer, Box<dyn Error>> {
     let mut stdin = child.stdin.take().ok_or("stdin")?;
     let stdout = child.stdout.take().ok_or("stdout")?;
-
     let (lines, received) = mpsc::channel();
     thread::spawn(move || {
         for line in BufReader::new(stdout).lines() {
@@ -113,12 +126,50 @@ fn the_binary_answers_over_stdio_and_reports_an_unreachable_aws_as_network() -> 
             }
         }
     });
-    let mut call = move |id: i64, method: &str, params: Value| -> Result<Value, Box<dyn Error>> {
+    Ok(move |id: i64, method: &str, params: Value| {
         let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         writeln!(stdin, "{request}")?;
         let line = received.recv_timeout(WAIT)??;
         Ok(serde_json::from_str(&line)?)
-    };
+    })
+}
+
+/// A config file in `dir` whose profile `ci` assumes `ci-role` with a token
+/// file beside it.
+fn web_identity_profile(dir: &Path) -> std::io::Result<PathBuf> {
+    let token = dir.join("token");
+    std::fs::write(&token, TOKEN)?;
+    let config = dir.join("config");
+    let role = "arn:aws:iam::111122223333:role/ci-role";
+    let profile = format!(
+        "[profile ci]\nrole_arn = {role}\nweb_identity_token_file = {}\n",
+        token.display()
+    );
+    std::fs::write(&config, profile)?;
+    Ok(config)
+}
+
+#[test]
+fn the_binary_answers_over_stdio_and_reports_an_unreachable_aws_as_network() -> TestResult {
+    let (proxy, asked) = refusing_proxy()?;
+    // The environment's proxy and endpoints, on a port that was free a
+    // moment ago, are not the plugin's: only the app's `proxy` is, to AWS's
+    // own endpoints.
+    let closed_port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    let elsewhere = format!("http://127.0.0.1:{closed_port}");
+    let elsewhere = elsewhere.as_str();
+    let files = tempfile::tempdir()?;
+    let config = web_identity_profile(files.path())?;
+    let mut child = plugin(&[
+        ("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE"),
+        ("AWS_SECRET_ACCESS_KEY", SECRET),
+        ("AWS_CONFIG_FILE", config.to_str().ok_or("a UTF-8 path")?),
+        ("HTTPS_PROXY", elsewhere),
+        ("ALL_PROXY", elsewhere),
+        ("AWS_ENDPOINT_URL", elsewhere),
+        ("AWS_ENDPOINT_URL_STS", elsewhere),
+    ])?;
+    let mut call = speak(&mut child)?;
 
     // A CA bundle the real client cannot use is refused by name, and a
     // proxy is never repeated.
@@ -152,37 +203,37 @@ fn the_binary_answers_over_stdio_and_reports_an_unreachable_aws_as_network() -> 
         "detect",
         json!({"sources": [{"kind": "env"}], "pins": {}, "requirements": []}),
     )?;
-    assert_eq!(at(&detected, "/error/data/kind"), "network", "{detected}");
-    let message = detected
-        .pointer("/error/message")
-        .and_then(Value::as_str)
-        .ok_or("message")?;
     assert!(
-        message.contains("STS") && message.contains("us-east-1"),
-        "{message}"
+        is_network_naming(&detected, &["STS", "us-east-1"]),
+        "{detected}"
     );
 
-    // The SSO sign-in's first call takes the same route out.
+    // Each sign-in's first call takes the same route out.
     let signed_in = call(
         4,
         "signIn",
         json!({"method": "sso", "fields": {"ssoStartUrl": "https://my-org.awsapps.com/start", "ssoRegion": "eu-west-1"}, "pins": {}, "requirements": []}),
     )?;
-    assert_eq!(at(&signed_in, "/error/data/kind"), "network", "{signed_in}");
-    let message = signed_in
-        .pointer("/error/message")
-        .and_then(Value::as_str)
-        .ok_or("message")?;
     assert!(
-        message.contains("SSO OIDC") && message.contains("eu-west-1"),
-        "{message}"
+        is_network_naming(&signed_in, &["SSO OIDC", "eu-west-1"]),
+        "{signed_in}"
+    );
+    let signed_in = call(
+        5,
+        "signIn",
+        json!({"method": "profile", "fields": {"profile": "ci"}, "pins": {}, "requirements": []}),
+    )?;
+    assert!(
+        is_network_naming(&signed_in, &["STS", "ci-role"]),
+        "{signed_in}"
     );
 
     assert_eq!(
         tunnels(&asked),
         [
             "sts.us-east-1.amazonaws.com:443",
-            "oidc.eu-west-1.amazonaws.com:443"
+            "oidc.eu-west-1.amazonaws.com:443",
+            "sts.us-east-1.amazonaws.com:443"
         ]
     );
 
