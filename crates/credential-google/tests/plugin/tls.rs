@@ -14,7 +14,8 @@ use std::collections::BTreeMap;
 
 use reqwest::Url;
 use runbooks_credential_google::{
-    GoogleApi, GooglePlugin, HttpApi, Network, Secret, TokenExchange,
+    FetchError, GoogleApi, GooglePlugin, HttpApi, MAX_RESPONSE_BYTES, Network, Secret,
+    SubjectRequest, TokenExchange,
 };
 use runbooks_plugin_protocol::PROTOCOL_VERSION;
 use rustls::pki_types::pem::PemObject;
@@ -41,7 +42,8 @@ keyUsage = critical,keyCertSign
 subjectKeyIdentifier = hash
 ";
 
-/// The certificate the proxy answers with, for Google's API hosts.
+/// The certificate the proxy answers with, for Google's API hosts and the
+/// host of [`TOKEN_REQUEST_URL`].
 const GOOGLE_CONFIG: &str = "\
 [req]
 prompt = no
@@ -52,8 +54,13 @@ CN = oauth2.googleapis.com
 basicConstraints = critical,CA:FALSE
 keyUsage = critical,digitalSignature
 extendedKeyUsage = serverAuth
-subjectAltName = DNS:oauth2.googleapis.com,DNS:cloudresourcemanager.googleapis.com,DNS:sts.googleapis.com,DNS:iamcredentials.googleapis.com
+subjectAltName = DNS:oauth2.googleapis.com,DNS:cloudresourcemanager.googleapis.com,DNS:sts.googleapis.com,DNS:iamcredentials.googleapis.com,DNS:token.actions.example.invalid
 ";
+
+/// An OIDC token request URL, as GitHub Actions gives one.
+const TOKEN_REQUEST_URL: &str = "https://token.actions.example.invalid/idtoken?audience=sts";
+const REQUEST_TOKEN: &str = "SENTINEL-REQUEST-TOKEN";
+const URL_SUBJECT_TOKEN: &str = "eyJ.from-url";
 
 /// An EC P-256 key, its curve named: rustls takes only a named curve, and
 /// macOS's openssl writes the curve's parameters out in full unless told.
@@ -193,7 +200,9 @@ fn tunnel(
 }
 
 /// What Google answers `request`: STS's token exchange, IAM Credentials'
-/// `generateAccessToken` for the federated token, or tokeninfo.
+/// `generateAccessToken` for the federated token, or tokeninfo. Or, for the
+/// token request URL, GitHub's answer to its request token, and for
+/// `GET /bytes/N`, N bytes.
 fn answer(request: &Head) -> (&'static str, String) {
     if request.lacks_length() {
         return (
@@ -201,7 +210,21 @@ fn answer(request: &Head) -> (&'static str, String) {
             "POST requests require a Content-length header.".to_owned(),
         );
     }
+    if let Some(bytes) = request
+        .line
+        .strip_prefix("GET /bytes/")
+        .and_then(|rest| rest.split(' ').next()?.parse().ok())
+    {
+        return ("200 OK", "e".repeat(bytes));
+    }
     let bearer = request.header("authorization");
+    if request.line.starts_with("GET /idtoken?") {
+        if bearer != Some(&format!("Bearer {REQUEST_TOKEN}")) {
+            return ("401 Unauthorized", String::new());
+        }
+        let token = json!({"count": 1, "value": URL_SUBJECT_TOKEN});
+        return ("200 OK", token.to_string());
+    }
     if request.line.starts_with("POST /v1/token ") {
         // STS refuses a request with an Authorization header.
         if bearer.is_some() {
@@ -422,5 +445,61 @@ async fn a_subject_token_is_exchanged_at_sts_and_impersonates_at_iam_credentials
         serde_json::from_str::<Value>(scope)?,
         json!({"scope": [CLOUD_PLATFORM]})
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_url_source_is_fetched_through_the_proxy_with_its_headers() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    make_certificates(dir.path())?;
+    let (proxy, seen) = inspecting_proxy(dir.path())?;
+    let api = HttpApi::new(&Network {
+        ca_bundle: Some(fs::read(dir.path().join("ca.pem"))?),
+        proxy: Some(proxy),
+    })?;
+    let bearer = format!("Bearer {REQUEST_TOKEN}");
+    let request = SubjectRequest::new(TOKEN_REQUEST_URL, [("Authorization", bearer.as_str())])?;
+    let body = api.subject_token(&request).await?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"count": 1, "value": URL_SUBJECT_TOKEN})
+    );
+
+    let unauthorized = SubjectRequest::new(TOKEN_REQUEST_URL, [])?;
+    let refused = api.subject_token(&unauthorized).await;
+    assert!(
+        matches!(refused, Err(FetchError::Status(401))),
+        "{refused:?}"
+    );
+    assert_eq!(
+        *seen.lock().unwrap_or_else(PoisonError::into_inner),
+        [
+            "CONNECT token.actions.example.invalid:443 HTTP/1.1",
+            "GET /idtoken?audience=sts HTTP/1.1",
+        ]
+        .repeat(2)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_answer_is_read_up_to_max_response_bytes() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    make_certificates(dir.path())?;
+    let (proxy, _seen) = inspecting_proxy(dir.path())?;
+    let api = HttpApi::new(&Network {
+        ca_bundle: Some(fs::read(dir.path().join("ca.pem"))?),
+        proxy: Some(proxy),
+    })?;
+    let bytes = |count: usize| {
+        SubjectRequest::new(
+            &format!("https://token.actions.example.invalid/bytes/{count}"),
+            [],
+        )
+    };
+    let body = api.subject_token(&bytes(MAX_RESPONSE_BYTES)?).await?;
+    assert_eq!(body.len(), MAX_RESPONSE_BYTES);
+    let larger = api.subject_token(&bytes(MAX_RESPONSE_BYTES + 1)?).await;
+    assert!(matches!(larger, Err(FetchError::TooLarge)), "{larger:?}");
     Ok(())
 }
