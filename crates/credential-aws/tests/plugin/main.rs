@@ -1043,7 +1043,14 @@ async fn a_prefixed_source_reads_only_its_own_names_and_an_unset_region_is_us_ea
     let response = app
         .detect(json!([{"kind": "env", "prefix": "PROD_"}]), json!({}))
         .await?;
-    assert_eq!(at(&response, "/result/source"), "env:PROD_", "{response}");
+    assert_eq!(
+        (
+            at(&response, "/result/source"),
+            at(&response, "/result/identity/method")
+        ),
+        (json!("env"), json!("env:PROD_")),
+        "{response}"
+    );
     assert_eq!(aws.calls().first().ok_or("no call")?.region, "us-east-1");
     let values = values_of(&app.ok("env", json!({}), "envResult").await?)?;
     assert_eq!(
@@ -1107,7 +1114,14 @@ async fn a_credential_the_pins_rule_out_is_skipped_for_the_next_source() -> Test
     let response = app
         .detect(both.clone(), json!({"account": ACCOUNT, "role": "deploy"}))
         .await?;
-    assert_eq!(at(&response, "/result/source"), "env:PROD_", "{response}");
+    assert_eq!(
+        (
+            at(&response, "/result/source"),
+            at(&response, "/result/identity/method")
+        ),
+        (json!("env"), json!("env:PROD_")),
+        "{response}"
+    );
 
     // With only the unprefixed source, the block learns why nothing matched.
     let error = app
