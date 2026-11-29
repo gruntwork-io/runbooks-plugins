@@ -495,7 +495,10 @@ impl Refusals {
     /// from it.
     fn add(&mut self, error: PluginError, var: Option<&str>) {
         if error.kind() == ErrorKind::RequirementNotMet {
-            self.unmet.get_or_insert(error);
+            self.unmet.get_or_insert_with(|| match var {
+                Some(var) => error.context(var),
+                None => error,
+            });
             return;
         }
         let message = var.map_or_else(
