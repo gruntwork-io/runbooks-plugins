@@ -38,7 +38,7 @@ Signing needs `MACOS_CERTIFICATE`, `MACOS_CERTIFICATE_PASSWORD`, `MACOS_AC_LOGIN
 
 ## The protocol
 
-- One JSON object per line: requests on standard input, responses and notifications on standard output, logs on standard error.
+- One JSON object per line: requests on standard input, responses and notifications on standard output, logs on standard error. The app shows the person a plugin's last log lines when it stops, so a log line must never carry a secret.
 - `configure` is the first call. Closing standard input stops the plugin, and cancels a sign-in.
 - A credential plugin answers `configure`, `detect`, `signIn`, `targets`, `select`, `env` and `signOut`. Only `env` returns secret values.
 
