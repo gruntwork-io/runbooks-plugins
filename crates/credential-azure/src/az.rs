@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::fmt;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -21,7 +21,7 @@ use tokio::sync::oneshot;
 use crate::claims::{Principal, principal_of_token};
 use crate::ids::{ObjectId, SubscriptionId, TenantId, TenantRef};
 use crate::process_tree::{Killer, ProcessTree, STOP_GRACE};
-use crate::service_principal::{Credential, Secret, ServicePrincipal};
+use crate::service_principal::{Credential, FederatedToken, Secret, ServicePrincipal};
 
 /// Where the error for a missing `az` sends the person to install it.
 pub const AZ_INSTALL_URL: &str = "https://learn.microsoft.com/cli/azure/install-azure-cli";
@@ -39,6 +39,10 @@ const MAX_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 /// How much of `az`'s standard error is kept to explain a failure: its last
 /// lines, up to this many bytes. The rest is read and dropped.
 const MAX_STDERR_BYTES: usize = 64 * 1024;
+
+/// The most a federated token file may hold. An OIDC token is a few
+/// kilobytes.
+pub const MAX_FEDERATED_TOKEN_BYTES: u64 = 64 * 1024;
 
 /// Settings for every `az` the plugin runs: no prompts for a new login
 /// experience, no colour, no telemetry, no survey, only errors on stderr.
@@ -391,11 +395,14 @@ impl Az for AzCli {
         let input = match &principal.credential {
             Credential::Secret(secret) => {
                 args.push("--password=@-");
-                Some(secret)
+                Some(secret.clone())
             }
             Credential::FederatedToken(token) => {
                 args.push("--federated-token=@-");
-                Some(token)
+                Some(match token {
+                    FederatedToken::Given(token) => token.clone(),
+                    FederatedToken::File(path) => read_federated_token(path).await?,
+                })
             }
             Credential::Certificate(path) => {
                 let path = path.to_str().ok_or_else(|| {
@@ -409,7 +416,7 @@ impl Az for AzCli {
             }
         };
         let command = "az login --service-principal";
-        self.run(dir, command, &args, AZ_TIMEOUT, input, |_| ())
+        self.run(dir, command, &args, AZ_TIMEOUT, input.as_ref(), |_| ())
             .await
             .map(drop)
     }
@@ -619,6 +626,32 @@ fn parse_device_code(line: &str) -> Option<DeviceCode> {
         url: url.to_owned(),
         code: (*code).to_owned(),
     })
+}
+
+/// The token in `path`, trimmed.
+async fn read_federated_token(path: &Path) -> Result<Secret, PluginError> {
+    let unusable = |why: &str| {
+        PluginError::new(
+            ErrorKind::InvalidParams,
+            format!("The federated token file {} {why}.", path.display()),
+        )
+    };
+    let unreadable = |error: std::io::Error| unusable(&format!("could not be read ({error})"));
+    let file = tokio::fs::File::open(path).await.map_err(unreadable)?;
+    let mut bytes = Vec::new();
+    let read = tokio::io::copy(&mut file.take(MAX_FEDERATED_TOKEN_BYTES + 1), &mut bytes)
+        .await
+        .map_err(unreadable)?;
+    if read > MAX_FEDERATED_TOKEN_BYTES {
+        return Err(unusable(&format!(
+            "holds more than {MAX_FEDERATED_TOKEN_BYTES} bytes"
+        )));
+    }
+    let text = String::from_utf8(bytes).map_err(|_not_utf8| unusable("is not UTF-8 text"))?;
+    match text.trim() {
+        "" => Err(unusable("is empty")),
+        token => Ok(Secret::new(token.to_owned())),
+    }
 }
 
 /// A failed `az` as an error kind the app acts on. `az` has no error codes,

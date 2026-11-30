@@ -16,7 +16,9 @@ use crate::describe::{
 };
 use crate::ids::{ClientId, SubscriptionId, TenantId, TenantRef};
 use crate::roles::RoleRequirement;
-use crate::service_principal::{Credential, Secret, ServicePrincipal, is_pkcs12, pkcs12_message};
+use crate::service_principal::{
+    Credential, FederatedToken, Secret, ServicePrincipal, is_pkcs12, pkcs12_message,
+};
 use crate::session::SignInMethod;
 
 /// What `detect` and `signIn` check a credential against, before a tenant
@@ -219,7 +221,9 @@ pub(crate) fn service_principal(
             path.display()
         )),
         (None, Some(path), None) => Ok(Credential::Certificate(path)),
-        (None, None, Some(token)) => Ok(Credential::FederatedToken(Secret::new(token.to_owned()))),
+        (None, None, Some(token)) => Ok(Credential::FederatedToken(FederatedToken::Given(
+            Secret::new(token.to_owned()),
+        ))),
         _more_than_one => Err(format!(
             "fill in only one of fields.{CLIENT_SECRET_FIELD}, fields.{CERTIFICATE_FIELD} and fields.{FEDERATED_TOKEN_FIELD}"
         )),
@@ -317,7 +321,7 @@ mod tests {
 
     use super::{Constraints, choice, constraints, login_tenant, service_principal};
     use crate::ids::TenantRef;
-    use crate::service_principal::{Credential, Secret};
+    use crate::service_principal::{Credential, FederatedToken, Secret};
 
     const CLIENT: &str = "33333333-3333-4333-8333-333333333333";
     const TENANT: &str = "11111111-1111-4111-8111-111111111111";
@@ -361,7 +365,9 @@ mod tests {
         let principal = service_principal(&fields, &Constraints::default())?;
         assert_eq!(
             principal.credential,
-            Credential::FederatedToken(Secret::new("eyJ.token.sig".to_owned()))
+            Credential::FederatedToken(FederatedToken::Given(Secret::new(
+                "eyJ.token.sig".to_owned()
+            )))
         );
         Ok(())
     }

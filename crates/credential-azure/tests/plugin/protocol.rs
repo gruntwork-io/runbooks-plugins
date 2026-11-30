@@ -141,11 +141,16 @@ async fn configure_offers_the_methods_levels_and_every_name() -> TestResult {
     assert_eq!(at(&result, "/sources"), json!(["cli"]));
     assert_eq!(at(&result, "/requirements"), json!(["roles"]));
     assert_eq!(at(&result, "/cloud"), "azure");
+    // A name the plugin reads a credential from is stripped from runs too.
     for name in [
         "AZURE_CONFIG_DIR",
         "ARM_USE_CLI",
         "ARM_CLIENT_SECRET",
         "AZURE_SUBSCRIPTION_NAME",
+        "ARM_USE_OIDC",
+        "ARM_OIDC_TOKEN",
+        "ARM_OIDC_TOKEN_FILE_PATH",
+        "AZURE_FEDERATED_TOKEN_FILE",
     ] {
         assert!(
             result

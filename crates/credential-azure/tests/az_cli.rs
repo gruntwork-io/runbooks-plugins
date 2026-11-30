@@ -5,13 +5,18 @@
 mod scripted_az;
 
 use std::error::Error;
+use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
-use runbooks_credential_azure::az::{Az, AzCli, AzDir, DeviceCode, Interactive, Listing};
+use runbooks_credential_azure::az::{
+    Az, AzCli, AzDir, DeviceCode, Interactive, Listing, MAX_FEDERATED_TOKEN_BYTES,
+};
 use runbooks_credential_azure::ids::{ClientId, ObjectId, SubscriptionId, TenantId, TenantRef};
 use runbooks_credential_azure::process_tree::Killer;
-use runbooks_credential_azure::service_principal::{Credential, Secret, ServicePrincipal};
+use runbooks_credential_azure::service_principal::{
+    Credential, FederatedToken, Secret, ServicePrincipal,
+};
 use runbooks_plugin_protocol::credential::ErrorKind;
 use serde_json::json;
 use tokio::sync::oneshot;
@@ -357,7 +362,7 @@ async fn a_secret_or_federated_token_goes_on_stdin_and_never_into_a_message() ->
             "--password=@-",
         ),
         (
-            Credential::FederatedToken(Secret::new(SECRET.to_owned())),
+            Credential::FederatedToken(FederatedToken::Given(Secret::new(SECRET.to_owned()))),
             "--federated-token=@-",
         ),
     ] {
@@ -400,6 +405,59 @@ async fn a_secret_or_federated_token_goes_on_stdin_and_never_into_a_message() ->
         assert!(error.message().contains("AADSTS7000215"), "{error}");
         assert!(!format!("{error:?}").contains(SECRET), "{error:?}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_federated_token_file_is_read_onto_stdin_up_to_its_cap() -> TestResult {
+    let scripted = ScriptedAz::new()?;
+    let config = tempfile::tempdir()?;
+    let dir = az_dir(config.path(), None);
+    let az = AzCli::new(
+        Some(scripted.program()),
+        scripted.env(),
+        scripted_az::killer(),
+    );
+    let login = |path: &Path| {
+        service_principal(Credential::FederatedToken(FederatedToken::File(
+            path.to_owned(),
+        )))
+    };
+    let file = config.path().join("token");
+    let max = usize::try_from(MAX_FEDERATED_TOKEN_BYTES)?;
+
+    fs::write(&file, format!(" {SECRET}\n"))?;
+    az.login_service_principal(&dir, &login(&file)?).await?;
+    assert_eq!(scripted.stdin()?, SECRET);
+    fs::write(&file, "e".repeat(max))?;
+    az.login_service_principal(&dir, &login(&file)?).await?;
+
+    let missing = config.path().join("missing");
+    for (contents, path, why) in [
+        (
+            Some("e".repeat(max + 1).into_bytes()),
+            &file,
+            "holds more than 65536 bytes",
+        ),
+        (Some(b" \n".to_vec()), &file, "is empty"),
+        (Some(vec![0xff, 0xfe]), &file, "is not UTF-8 text"),
+        (None, &missing, "could not be read"),
+    ] {
+        if let Some(contents) = contents {
+            fs::write(path, contents)?;
+        }
+        let error = az
+            .login_service_principal(&dir, &login(path)?)
+            .await
+            .err()
+            .ok_or("an unusable token file signed in")?;
+        assert_eq!(error.kind(), ErrorKind::InvalidParams, "{error}");
+        assert!(
+            error.message().contains(&path.display().to_string()) && error.message().contains(why),
+            "{error}"
+        );
+    }
+    assert_eq!(scripted.calls()?.len(), 2, "az runs only with a token");
     Ok(())
 }
 
