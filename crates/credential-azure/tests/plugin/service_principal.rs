@@ -11,15 +11,22 @@ use runbooks_plugin_protocol::credential::ErrorKind;
 use runbooks_plugin_transport::PluginError;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use time::format_description::well_known::Rfc3339;
+use time::{Duration, OffsetDateTime};
 
 use crate::fake_az::{CLIENT, CONTOSO, Call, DEV, FABRIKAM, FakeAz, PROD, World};
 use crate::support::{
-    App, TestResult, assert_valid, at, detect_params, env_value, error_kind, host, sign_in_dirs,
-    sign_in_params,
+    App, TestResult, assert_valid, at, detect_params, env_value, error_kind, host, now,
+    refresh_window, sign_in_dirs, sign_in_params,
 };
 
 const SECRET: &str = "typed-Secret~value.42";
-const FEDERATED_TOKEN: &str = "eyJ.federated-token.sig";
+pub(crate) const FEDERATED_TOKEN: &str = "eyJ.federated-token.sig";
+pub(crate) const OIDC_FILE: &str = if cfg!(windows) {
+    r"C:\oidc\token"
+} else {
+    "/oidc/token"
+};
 
 struct Fixture {
     app: App,
@@ -35,7 +42,7 @@ impl Fixture {
             .iter()
             .map(|(name, value)| ((*name).into(), (*value).into()));
         let host = host(env);
-        let mut app = App::start(AzurePlugin::new(host, az.clone()))?;
+        let mut app = App::start(AzurePlugin::new(host, az.clone(), now))?;
         app.configure(state.path()).await?;
         Ok(Self { app, az, state })
     }
@@ -384,6 +391,99 @@ async fn detect_signs_in_with_an_oidc_token_file_from_the_environment() -> TestR
     let env = fixture.env().await?;
     assert_eq!(env_value(&env, "ARM_USE_CLI"), Some("true"));
     Ok(())
+}
+
+/// env answers a federated sign-in's token expiry. Within the refresh
+/// window, or when az doesn't say when, a token from a file or a request
+/// signs in again and env answers the new expiry. A token given as is can't
+/// be renewed, and az renews a secret's sign-in itself.
+#[tokio::test]
+async fn env_renews_a_federated_token_file_or_request_within_the_refresh_window() -> TestResult {
+    let window = refresh_window()?;
+    let after = |left: Duration| now().saturating_add(left);
+    let file = [
+        ("ARM_USE_OIDC", "true"),
+        ("ARM_OIDC_TOKEN_FILE_PATH", OIDC_FILE),
+    ];
+    let request = [
+        ("ARM_USE_OIDC", "true"),
+        (
+            "ACTIONS_ID_TOKEN_REQUEST_URL",
+            "https://ids.example/idtoken",
+        ),
+        ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "test-request-bearer"),
+    ];
+    let token = [
+        ("ARM_USE_OIDC", "true"),
+        ("ARM_OIDC_TOKEN", FEDERATED_TOKEN),
+    ];
+    let secret = [("ARM_CLIENT_SECRET", SECRET)];
+    for (credential, left, logins, expires_at) in [
+        (
+            &file[..],
+            Some(window + Duration::SECOND),
+            1,
+            Some(after(window + Duration::SECOND)),
+        ),
+        (&file[..], Some(window), 2, Some(after(Duration::HOUR))),
+        (&file[..], None, 2, Some(after(Duration::HOUR))),
+        (&request[..], Some(window), 2, Some(after(Duration::HOUR))),
+        (&token[..], Some(window), 1, Some(after(window))),
+        (&secret[..], Some(window), 1, None),
+    ] {
+        let mut world = World::service_principal()?;
+        world.expires_at = left.map(after);
+        let fixture = &mut detected_from_env(world, credential).await?;
+        fixture.az.world().expires_at = Some(after(Duration::HOUR));
+        let env = fixture.env().await?;
+        let answered = at(&env, "/expiresAt")
+            .as_str()
+            .map(|at| OffsetDateTime::parse(at, &Rfc3339))
+            .transpose()?;
+        assert_eq!(answered, expires_at, "{credential:?}");
+        assert_eq!(fixture.logins().len(), logins, "{credential:?}");
+    }
+    Ok(())
+}
+
+/// A renewal az refuses is env's answer.
+#[tokio::test]
+async fn a_refused_renewal_is_envs_answer() -> TestResult {
+    let mut world = World::service_principal()?;
+    world.expires_at = Some(now());
+    let file = [
+        ("ARM_USE_OIDC", "true"),
+        ("ARM_OIDC_TOKEN_FILE_PATH", OIDC_FILE),
+    ];
+    let fixture = &mut detected_from_env(world, &file).await?;
+    fixture.az.world().login_error = Some(PluginError::new(ErrorKind::AccessDenied, "refused"));
+    let env = fixture.app.call("env", json!({})).await?;
+    assert_eq!(error_kind(&env), Some("accessDenied"), "{env}");
+    Ok(())
+}
+
+/// A service principal in Contoso with `credential`, detected from the
+/// environment and pinned to Prod.
+async fn detected_from_env(
+    world: World,
+    credential: &[(&str, &str)],
+) -> Result<Fixture, Box<dyn Error>> {
+    let mut vars = vec![
+        ("ARM_CLIENT_ID", CLIENT),
+        ("ARM_TENANT_ID", CONTOSO),
+        ("ARM_SUBSCRIPTION_ID", PROD),
+    ];
+    vars.extend_from_slice(credential);
+    let mut fixture = Fixture::new(world, &vars).await?;
+    let detected = fixture
+        .app
+        .result(
+            "detect",
+            detect_params(&json!([{"kind": "env"}]), &json!({}), &json!([])),
+        )
+        .await?;
+    assert_eq!(at(&detected, "/source"), "env", "{detected}");
+    Ok(fixture)
 }
 
 /// A source that fails, or that lacks a required role, is passed over for

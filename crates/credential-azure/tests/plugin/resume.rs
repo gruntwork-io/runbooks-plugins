@@ -6,18 +6,19 @@ use std::error::Error;
 use std::path::Path;
 
 use runbooks_credential_azure::AzurePlugin;
-use runbooks_credential_azure::service_principal::{Credential, Secret};
+use runbooks_credential_azure::service_principal::{Credential, FederatedToken, Secret};
 use runbooks_plugin_protocol::credential::ErrorKind;
 use runbooks_plugin_transport::PluginError;
 use serde_json::{Map, Value, json};
 
 use crate::fake_az::{CLIENT, CONTOSO, Call, FakeAz, PROD, World};
-use crate::support::{App, TestResult, at, detect_params, error_kind, host, sign_in_params};
+use crate::service_principal::{FEDERATED_TOKEN, OIDC_FILE};
+use crate::support::{App, TestResult, at, detect_params, error_kind, host, now, sign_in_params};
 
 const BLOCK: &str = "azure-auth";
 
 async fn start(az: &FakeAz, state: &Path) -> Result<App, Box<dyn Error>> {
-    let mut app = App::start(AzurePlugin::new(host([]), az.clone()))?;
+    let mut app = App::start(AzurePlugin::new(host([]), az.clone(), now))?;
     app.configure(state).await?;
     Ok(app)
 }
@@ -78,6 +79,56 @@ async fn a_new_process_takes_back_the_blocks_own_login() -> TestResult {
         assert!(Path::new(path).starts_with(state.path()), "{dir}: {path}");
     }
     assert_eq!(after, before);
+    Ok(())
+}
+
+/// A federated sign-in from a token file signs in from the file again. One
+/// whose token was given has no file, so it takes back the `az` directory.
+#[tokio::test]
+async fn a_federated_sign_in_resumes_from_its_token_file() -> TestResult {
+    let file = [("ARM_OIDC_TOKEN_FILE_PATH", OIDC_FILE)];
+    let token = [("ARM_OIDC_TOKEN", FEDERATED_TOKEN)];
+    let from_file = Credential::FederatedToken(FederatedToken::File(OIDC_FILE.into()));
+    for (credential, method, login) in [
+        (&file[..], "service_principal", Some(from_file)),
+        (&token[..], "cli", None),
+    ] {
+        let state = tempfile::tempdir()?;
+        let az = FakeAz::new(World::service_principal()?);
+        let vars = [
+            ("ARM_USE_OIDC", "true"),
+            ("ARM_CLIENT_ID", CLIENT),
+            ("ARM_TENANT_ID", CONTOSO),
+            ("ARM_SUBSCRIPTION_ID", PROD),
+        ];
+        let vars = vars.iter().chain(credential);
+        let host = host(vars.map(|(name, value)| ((*name).into(), (*value).into())));
+        let mut app = App::start(AzurePlugin::new(host, az.clone(), now))?;
+        app.configure(state.path()).await?;
+        let env = json!([{"kind": "env"}]);
+        app.result("detect", detect_params(&env, &json!({}), &json!([])))
+            .await?;
+        let values = saved(&app.result("env", json!({})).await?)?;
+        app.close().await?;
+        let signed_in = az.world().calls.len();
+
+        let mut resumed = start(&az, state.path()).await?;
+        let found = resumed.result("detect", own_values(&values)).await?;
+        assert_eq!(at(&found, "/identity/method"), method, "{credential:?}");
+        let logins: Vec<_> = az
+            .world()
+            .calls
+            .iter()
+            .skip(signed_in)
+            .filter_map(|call| match call {
+                Call::LoginServicePrincipal { credential, .. } => Some(credential.clone()),
+                Call::Login { .. }
+                | Call::SetSubscription { .. }
+                | Call::RefreshAccounts { .. } => None,
+            })
+            .collect();
+        assert_eq!(logins, Vec::from_iter(login), "{credential:?}");
+    }
     Ok(())
 }
 

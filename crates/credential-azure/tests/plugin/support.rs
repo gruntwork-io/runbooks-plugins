@@ -13,6 +13,7 @@ use runbooks_credential_azure::host::Host;
 use runbooks_plugin_protocol::PROTOCOL_VERSION;
 use runbooks_plugin_transport::{CredentialPlugin, ServeError, serve};
 use serde_json::{Value, json};
+use time::OffsetDateTime;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, duplex};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -26,6 +27,11 @@ pub(crate) fn host(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Host
     Host::new(vars.into_iter().chain(system_root), cfg!(windows))
 }
 
+/// The tests' clock: a fixed instant.
+pub(crate) const fn now() -> OffsetDateTime {
+    OffsetDateTime::UNIX_EPOCH.saturating_add(time::Duration::days(20_000))
+}
+
 /// Longer than any answer takes on a loaded runner; a hang fails the test.
 /// Under cargo-mutants' 20-second test timeout, so a mutant that leaves a
 /// call unanswered fails the run instead of timing it out.
@@ -34,14 +40,37 @@ pub(crate) const WAIT: Duration = Duration::from_secs(10);
 const SCHEMAS: [&str; 2] = ["base.schema.json", "credential.schema.json"];
 const ROOT: &str = "json-schema:///";
 
+fn schema_file(file: &str) -> Result<Value, Box<dyn Error>> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../schema")
+        .join(file);
+    Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
+}
+
+/// How close to expiry `env` must refresh a credential: the N in
+/// envResult's "within N minutes".
+pub(crate) fn refresh_window() -> Result<time::Duration, Box<dyn Error>> {
+    let schema = schema_file("credential.schema.json")?;
+    let description = schema
+        .pointer("/$defs/envResult/description")
+        .and_then(Value::as_str)
+        .ok_or("credential.schema.json has no envResult description")?;
+    let unstated =
+        || format!("envResult's description says no \"within N minutes\": {description}");
+    let (minutes, _) = description
+        .split_once("within ")
+        .and_then(|(_, rest)| rest.split_once(" minutes"))
+        .ok_or_else(unstated)?;
+    let minutes = minutes
+        .parse()
+        .map_err(|error| format!("{}: {error}", unstated()))?;
+    Ok(time::Duration::minutes(minutes))
+}
+
 fn validator(schema: &Value) -> Result<Validator, Box<dyn Error>> {
     let mut registry = Registry::new();
     for file in SCHEMAS {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../schema")
-            .join(file);
-        let contents: Value = serde_json::from_str(&fs::read_to_string(path)?)?;
-        registry = registry.add(format!("{ROOT}{file}"), contents)?;
+        registry = registry.add(format!("{ROOT}{file}"), schema_file(file)?)?;
     }
     let registry = registry.prepare()?;
     Ok(jsonschema::options()

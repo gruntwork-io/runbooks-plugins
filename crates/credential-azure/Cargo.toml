@@ -10,14 +10,17 @@ publish.workspace = true
 
 [dependencies]
 base64.workspace = true
+reqwest.workspace = true
 runbooks-plugin-protocol.workspace = true
 runbooks-plugin-transport.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+time.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
 
 [dev-dependencies]
 jsonschema.workspace = true
+rustls.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 

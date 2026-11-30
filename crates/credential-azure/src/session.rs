@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use runbooks_plugin_protocol::credential::{
     EnvValue, EnvValueKind, EnvValueToItem, Identity, IdentityKind,
 };
+use time::{Duration, OffsetDateTime};
 
 use crate::az::{AzDir, Subscription, Tenant};
 use crate::choose::{Pins, subscription_target, tenant_target};
@@ -13,7 +14,11 @@ use crate::claims::{Principal, PrincipalKind};
 use crate::describe::{SUBSCRIPTION_LEVEL, TENANT_LEVEL};
 use crate::ids::TenantId;
 use crate::roles::RoleRequirement;
-use crate::service_principal::{Credential, ServicePrincipal};
+use crate::service_principal::{Credential, FederatedToken, ServicePrincipal};
+
+/// How close to expiry env renews a credential, as envResult's description
+/// says.
+const RENEW_WITHIN: Duration = Duration::minutes(5);
 
 /// A sign-in method: one tab in the auth view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +60,8 @@ pub(crate) struct Session {
     /// the environment rather than from `az`. A certificate is the block's
     /// own copy.
     pub service_principal: Option<ServicePrincipal>,
+    /// When `az`'s access token expires, if `az` says.
+    pub token_expires_at: Option<OffsetDateTime>,
 }
 
 pub(crate) enum Stage {
@@ -110,6 +117,30 @@ impl Session {
         self.tenants.iter().find(|tenant| &tenant.id == id)
     }
 
+    /// When a federated sign-in lapses: with its access token, since `az`
+    /// can't renew a federated token. `az` renews every other sign-in itself.
+    pub(crate) fn expires_at(&self) -> Option<OffsetDateTime> {
+        self.service_principal
+            .as_ref()
+            .filter(|principal| matches!(principal.credential, Credential::FederatedToken(_)))
+            .and(self.token_expires_at)
+    }
+
+    /// The service principal env signs in again before it answers at `now`:
+    /// one whose federated token is in a file or requested, once its access
+    /// token is within [`RENEW_WITHIN`] of expiry, or at every env if `az`
+    /// didn't say when.
+    pub(crate) fn renewal(&self, now: OffsetDateTime) -> Option<&ServicePrincipal> {
+        self.service_principal.as_ref().filter(|principal| {
+            matches!(
+                principal.credential,
+                Credential::FederatedToken(FederatedToken::File(_) | FederatedToken::Request(_))
+            ) && self
+                .token_expires_at
+                .is_none_or(|at| at - now <= RENEW_WITHIN)
+        })
+    }
+
     /// What a run gets once `chosen` is ready. `azurerm`, `azuread` and
     /// `azapi` use the sign-in in `AZURE_CONFIG_DIR` through `ARM_USE_CLI`.
     pub(crate) fn env(&self, chosen: &Chosen) -> Vec<EnvValue> {
@@ -152,6 +183,11 @@ impl Session {
                 values.both("ARM_USE_CLI", "true".to_owned());
                 if let Some(Credential::Certificate(copy)) = through_az {
                     values.file("AZURE_CLIENT_CERTIFICATE_PATH", path(copy));
+                }
+                // The person's own file, not one under stateDir. A resumed
+                // session signs in from it again.
+                if let Some(Credential::FederatedToken(FederatedToken::File(file))) = through_az {
+                    values.both("AZURE_FEDERATED_TOKEN_FILE", path(file));
                 }
             }
         }

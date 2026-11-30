@@ -14,11 +14,13 @@ use runbooks_plugin_protocol::credential::ErrorKind;
 use runbooks_plugin_transport::PluginError;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use time::OffsetDateTime;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::oneshot;
 
 use crate::claims::{Principal, principal_of_token};
+use crate::id_token::IdTokens;
 use crate::ids::{ObjectId, SubscriptionId, TenantId, TenantRef};
 use crate::process_tree::{Killer, ProcessTree, STOP_GRACE};
 use crate::service_principal::{Credential, FederatedToken, Secret, ServicePrincipal};
@@ -39,6 +41,11 @@ const MAX_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 /// How much of `az`'s standard error is kept to explain a failure: its last
 /// lines, up to this many bytes. The rest is read and dropped.
 const MAX_STDERR_BYTES: usize = 64 * 1024;
+
+/// How long before `expires_on` `az` stops serving a cached access token:
+/// MSAL's `if expires_in < 5*60:  # Then consider it expired`
+/// (`msal/application.py`, MSAL 1.39.0 in azure-cli 2.93.0).
+const CACHE_MARGIN: time::Duration = time::Duration::minutes(5);
 
 /// The most a federated token file may hold. An OIDC token is a few
 /// kilobytes.
@@ -123,6 +130,16 @@ pub struct Tenant {
     pub name: Option<String>,
 }
 
+/// What an access token from `az account get-access-token` says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Token {
+    /// Who it was issued to.
+    pub principal: Principal,
+    /// When `az` stops serving it, 5 minutes before it expires, if `az` says
+    /// when that is.
+    pub expires_at: Option<OffsetDateTime>,
+}
+
 /// The Azure CLI, in Azure's terms. Every call names the config directory
 /// of the sign-in it is about. Dropping a call's future stops its `az`.
 pub trait Az: Send + Sync + 'static {
@@ -149,12 +166,12 @@ pub trait Az: Send + Sync + 'static {
         principal: &ServicePrincipal,
     ) -> impl Future<Output = Result<(), PluginError>> + Send;
 
-    /// Who `dir` is signed in as, in `tenant` or in its default tenant.
-    fn principal(
+    /// `dir`'s access token, in `tenant` or in its default tenant.
+    fn token(
         &self,
         dir: &AzDir,
         tenant: Option<&TenantRef>,
-    ) -> impl Future<Output = Result<Principal, PluginError>> + Send;
+    ) -> impl Future<Output = Result<Token, PluginError>> + Send;
 
     /// The subscriptions and tenants `dir`'s login can use, from `listing`.
     fn accounts(
@@ -191,6 +208,8 @@ pub struct AzCli {
     program: Option<PathBuf>,
     env: Vec<(OsString, OsString)>,
     killer: Killer,
+    /// Where a requested federated token comes from.
+    id_tokens: IdTokens,
 }
 
 /// The environment's names only: its values may hold the person's secrets.
@@ -203,6 +222,7 @@ impl fmt::Debug for AzCli {
                 &self.env.iter().map(|(name, _)| name).collect::<Vec<_>>(),
             )
             .field("killer", &self.killer)
+            .field("id_tokens", &self.id_tokens)
             .finish()
     }
 }
@@ -211,16 +231,19 @@ impl AzCli {
     /// Runs `program` with exactly `env`, plus the sign-in's config
     /// directory and settings that keep `az` quiet. `killer` ends a call's
     /// `az`, and what it started, when the call times out or is dropped.
+    /// `id_tokens` requests a federated token a sign-in asks for.
     #[must_use]
     pub const fn new(
         program: Option<PathBuf>,
         env: Vec<(OsString, OsString)>,
         killer: Killer,
+        id_tokens: IdTokens,
     ) -> Self {
         Self {
             program,
             env,
             killer,
+            id_tokens,
         }
     }
 
@@ -402,6 +425,7 @@ impl Az for AzCli {
                 Some(match token {
                     FederatedToken::Given(token) => token.clone(),
                     FederatedToken::File(path) => read_federated_token(path).await?,
+                    FederatedToken::Request(request) => self.id_tokens.fetch(request).await?,
                 })
             }
             Credential::Certificate(path) => {
@@ -421,21 +445,19 @@ impl Az for AzCli {
             .map(drop)
     }
 
-    async fn principal(
-        &self,
-        dir: &AzDir,
-        tenant: Option<&TenantRef>,
-    ) -> Result<Principal, PluginError> {
+    async fn token(&self, dir: &AzDir, tenant: Option<&TenantRef>) -> Result<Token, PluginError> {
         #[derive(Deserialize)]
-        struct Token {
+        struct Answer {
             #[serde(rename = "accessToken")]
             access_token: String,
+            /// Unix seconds. An older `az` doesn't give it.
+            expires_on: Option<i64>,
         }
         let mut args = vec!["account", "get-access-token"];
         if let Some(tenant) = tenant {
             args.extend(["--tenant", tenant.as_str()]);
         }
-        let token: Token = self
+        let answer: Answer = self
             .run_json(dir, "az account get-access-token", &args)
             .await
             .map_err(|error| match tenant {
@@ -448,11 +470,30 @@ impl Az for AzCli {
                 ),
                 _ => error,
             })?;
-        principal_of_token(&token.access_token).ok_or_else(|| {
+        let principal = principal_of_token(&answer.access_token).ok_or_else(|| {
             PluginError::new(
                 ErrorKind::Internal,
                 "the Azure CLI's token does not say who is signed in",
             )
+        })?;
+        let expires_at = answer
+            .expires_on
+            .map(|seconds| {
+                OffsetDateTime::from_unix_timestamp(seconds)
+                    .map(|expires_on| expires_on.saturating_sub(CACHE_MARGIN))
+                    .map_err(|error| {
+                        PluginError::new(
+                            ErrorKind::Internal,
+                            format!(
+                                "the Azure CLI's token expiry {seconds} is not a time: {error}"
+                            ),
+                        )
+                    })
+            })
+            .transpose()?;
+        Ok(Token {
+            principal,
+            expires_at,
         })
     }
 

@@ -1,27 +1,36 @@
 //! The real adapter, [`AzCli`], on every OS CI runs, with no Azure CLI
 //! installed: a missing `az`, and a script in its place.
 
+#[path = "common/id_token_proxy.rs"]
+mod id_token_proxy;
 #[path = "common/scripted_az.rs"]
 mod scripted_az;
 
 use std::error::Error;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 
 use runbooks_credential_azure::az::{
     Az, AzCli, AzDir, DeviceCode, Interactive, Listing, MAX_FEDERATED_TOKEN_BYTES,
 };
+use runbooks_credential_azure::id_token::{IdTokens, TokenRequest};
 use runbooks_credential_azure::ids::{ClientId, ObjectId, SubscriptionId, TenantId, TenantRef};
 use runbooks_credential_azure::process_tree::Killer;
 use runbooks_credential_azure::service_principal::{
     Credential, FederatedToken, Secret, ServicePrincipal,
 };
+use runbooks_plugin_protocol::PROTOCOL_VERSION;
 use runbooks_plugin_protocol::credential::ErrorKind;
-use serde_json::json;
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
+use id_token_proxy::{HOST, IdTokenProxy};
 use scripted_az::{DEVICE_LINE, ScriptedAz, token};
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -37,6 +46,8 @@ async fn bounded<T>(call: impl Future<Output = T>) -> Result<T, Box<dyn Error>> 
 }
 
 const CONTOSO: &str = "11111111-1111-4111-8111-111111111111";
+/// The `expires_on` of the scripted `az account get-access-token`.
+const EXPIRES_ON: i64 = 1_800_000_000;
 const PROD: &str = "aaaaaaaa-0000-4000-8000-000000000001";
 const OBJECT_ID: &str = "00000000-0000-4000-8000-0000000000a1";
 const CLIENT: &str = "33333333-3333-4333-8333-333333333333";
@@ -73,8 +84,18 @@ async fn without_az_every_call_is_tool_missing() -> TestResult {
     let (tenant, subscription, object_id) = ids()?;
     let missing = temp.path().join("not-there").join("az");
     for az in [
-        AzCli::new(None, Vec::new(), Killer::ChildOnly),
-        AzCli::new(Some(missing), Vec::new(), Killer::ChildOnly),
+        AzCli::new(
+            None,
+            Vec::new(),
+            Killer::ChildOnly,
+            IdTokens::new(None, None),
+        ),
+        AzCli::new(
+            Some(missing),
+            Vec::new(),
+            Killer::ChildOnly,
+            IdTokens::new(None, None),
+        ),
     ] {
         let (sender, _receiver) = oneshot::channel();
         let tenant = TenantRef::Id(tenant.clone());
@@ -84,7 +105,7 @@ async fn without_az_every_call_is_tool_missing() -> TestResult {
                 .await
                 .err(),
             az.login_service_principal(&dir, &principal).await.err(),
-            az.principal(&dir, Some(&tenant)).await.err(),
+            az.token(&dir, Some(&tenant)).await.err(),
             az.accounts(&dir, Listing::Saved).await.err(),
             az.tenants(&dir).await.err(),
             az.set_subscription(&dir, &subscription).await.err(),
@@ -116,7 +137,7 @@ async fn each_call_runs_az_quietly_in_the_sign_ins_config_dir() -> TestResult {
     )?;
     scripted.respond(
         "account-get-access-token.out",
-        &json!({"accessToken": token()}).to_string(),
+        &json!({"accessToken": token(), "expires_on": EXPIRES_ON}).to_string(),
     )?;
     scripted.respond(
         "rest.out",
@@ -132,6 +153,7 @@ async fn each_call_runs_az_quietly_in_the_sign_ins_config_dir() -> TestResult {
         Some(scripted.program()),
         scripted.env(),
         scripted_az::killer(),
+        IdTokens::new(None, None),
     );
     let (tenant, subscription, object_id) = ids()?;
 
@@ -139,12 +161,17 @@ async fn each_call_runs_az_quietly_in_the_sign_ins_config_dir() -> TestResult {
     assert_eq!(accounts.subscriptions.len(), 1);
     let refreshed = bounded(Box::pin(az.accounts(&dir, Listing::Refreshed))).await??;
     assert_eq!(refreshed, accounts);
-    let principal = bounded(Box::pin(
-        az.principal(&dir, Some(&TenantRef::Id(tenant.clone()))),
+    let token = bounded(Box::pin(
+        az.token(&dir, Some(&TenantRef::Id(tenant.clone()))),
     ))
     .await??;
-    assert_eq!(principal.name, "ana@contoso.com");
-    assert_eq!(principal.tenant_id, tenant);
+    assert_eq!(token.principal.name, "ana@contoso.com");
+    assert_eq!(token.principal.tenant_id, tenant);
+    assert_eq!(
+        token.expires_at.map(OffsetDateTime::unix_timestamp),
+        Some(EXPIRES_ON - 5 * 60),
+        "az serves a token until 5 minutes before its expires_on"
+    );
     let tenants = bounded(Box::pin(az.tenants(&dir))).await??;
     assert_eq!(
         tenants.first().and_then(|t| t.name.as_deref()),
@@ -207,6 +234,7 @@ async fn a_device_code_is_sent_as_soon_as_az_prints_it() -> TestResult {
         Some(scripted.program()),
         scripted.env(),
         scripted_az::killer(),
+        IdTokens::new(None, None),
     );
     let (sender, receiver) = oneshot::channel();
     let tenant = TenantRef::parse("contoso.onmicrosoft.com").ok_or("tenant")?;
@@ -261,6 +289,7 @@ async fn a_failure_is_answered_with_its_error_line_and_kind() -> TestResult {
         Some(scripted.program()),
         scripted.env(),
         scripted_az::killer(),
+        IdTokens::new(None, None),
     );
 
     let (sender, _receiver) = oneshot::channel();
@@ -289,22 +318,25 @@ async fn a_failure_is_answered_with_its_error_line_and_kind() -> TestResult {
 #[tokio::test]
 async fn output_that_is_not_what_az_documents_is_never_quoted() -> TestResult {
     let scripted = ScriptedAz::new()?;
-    scripted.respond(
-        "account-get-access-token.out",
-        "{\"accessToken\": 7, \"x\": \"SECRET-SIGNATURE\"",
-    )?;
     let config = tempfile::tempdir()?;
     let az = AzCli::new(
         Some(scripted.program()),
         scripted.env(),
         scripted_az::killer(),
+        IdTokens::new(None, None),
     );
-    let error = bounded(Box::pin(az.principal(&az_dir(config.path(), None), None)))
-        .await?
-        .err()
-        .ok_or("a malformed token was accepted")?;
-    assert_eq!(error.kind(), ErrorKind::Internal);
-    assert!(!format!("{error:?}").contains("SECRET"), "{error:?}");
+    for answer in [
+        "{\"accessToken\": 7, \"x\": \"SECRET-SIGNATURE\"".to_owned(),
+        json!({"accessToken": token(), "expires_on": i64::MAX}).to_string(),
+    ] {
+        scripted.respond("account-get-access-token.out", &answer)?;
+        let error = bounded(Box::pin(az.token(&az_dir(config.path(), None), None)))
+            .await?
+            .err()
+            .ok_or_else(|| format!("{answer} was accepted"))?;
+        assert_eq!(error.kind(), ErrorKind::Internal);
+        assert!(!format!("{error:?}").contains("SECRET"), "{error:?}");
+    }
     Ok(())
 }
 
@@ -325,10 +357,11 @@ async fn a_token_az_cant_get_for_a_tenant_says_to_sign_in_with_it() -> TestResul
         Some(scripted.program()),
         scripted.env(),
         scripted_az::killer(),
+        IdTokens::new(None, None),
     );
     let (tenant, _, _) = ids()?;
 
-    let error = bounded(Box::pin(az.principal(&dir, Some(&TenantRef::Id(tenant)))))
+    let error = bounded(Box::pin(az.token(&dir, Some(&TenantRef::Id(tenant)))))
         .await?
         .err()
         .ok_or("a token was got")?;
@@ -340,7 +373,7 @@ async fn a_token_az_cant_get_for_a_tenant_says_to_sign_in_with_it() -> TestResul
         "{error}"
     );
 
-    let error = bounded(Box::pin(az.principal(&dir, None)))
+    let error = bounded(Box::pin(az.token(&dir, None)))
         .await?
         .err()
         .ok_or("a token was got")?;
@@ -373,6 +406,7 @@ async fn a_secret_or_federated_token_goes_on_stdin_and_never_into_a_message() ->
             Some(scripted.program()),
             scripted.env(),
             scripted_az::killer(),
+            IdTokens::new(None, None),
         );
         let principal = service_principal(credential)?;
 
@@ -417,6 +451,7 @@ async fn a_federated_token_file_is_read_onto_stdin_up_to_its_cap() -> TestResult
         Some(scripted.program()),
         scripted.env(),
         scripted_az::killer(),
+        IdTokens::new(None, None),
     );
     let login = |path: &Path| {
         service_principal(Credential::FederatedToken(FederatedToken::File(
@@ -461,6 +496,253 @@ async fn a_federated_token_file_is_read_onto_stdin_up_to_its_cap() -> TestResult
     Ok(())
 }
 
+/// The bearer token of a test's ID token request.
+const BEARER: &str = "test-request-bearer";
+
+/// A sign-in whose federated token is requested from [`HOST`].
+fn requested() -> Result<ServicePrincipal, Box<dyn Error>> {
+    let url = format!("https://{HOST}/idtoken?api-version=2.0");
+    let request = TokenRequest::new(&url, Secret::new(BEARER.to_owned())).ok_or("request")?;
+    service_principal(Credential::FederatedToken(FederatedToken::Request(request)))
+}
+
+/// The largest ID token answer read.
+const ANSWER_LIMIT: usize = 64 * 1024;
+
+/// The largest CA bundle read.
+const CA_BUNDLE_LIMIT: usize = 1024 * 1024;
+
+/// `text`, padded with newlines to `len` bytes.
+fn padded(text: &str, len: usize) -> String {
+    format!("{text}{}", "\n".repeat(len.saturating_sub(text.len())))
+}
+
+/// A copy of `ca` padded to `len` bytes.
+fn padded_ca(ca: &Path, len: usize) -> Result<PathBuf, Box<dyn Error>> {
+    let padded_ca = ca.with_extension(format!("{len}.pem"));
+    fs::write(&padded_ca, padded(&fs::read_to_string(ca)?, len))?;
+    Ok(padded_ca)
+}
+
+/// The ID token goes on stdin. It's requested over https through `proxy`,
+/// trusting `caBundleFile`'s CA, with azurerm's audience and the request's
+/// bearer token. An answer of [`ANSWER_LIMIT`] and a CA bundle of
+/// [`CA_BUNDLE_LIMIT`] are read.
+#[tokio::test]
+async fn a_requested_federated_token_comes_through_the_proxy_onto_stdin() -> TestResult {
+    let certs = tempfile::tempdir()?;
+    let proxy = IdTokenProxy::start(certs.path())?;
+    let answer = json!({"count": 1, "value": SECRET}).to_string();
+    proxy.answer("200 OK", padded(&answer, ANSWER_LIMIT));
+    let scripted = ScriptedAz::new()?;
+    let config = tempfile::tempdir()?;
+    let az = AzCli::new(
+        Some(scripted.program()),
+        scripted.env(),
+        scripted_az::killer(),
+        IdTokens::new(
+            Some(padded_ca(&proxy.ca, CA_BUNDLE_LIMIT)?),
+            Some(proxy.url.clone()),
+        ),
+    );
+
+    let dir = az_dir(config.path(), None);
+    bounded(Box::pin(az.login_service_principal(&dir, &requested()?))).await??;
+    assert_eq!(scripted.stdin()?, SECRET);
+    let seen = proxy.seen();
+    let [seen] = seen.as_slice() else {
+        return Err(format!("{seen:?}").into());
+    };
+    assert_eq!(seen.connect, format!("CONNECT {HOST}:443 HTTP/1.1"));
+    assert_eq!(
+        seen.request,
+        "GET /idtoken?api-version=2.0&audience=api%3A%2F%2FAzureADTokenExchange HTTP/1.1"
+    );
+    assert_eq!(
+        seen.authorization.as_deref(),
+        Some(format!("Bearer {BEARER}").as_str())
+    );
+    Ok(())
+}
+
+/// An ID token request that yields no token is an error, and az never
+/// runs. No redirect is followed, though each answer names one. No message
+/// quotes the bearer token, the answer or the URL's path.
+#[tokio::test]
+async fn an_id_token_request_that_yields_no_token_is_an_error() -> TestResult {
+    let certs = tempfile::tempdir()?;
+    let proxy = IdTokenProxy::start(certs.path())?;
+    let scripted = ScriptedAz::new()?;
+    let config = tempfile::tempdir()?;
+    let dir = az_dir(config.path(), None);
+    let echo = format!("{SECRET} {BEARER}");
+    let ca = Some(proxy.ca.clone());
+    let missing = Some(certs.path().join("missing.pem"));
+    let oversized = Some(padded_ca(&proxy.ca, CA_BUNDLE_LIMIT + 1)?);
+    let no_certificate = certs.path().join("no-certificate.pem");
+    fs::write(&no_certificate, "not a certificate\n")?;
+    let no_certificate = Some(no_certificate);
+    let answer = json!({"value": SECRET}).to_string();
+    for (status, body, ca, kind) in [
+        (
+            "401 Unauthorized",
+            json!({"message": echo}).to_string(),
+            &ca,
+            ErrorKind::AccessDenied,
+        ),
+        (
+            "503 Service Unavailable",
+            echo.clone(),
+            &ca,
+            ErrorKind::Network,
+        ),
+        (
+            "429 Too Many Requests",
+            echo.clone(),
+            &ca,
+            ErrorKind::Network,
+        ),
+        ("302 Found", echo.clone(), &ca, ErrorKind::Internal),
+        (
+            "200 OK",
+            json!({"count": 0}).to_string(),
+            &ca,
+            ErrorKind::Internal,
+        ),
+        (
+            "200 OK",
+            json!({"value": " "}).to_string(),
+            &ca,
+            ErrorKind::Internal,
+        ),
+        ("200 OK", echo.clone(), &ca, ErrorKind::Internal),
+        (
+            "200 OK",
+            padded(&answer, ANSWER_LIMIT + 1),
+            &ca,
+            ErrorKind::Internal,
+        ),
+        ("200 OK", answer.clone(), &None, ErrorKind::TlsError),
+        ("200 OK", answer.clone(), &missing, ErrorKind::InvalidParams),
+        (
+            "200 OK",
+            answer.clone(),
+            &oversized,
+            ErrorKind::InvalidParams,
+        ),
+        (
+            "200 OK",
+            answer.clone(),
+            &no_certificate,
+            ErrorKind::InvalidParams,
+        ),
+    ] {
+        proxy.answer(status, body);
+        let seen = proxy.seen().len();
+        let az = AzCli::new(
+            Some(scripted.program()),
+            scripted.env(),
+            scripted_az::killer(),
+            IdTokens::new(ca.clone(), Some(proxy.url.clone())),
+        );
+        let error = bounded(Box::pin(az.login_service_principal(&dir, &requested()?)))
+            .await?
+            .err()
+            .ok_or("a request that yields no token signed in")?;
+        assert_eq!(error.kind(), kind, "{status} {ca:?}: {error}");
+        assert!(
+            proxy.seen().len() <= seen + 1,
+            "{status}: {:?}",
+            proxy.seen()
+        );
+        let shown = format!("{error:?}");
+        for quoted in [SECRET, BEARER, "/idtoken"] {
+            assert!(!shown.contains(quoted), "{shown}");
+        }
+    }
+    assert!(scripted.calls()?.is_empty(), "az runs only with a token");
+    Ok(())
+}
+
+/// A request whose answer stops partway fails at its deadline.
+#[tokio::test]
+async fn an_id_token_request_ends_at_its_deadline() -> TestResult {
+    let certs = tempfile::tempdir()?;
+    let proxy = IdTokenProxy::start(certs.path())?;
+    proxy.answer("200 OK", json!({"value": SECRET}).to_string());
+    proxy.stall();
+    let scripted = ScriptedAz::new()?;
+    let config = tempfile::tempdir()?;
+    let az = AzCli::new(
+        Some(scripted.program()),
+        scripted.env(),
+        scripted_az::killer(),
+        IdTokens::new(Some(proxy.ca.clone()), Some(proxy.url.clone()))
+            .timeout(Duration::from_millis(500)),
+    );
+    let dir = az_dir(config.path(), None);
+    let error = bounded(Box::pin(az.login_service_principal(&dir, &requested()?)))
+        .await?
+        .err()
+        .ok_or("a stalled request signed in")?;
+    assert_eq!(error.kind(), ErrorKind::Network, "{error}");
+    Ok(())
+}
+
+/// The binary, detecting a requested token with `HTTPS_PROXY` set and no
+/// `proxy` configured, goes straight to the URL, which `.example` never
+/// resolves.
+#[tokio::test]
+async fn an_id_token_request_never_goes_through_the_environments_proxy() -> TestResult {
+    let certs = tempfile::tempdir()?;
+    let proxy = IdTokenProxy::start(certs.path())?;
+    proxy.answer("200 OK", json!({"value": SECRET}).to_string());
+    let scripted = ScriptedAz::new()?;
+    let state = tempfile::tempdir()?;
+    let mut plugin = Command::new(env!("CARGO_BIN_EXE_runbooks-credential-azure"))
+        .env_clear()
+        .envs(std::env::var_os("SystemRoot").map(|root| ("SystemRoot", root)))
+        .env("PATH", scripted.program().parent().ok_or("no script dir")?)
+        .env("HTTPS_PROXY", &proxy.url)
+        .envs([
+            ("ARM_CLIENT_ID", CLIENT),
+            ("ARM_TENANT_ID", CONTOSO),
+            ("ARM_USE_OIDC", "true"),
+            (
+                "ACTIONS_ID_TOKEN_REQUEST_URL",
+                &format!("https://{HOST}/idtoken"),
+            ),
+            ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", BEARER),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdin = plugin.stdin.take().ok_or("no stdin")?;
+    let mut stdout = BufReader::new(plugin.stdout.take().ok_or("no stdout")?).lines();
+    let configure = json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "caller": "runbooks/0.31.0",
+        "stateDir": state.path(),
+        "caBundleFile": proxy.ca,
+        "callTimeoutsMillis": {"configure": 30_000, "detect": 120_000, "targets": 120_000, "select": 120_000, "env": 120_000, "signOut": 60_000, "signIn": 900_000},
+    });
+    let detect = json!({"sources": [{"kind": "env"}], "pins": {}, "requirements": []});
+    let mut answers = Vec::new();
+    for (id, (method, params)) in [(1, ("configure", configure)), (2, ("detect", detect))] {
+        let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        stdin.write_all(format!("{request}\n").as_bytes()).await?;
+        let line = bounded(stdout.next_line()).await??.ok_or("no answer")?;
+        answers.push(serde_json::from_str::<Value>(&line)?);
+    }
+    let kind = answers
+        .last()
+        .and_then(|detect| detect.pointer("/error/data/kind"));
+    assert_eq!(kind, Some(&json!("network")), "{answers:?}");
+    assert!(proxy.seen().is_empty(), "{:?}", proxy.seen());
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_service_principal_certificate_is_passed_by_path() -> TestResult {
     let scripted = ScriptedAz::new()?;
@@ -470,6 +752,7 @@ async fn a_service_principal_certificate_is_passed_by_path() -> TestResult {
         Some(scripted.program()),
         scripted.env(),
         scripted_az::killer(),
+        IdTokens::new(None, None),
     );
     let principal = service_principal(Credential::Certificate(pem.clone()))?;
     az.login_service_principal(&az_dir(config.path(), None), &principal)
