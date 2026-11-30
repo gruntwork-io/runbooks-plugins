@@ -53,7 +53,16 @@ pub enum Credential {
     Certificate(PathBuf),
     /// A token from an identity provider that the app trusts through a
     /// federated credential.
-    FederatedToken(Secret),
+    FederatedToken(FederatedToken),
+}
+
+/// Where a federated token comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FederatedToken {
+    /// The token itself.
+    Given(Secret),
+    /// A file holding it, read at each sign-in.
+    File(PathBuf),
 }
 
 /// An app that signs in as itself.
@@ -78,9 +87,53 @@ pub struct Found {
     pub variables: String,
 }
 
-/// The variable families, in the order they are read: `azurerm`'s, then
-/// the Azure SDKs'.
-const FAMILIES: [&str; 2] = ["ARM_", "AZURE_"];
+/// A variable family.
+#[derive(Clone, Copy)]
+enum Family {
+    /// `azurerm`'s.
+    Arm,
+    /// The Azure SDKs'.
+    Azure,
+}
+
+impl Family {
+    /// In the order they are read.
+    const ALL: [Self; 2] = [Self::Arm, Self::Azure];
+
+    const fn prefix(self) -> &'static str {
+        match self {
+            Self::Arm => "ARM_",
+            Self::Azure => "AZURE_",
+        }
+    }
+
+    /// azurerm's OIDC token, or azure-identity's `AZURE_FEDERATED_TOKEN_FILE`.
+    fn federated_token(self, var: impl Fn(&str) -> Option<String>) -> Option<FederatedToken> {
+        match self {
+            Self::Arm => azurerm_oidc(var),
+            Self::Azure => token_file(&var("FEDERATED_TOKEN_FILE")?),
+        }
+    }
+}
+
+/// `ARM_OIDC_TOKEN_FILE_PATH`, else `ARM_OIDC_TOKEN`, when `ARM_USE_OIDC` is
+/// true to Go's `strconv.ParseBool`, as azurerm reads them.
+fn azurerm_oidc(var: impl Fn(&str) -> Option<String>) -> Option<FederatedToken> {
+    let enabled = var("USE_OIDC")
+        .is_some_and(|value| matches!(value.as_str(), "1" | "t" | "T" | "TRUE" | "true" | "True"));
+    if !enabled {
+        return None;
+    }
+    let given = |token: String| FederatedToken::Given(Secret::new(token.trim().to_owned()));
+    var("OIDC_TOKEN_FILE_PATH")
+        .map_or_else(|| var("OIDC_TOKEN").map(given), |path| token_file(&path))
+}
+
+fn token_file(path: &str) -> Option<FederatedToken> {
+    Some(PathBuf::from(path))
+        .filter(|path| path.is_absolute())
+        .map(FederatedToken::File)
+}
 
 /// The Azure CLI reads only PEM certificates, not PKCS#12 files.
 #[must_use]
@@ -111,15 +164,17 @@ pub fn is_prefix(prefix: &str) -> bool {
 /// Each whole service principal: `ARM_`'s, then `AZURE_`'s unless it
 /// repeats `ARM_`'s.
 ///
-/// A whole one has a client id, a tenant, and a secret or a PEM certificate
-/// at an absolute path. `get` reads one variable; `prefix` goes before
-/// every name.
+/// A whole one has a client id, a tenant, and a secret, a PEM certificate,
+/// or a federated token. Each file is at an absolute path. `get` reads one
+/// variable; `prefix` goes before every name.
 pub fn from_vars(prefix: &str, get: impl Fn(&str) -> Option<String>) -> Vec<Found> {
-    let mut found: Vec<Found> = FAMILIES
-        .iter()
+    let mut found: Vec<Found> = Family::ALL
+        .into_iter()
         .filter_map(|family| {
+            let family_prefix = family.prefix();
             let var = |name: &str| {
-                get(&format!("{prefix}{family}{name}")).filter(|value| !value.trim().is_empty())
+                get(&format!("{prefix}{family_prefix}{name}"))
+                    .filter(|value| !value.trim().is_empty())
             };
             let client_id = ClientId::parse(var("CLIENT_ID")?.trim())?;
             let tenant = TenantRef::parse(&var("TENANT_ID")?)?;
@@ -129,7 +184,8 @@ pub fn from_vars(prefix: &str, get: impl Fn(&str) -> Option<String>) -> Vec<Foun
                 (None, Some(path)) if path.is_absolute() && !is_pkcs12(&path) => {
                     Credential::Certificate(path)
                 }
-                (None, Some(_) | None) => return None,
+                (None, Some(_)) => return None,
+                (None, None) => Credential::FederatedToken(family.federated_token(var)?),
             };
             Some(Found {
                 principal: ServicePrincipal {
@@ -138,7 +194,7 @@ pub fn from_vars(prefix: &str, get: impl Fn(&str) -> Option<String>) -> Vec<Foun
                     credential,
                 },
                 subscription: var("SUBSCRIPTION_ID").map(|id| id.trim().to_owned()),
-                variables: format!("{prefix}{family}*"),
+                variables: format!("{prefix}{family_prefix}*"),
             })
         })
         .collect();
@@ -153,7 +209,7 @@ mod tests {
     use std::collections::HashMap;
     use std::path::Path;
 
-    use super::{Credential, Secret, from_vars, is_pkcs12, is_prefix};
+    use super::{Credential, FederatedToken, Secret, from_vars, is_pkcs12, is_prefix};
 
     const CLIENT: &str = "33333333-3333-4333-8333-333333333333";
     const TENANT: &str = "11111111-1111-4111-8111-111111111111";
@@ -251,6 +307,75 @@ mod tests {
                 "{:?}",
                 missing.keys()
             );
+        }
+    }
+
+    #[test]
+    fn a_federated_token_comes_from_arm_oidc_or_azure_federated_token_file() {
+        fn arm<'a>(extra: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+            [
+                &[("ARM_CLIENT_ID", CLIENT), ("ARM_TENANT_ID", TENANT)][..],
+                extra,
+            ]
+            .concat()
+        }
+        let file = if cfg!(windows) { r"C:\token" } else { "/token" };
+        let given = |token: &str| {
+            Credential::FederatedToken(FederatedToken::Given(Secret::new(token.to_owned())))
+        };
+        let in_file = Credential::FederatedToken(FederatedToken::File(file.into()));
+        for (pairs, expected) in [
+            (
+                arm(&[("ARM_USE_OIDC", "true"), ("ARM_OIDC_TOKEN", " eyJ.t ")]),
+                vec![given("eyJ.t")],
+            ),
+            (
+                arm(&[
+                    ("ARM_USE_OIDC", "1"),
+                    ("ARM_OIDC_TOKEN", "eyJ.t"),
+                    ("ARM_OIDC_TOKEN_FILE_PATH", file),
+                ]),
+                vec![in_file.clone()],
+            ),
+            (
+                arm(&[
+                    ("ARM_USE_OIDC", "True"),
+                    ("ARM_CLIENT_SECRET", "s"),
+                    ("ARM_OIDC_TOKEN", "eyJ.t"),
+                ]),
+                vec![Credential::Secret(Secret::new("s".to_owned()))],
+            ),
+            (arm(&[("ARM_OIDC_TOKEN", "eyJ.t")]), vec![]),
+            (
+                arm(&[("ARM_USE_OIDC", "yes"), ("ARM_OIDC_TOKEN", "eyJ.t")]),
+                vec![],
+            ),
+            (
+                arm(&[("ARM_USE_OIDC", "false"), ("ARM_OIDC_TOKEN", "eyJ.t")]),
+                vec![],
+            ),
+            (
+                arm(&[
+                    ("ARM_USE_OIDC", "true"),
+                    ("ARM_OIDC_TOKEN_FILE_PATH", "token"),
+                ]),
+                vec![],
+            ),
+            (
+                vec![
+                    ("AZURE_CLIENT_ID", CLIENT),
+                    ("AZURE_TENANT_ID", TENANT),
+                    ("AZURE_FEDERATED_TOKEN_FILE", file),
+                ],
+                vec![in_file],
+            ),
+        ] {
+            let env = vars(&pairs);
+            let found: Vec<Credential> = from_vars("", |name| env.get(name).cloned())
+                .into_iter()
+                .map(|found| found.principal.credential)
+                .collect();
+            assert_eq!(found, expected, "{pairs:?}");
         }
     }
 

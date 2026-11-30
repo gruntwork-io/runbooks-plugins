@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use runbooks_credential_azure::AzurePlugin;
-use runbooks_credential_azure::service_principal::{Credential, Secret};
+use runbooks_credential_azure::service_principal::{Credential, FederatedToken, Secret};
 use runbooks_plugin_protocol::credential::ErrorKind;
 use runbooks_plugin_transport::PluginError;
 use serde_json::{Value, json};
@@ -279,7 +279,9 @@ async fn a_federated_token_signs_in_through_az_and_reaches_no_line() -> TestResu
     let (_, _, _, credential) = logins.last().ok_or("no login")?;
     assert_eq!(
         credential,
-        &Credential::FederatedToken(Secret::new(FEDERATED_TOKEN.to_owned()))
+        &Credential::FederatedToken(FederatedToken::Given(Secret::new(
+            FEDERATED_TOKEN.to_owned()
+        )))
     );
 
     let env = fixture.env().await?;
@@ -344,6 +346,43 @@ async fn detect_reads_a_service_principal_from_the_prefixed_environment() -> Tes
     );
     let response = fixture.app.call("detect", bad).await?;
     assert_eq!(error_kind(&response), Some("invalidParams"), "{response}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn detect_signs_in_with_an_oidc_token_file_from_the_environment() -> TestResult {
+    let file = if cfg!(windows) {
+        r"C:\oidc\token"
+    } else {
+        "/oidc/token"
+    };
+    let vars = [
+        ("ARM_CLIENT_ID", CLIENT),
+        ("ARM_TENANT_ID", CONTOSO),
+        ("ARM_USE_OIDC", "true"),
+        ("ARM_OIDC_TOKEN_FILE_PATH", file),
+        ("ARM_SUBSCRIPTION_ID", PROD),
+    ];
+    let mut fixture = Fixture::new(World::service_principal()?, &vars).await?;
+    let detected = fixture
+        .app
+        .result(
+            "detect",
+            detect_params(&json!([{"kind": "env"}]), &json!({}), &json!([])),
+        )
+        .await?;
+    assert_valid("detectResult", &detected)?;
+    assert_eq!(at(&detected, "/source"), "env");
+    assert_eq!(at(&detected, "/identity/method"), "service_principal");
+    let logins = fixture.logins();
+    let (_, client_id, _, credential) = logins.first().ok_or("no login")?;
+    assert_eq!(client_id, CLIENT);
+    assert_eq!(
+        credential,
+        &Credential::FederatedToken(FederatedToken::File(file.into()))
+    );
+    let env = fixture.env().await?;
+    assert_eq!(env_value(&env, "ARM_USE_CLI"), Some("true"));
     Ok(())
 }
 
