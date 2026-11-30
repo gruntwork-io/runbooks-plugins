@@ -19,6 +19,7 @@ use runbooks_credential_azure::service_principal::{
 };
 use runbooks_plugin_protocol::credential::ErrorKind;
 use serde_json::json;
+use time::OffsetDateTime;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
@@ -37,6 +38,8 @@ async fn bounded<T>(call: impl Future<Output = T>) -> Result<T, Box<dyn Error>> 
 }
 
 const CONTOSO: &str = "11111111-1111-4111-8111-111111111111";
+/// The `expires_on` of the scripted `az account get-access-token`.
+const EXPIRES_ON: i64 = 1_800_000_000;
 const PROD: &str = "aaaaaaaa-0000-4000-8000-000000000001";
 const OBJECT_ID: &str = "00000000-0000-4000-8000-0000000000a1";
 const CLIENT: &str = "33333333-3333-4333-8333-333333333333";
@@ -84,7 +87,7 @@ async fn without_az_every_call_is_tool_missing() -> TestResult {
                 .await
                 .err(),
             az.login_service_principal(&dir, &principal).await.err(),
-            az.principal(&dir, Some(&tenant)).await.err(),
+            az.token(&dir, Some(&tenant)).await.err(),
             az.accounts(&dir, Listing::Saved).await.err(),
             az.tenants(&dir).await.err(),
             az.set_subscription(&dir, &subscription).await.err(),
@@ -116,7 +119,7 @@ async fn each_call_runs_az_quietly_in_the_sign_ins_config_dir() -> TestResult {
     )?;
     scripted.respond(
         "account-get-access-token.out",
-        &json!({"accessToken": token()}).to_string(),
+        &json!({"accessToken": token(), "expires_on": EXPIRES_ON}).to_string(),
     )?;
     scripted.respond(
         "rest.out",
@@ -139,12 +142,17 @@ async fn each_call_runs_az_quietly_in_the_sign_ins_config_dir() -> TestResult {
     assert_eq!(accounts.subscriptions.len(), 1);
     let refreshed = bounded(Box::pin(az.accounts(&dir, Listing::Refreshed))).await??;
     assert_eq!(refreshed, accounts);
-    let principal = bounded(Box::pin(
-        az.principal(&dir, Some(&TenantRef::Id(tenant.clone()))),
+    let token = bounded(Box::pin(
+        az.token(&dir, Some(&TenantRef::Id(tenant.clone()))),
     ))
     .await??;
-    assert_eq!(principal.name, "ana@contoso.com");
-    assert_eq!(principal.tenant_id, tenant);
+    assert_eq!(token.principal.name, "ana@contoso.com");
+    assert_eq!(token.principal.tenant_id, tenant);
+    assert_eq!(
+        token.expires_at.map(OffsetDateTime::unix_timestamp),
+        Some(EXPIRES_ON - 5 * 60),
+        "az serves a token until 5 minutes before its expires_on"
+    );
     let tenants = bounded(Box::pin(az.tenants(&dir))).await??;
     assert_eq!(
         tenants.first().and_then(|t| t.name.as_deref()),
@@ -289,22 +297,24 @@ async fn a_failure_is_answered_with_its_error_line_and_kind() -> TestResult {
 #[tokio::test]
 async fn output_that_is_not_what_az_documents_is_never_quoted() -> TestResult {
     let scripted = ScriptedAz::new()?;
-    scripted.respond(
-        "account-get-access-token.out",
-        "{\"accessToken\": 7, \"x\": \"SECRET-SIGNATURE\"",
-    )?;
     let config = tempfile::tempdir()?;
     let az = AzCli::new(
         Some(scripted.program()),
         scripted.env(),
         scripted_az::killer(),
     );
-    let error = bounded(Box::pin(az.principal(&az_dir(config.path(), None), None)))
-        .await?
-        .err()
-        .ok_or("a malformed token was accepted")?;
-    assert_eq!(error.kind(), ErrorKind::Internal);
-    assert!(!format!("{error:?}").contains("SECRET"), "{error:?}");
+    for answer in [
+        "{\"accessToken\": 7, \"x\": \"SECRET-SIGNATURE\"".to_owned(),
+        json!({"accessToken": token(), "expires_on": i64::MAX}).to_string(),
+    ] {
+        scripted.respond("account-get-access-token.out", &answer)?;
+        let error = bounded(Box::pin(az.token(&az_dir(config.path(), None), None)))
+            .await?
+            .err()
+            .ok_or_else(|| format!("{answer} was accepted"))?;
+        assert_eq!(error.kind(), ErrorKind::Internal);
+        assert!(!format!("{error:?}").contains("SECRET"), "{error:?}");
+    }
     Ok(())
 }
 
@@ -328,7 +338,7 @@ async fn a_token_az_cant_get_for_a_tenant_says_to_sign_in_with_it() -> TestResul
     );
     let (tenant, _, _) = ids()?;
 
-    let error = bounded(Box::pin(az.principal(&dir, Some(&TenantRef::Id(tenant)))))
+    let error = bounded(Box::pin(az.token(&dir, Some(&TenantRef::Id(tenant)))))
         .await?
         .err()
         .ok_or("a token was got")?;
@@ -340,7 +350,7 @@ async fn a_token_az_cant_get_for_a_tenant_says_to_sign_in_with_it() -> TestResul
         "{error}"
     );
 
-    let error = bounded(Box::pin(az.principal(&dir, None)))
+    let error = bounded(Box::pin(az.token(&dir, None)))
         .await?
         .err()
         .ok_or("a token was got")?;

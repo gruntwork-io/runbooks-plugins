@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use runbooks_credential_azure::az::{
-    Accounts, Az, AzDir, DeviceCode, Interactive, Listing, Subscription, Tenant,
+    Accounts, Az, AzDir, DeviceCode, Interactive, Listing, Subscription, Tenant, Token,
 };
 use runbooks_credential_azure::claims::{Principal, PrincipalKind};
 use runbooks_credential_azure::ids::{ObjectId, SubscriptionId, TenantId, TenantRef};
@@ -18,7 +18,10 @@ use runbooks_credential_azure::service_principal::{Credential, ServicePrincipal}
 use runbooks_credential_azure::{Connect, Network};
 use runbooks_plugin_protocol::credential::ErrorKind;
 use runbooks_plugin_transport::PluginError;
+use time::{Duration, OffsetDateTime};
 use tokio::sync::oneshot;
+
+use crate::support::now;
 
 pub(crate) const CONTOSO: &str = "11111111-1111-4111-8111-111111111111";
 pub(crate) const FABRIKAM: &str = "22222222-2222-4222-8222-222222222222";
@@ -90,6 +93,8 @@ pub(crate) struct World {
     pub roles: HashMap<String, BTreeSet<String>>,
     pub login_error: Option<PluginError>,
     pub calls: Vec<Call>,
+    /// When each token the login gives expires.
+    pub expires_at: Option<OffsetDateTime>,
 }
 
 impl World {
@@ -118,6 +123,7 @@ impl World {
             roles: HashMap::new(),
             login_error: None,
             calls: Vec::new(),
+            expires_at: Some(now().saturating_add(Duration::HOUR)),
         })
     }
 
@@ -240,17 +246,22 @@ impl FakeAz {
             .map_err(|e| PluginError::new(ErrorKind::Internal, e.to_string()))
     }
 
-    /// Who the login is in `tenant`, or in its home tenant.
-    fn principal_in(&self, tenant: Option<&TenantRef>) -> Result<Principal, PluginError> {
+    /// The login's token in `tenant`, or in its home tenant.
+    fn token_in(&self, tenant: Option<&TenantRef>) -> Result<Token, PluginError> {
         let world = self.world();
         let id = match tenant {
             None => Some(world.home.clone()),
             Some(TenantRef::Id(id)) => Some(id.clone()),
             Some(TenantRef::Domain(domain)) => world.domains.get(domain).cloned(),
         };
-        let principal = id.and_then(|id| world.principals.get(&id).cloned());
+        let token = id
+            .and_then(|id| world.principals.get(&id).cloned())
+            .map(|principal| Token {
+                principal,
+                expires_at: world.expires_at,
+            });
         drop(world);
-        principal.ok_or_else(|| {
+        token.ok_or_else(|| {
             PluginError::new(
                 ErrorKind::AccessDenied,
                 "az could not get a token for that tenant",
@@ -301,12 +312,12 @@ impl Az for FakeAz {
         future::ready(self.log_in_service_principal(dir, principal))
     }
 
-    fn principal(
+    fn token(
         &self,
         dir: &AzDir,
         tenant: Option<&TenantRef>,
-    ) -> impl Future<Output = Result<Principal, PluginError>> + Send {
-        future::ready(signed_in(dir).and_then(|()| self.principal_in(tenant)))
+    ) -> impl Future<Output = Result<Token, PluginError>> + Send {
+        future::ready(signed_in(dir).and_then(|()| self.token_in(tenant)))
     }
 
     fn accounts(

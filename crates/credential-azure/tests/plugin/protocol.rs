@@ -15,7 +15,7 @@ use crate::fake_az::{
 };
 use crate::support::{
     App, TestResult, assert_valid, at, detect_params, env_value, error_kind, error_message, host,
-    runbooks_limits, sign_in_dirs, sign_in_params,
+    now, runbooks_limits, sign_in_dirs, sign_in_params,
 };
 
 struct Fixture {
@@ -45,7 +45,7 @@ impl Fixture {
         );
         let az = FakeAz::new(world);
         let host = host(env);
-        let mut app = App::start(AzurePlugin::new(host, az.clone()))?;
+        let mut app = App::start(AzurePlugin::new(host, az.clone(), now))?;
         app.configure(state.path()).await?;
         Ok(Self {
             app,
@@ -105,6 +105,7 @@ async fn configure_offers_the_methods_levels_and_every_name() -> TestResult {
     let mut app = App::start(AzurePlugin::new(
         host([]),
         FakeAz::new(World::one_subscription()?),
+        now,
     ))?;
     let result = app.configure(state.path()).await?;
     let methods: Vec<&Value> = result
@@ -171,6 +172,7 @@ async fn a_service_principal_takes_one_of_a_secret_a_certificate_and_a_federated
     let mut app = App::start(AzurePlugin::new(
         host([]),
         FakeAz::new(World::one_subscription()?),
+        now,
     ))?;
     let result: ConfigureResult = serde_json::from_value(app.configure(state.path()).await?)?;
     for method in &result.methods {
@@ -875,7 +877,7 @@ fn debug_shows_no_proxy_password_and_only_whether_configured() -> TestResult {
         format!("{network:?}"),
         r#"Network { ca_bundle_file: Some("/etc/ca.pem"), proxy: Some("<set>") }"#
     );
-    let plugin = AzurePlugin::new(host([]), FakeAz::new(World::one_subscription()?));
+    let plugin = AzurePlugin::new(host([]), FakeAz::new(World::one_subscription()?), now);
     assert_eq!(
         format!("{plugin:?}"),
         "AzurePlugin { configured: false, .. }"
@@ -914,6 +916,7 @@ async fn configure_refuses_settings_since_azure_has_none() -> TestResult {
     let mut app = App::start(AzurePlugin::new(
         host([]),
         FakeAz::new(World::one_subscription()?),
+        now,
     ))?;
     let with_settings = json!({"protocolVersion": "1", "caller": "runbooks/0.31.0",
         "stateDir": state.path().to_str().ok_or("not UTF-8")?,

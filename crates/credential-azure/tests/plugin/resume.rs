@@ -12,12 +12,12 @@ use runbooks_plugin_transport::PluginError;
 use serde_json::{Map, Value, json};
 
 use crate::fake_az::{CLIENT, CONTOSO, Call, FakeAz, PROD, World};
-use crate::support::{App, TestResult, at, detect_params, error_kind, host, sign_in_params};
+use crate::support::{App, TestResult, at, detect_params, error_kind, host, now, sign_in_params};
 
 const BLOCK: &str = "azure-auth";
 
 async fn start(az: &FakeAz, state: &Path) -> Result<App, Box<dyn Error>> {
-    let mut app = App::start(AzurePlugin::new(host([]), az.clone()))?;
+    let mut app = App::start(AzurePlugin::new(host([]), az.clone(), now))?;
     app.configure(state).await?;
     Ok(app)
 }
