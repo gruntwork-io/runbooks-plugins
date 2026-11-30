@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use runbooks_credential_azure::az::{Az, AzCli, AzDir, Interactive};
 use runbooks_credential_azure::host::Host;
+use runbooks_credential_azure::id_token::IdTokens;
 use runbooks_credential_azure::process_tree::{Killer, ProcessTree};
 use tokio::process::Command;
 use tokio::sync::oneshot;
@@ -27,7 +28,12 @@ fn killer() -> Killer {
 /// cancelled call's future is, once the script has started its child.
 async fn cancel_login(hanging: &HangingAz) -> TestResult {
     let config = tempfile::tempdir()?;
-    let az = AzCli::new(Some(hanging.program()), hanging.env(), killer());
+    let az = AzCli::new(
+        Some(hanging.program()),
+        hanging.env(),
+        killer(),
+        IdTokens::new(None, None),
+    );
     let dir = AzDir {
         config: config.path().to_owned(),
         extensions: None,

@@ -13,6 +13,7 @@ mod choose;
 pub mod claims;
 mod describe;
 pub mod host;
+pub mod id_token;
 pub mod ids;
 mod params;
 mod plugin;
@@ -27,6 +28,7 @@ use std::fmt;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
+use id_token::IdTokens;
 pub use plugin::{AzurePlugin, Connect, Network};
 use process_tree::Killer;
 use runbooks_plugin_transport::PluginError;
@@ -96,6 +98,7 @@ impl Connect for InstalledAz {
             self.program.clone(),
             env,
             self.killer.clone(),
+            IdTokens::new(network.ca_bundle_file.clone(), network.proxy.clone()),
         ))
     }
 }
@@ -106,27 +109,39 @@ mod tests {
 
     use super::InstalledAz;
     use crate::az::AzCli;
+    use crate::id_token::IdTokens;
     use crate::process_tree::Killer;
 
-    /// Both name the environment's variables and never show their values.
+    /// Both name the environment's variables and never show their values,
+    /// nor the proxy.
     #[test]
     fn debug_shows_the_environments_names_but_not_its_values() {
         let program = Some(PathBuf::from("/usr/bin/az"));
         let env = vec![("ARM_CLIENT_SECRET".into(), "hunter2".into())];
+        let proxy = Some("http://user:hunter2@proxy.example:3128".to_owned());
         let shown = [
             format!(
                 "{:?}",
                 InstalledAz::new(program.clone(), env.clone(), Killer::ProcessGroup)
             ),
-            format!("{:?}", AzCli::new(program, env, Killer::ProcessGroup)),
-        ];
-        for (shown, name) in shown.iter().zip(["InstalledAz", "AzCli"]) {
-            assert_eq!(
-                *shown,
-                format!(
-                    r#"{name} {{ program: Some("/usr/bin/az"), env: ["ARM_CLIENT_SECRET"], killer: ProcessGroup }}"#
+            format!(
+                "{:?}",
+                AzCli::new(
+                    program,
+                    env,
+                    Killer::ProcessGroup,
+                    IdTokens::new(None, proxy)
                 )
-            );
-        }
+            ),
+        ];
+        let fields =
+            r#"program: Some("/usr/bin/az"), env: ["ARM_CLIENT_SECRET"], killer: ProcessGroup"#;
+        assert_eq!(shown[0], format!("InstalledAz {{ {fields} }}"));
+        assert_eq!(
+            shown[1],
+            format!(
+                r#"AzCli {{ {fields}, id_tokens: IdTokens {{ ca_bundle_file: None, proxy: Some("<set>"), timeout: 30s }} }}"#
+            )
+        );
     }
 }

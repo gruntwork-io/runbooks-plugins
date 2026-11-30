@@ -1868,8 +1868,10 @@ version = "0.2.2"
 dependencies = [
  "base64",
  "jsonschema",
+ "reqwest",
  "runbooks-plugin-protocol",
  "runbooks-plugin-transport",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",

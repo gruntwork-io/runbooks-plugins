@@ -509,8 +509,8 @@ async fn establish<A: Az>(
     Ok(session)
 }
 
-/// Signs `principal` in to `dir` again, so a token file is read afresh, and
-/// answers the new access token's expiry.
+/// Signs `principal` in to `dir` again, so its token file is read, or its
+/// token requested, afresh, and answers the new access token's expiry.
 async fn renew<A: Az>(
     az: &A,
     dir: &AzDir,
