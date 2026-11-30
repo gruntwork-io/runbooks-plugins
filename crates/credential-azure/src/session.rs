@@ -127,14 +127,14 @@ impl Session {
     }
 
     /// The service principal env signs in again before it answers at `now`:
-    /// one whose federated token is in a file, once its access token is
-    /// within [`RENEW_WITHIN`] of expiry, or at every env if `az` didn't say
-    /// when.
+    /// one whose federated token is in a file or requested, once its access
+    /// token is within [`RENEW_WITHIN`] of expiry, or at every env if `az`
+    /// didn't say when.
     pub(crate) fn renewal(&self, now: OffsetDateTime) -> Option<&ServicePrincipal> {
         self.service_principal.as_ref().filter(|principal| {
             matches!(
                 principal.credential,
-                Credential::FederatedToken(FederatedToken::File(_))
+                Credential::FederatedToken(FederatedToken::File(_) | FederatedToken::Request(_))
             ) && self
                 .token_expires_at
                 .is_none_or(|at| at - now <= RENEW_WITHIN)
@@ -183,6 +183,11 @@ impl Session {
                 values.both("ARM_USE_CLI", "true".to_owned());
                 if let Some(Credential::Certificate(copy)) = through_az {
                     values.file("AZURE_CLIENT_CERTIFICATE_PATH", path(copy));
+                }
+                // The person's own file, not one under stateDir. A resumed
+                // session signs in from it again.
+                if let Some(Credential::FederatedToken(FederatedToken::File(file))) = through_az {
+                    values.both("AZURE_FEDERATED_TOKEN_FILE", path(file));
                 }
             }
         }

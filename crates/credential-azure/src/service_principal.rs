@@ -5,6 +5,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use crate::id_token::TokenRequest;
 use crate::ids::{ClientId, TenantRef};
 
 /// A client secret or a federated token. It goes to `az` on standard input,
@@ -63,6 +64,8 @@ pub enum FederatedToken {
     Given(Secret),
     /// A file holding it, read at each sign-in.
     File(PathBuf),
+    /// A CI provider's ID token URL, requested at each sign-in.
+    Request(TokenRequest),
 }
 
 /// An app that signs in as itself.
@@ -108,25 +111,43 @@ impl Family {
     }
 
     /// azurerm's OIDC token, or azure-identity's `AZURE_FEDERATED_TOKEN_FILE`.
-    fn federated_token(self, var: impl Fn(&str) -> Option<String>) -> Option<FederatedToken> {
+    /// `var` reads the family's names, and `bare` names outside it.
+    fn federated_token(
+        self,
+        var: impl Fn(&str) -> Option<String>,
+        bare: impl Fn(&str) -> Option<String>,
+    ) -> Option<FederatedToken> {
         match self {
-            Self::Arm => azurerm_oidc(var),
+            Self::Arm => azurerm_oidc(var, bare),
             Self::Azure => token_file(&var("FEDERATED_TOKEN_FILE")?),
         }
     }
 }
 
-/// `ARM_OIDC_TOKEN_FILE_PATH`, else `ARM_OIDC_TOKEN`, when `ARM_USE_OIDC` is
+/// `ARM_OIDC_TOKEN_FILE_PATH`, else `ARM_OIDC_TOKEN`, else a request to
+/// `ARM_OIDC_REQUEST_URL` with `ARM_OIDC_REQUEST_TOKEN`, each falling back
+/// to GitHub Actions' `ACTIONS_ID_TOKEN_REQUEST_*`, when `ARM_USE_OIDC` is
 /// true to Go's `strconv.ParseBool`, as azurerm reads them.
-fn azurerm_oidc(var: impl Fn(&str) -> Option<String>) -> Option<FederatedToken> {
+fn azurerm_oidc(
+    var: impl Fn(&str) -> Option<String>,
+    bare: impl Fn(&str) -> Option<String>,
+) -> Option<FederatedToken> {
     let enabled = var("USE_OIDC")
         .is_some_and(|value| matches!(value.as_str(), "1" | "t" | "T" | "TRUE" | "true" | "True"));
     if !enabled {
         return None;
     }
     let given = |token: String| FederatedToken::Given(Secret::new(token.trim().to_owned()));
-    var("OIDC_TOKEN_FILE_PATH")
-        .map_or_else(|| var("OIDC_TOKEN").map(given), |path| token_file(&path))
+    let request = || {
+        let url = var("OIDC_REQUEST_URL").or_else(|| bare("ACTIONS_ID_TOKEN_REQUEST_URL"))?;
+        let bearer =
+            var("OIDC_REQUEST_TOKEN").or_else(|| bare("ACTIONS_ID_TOKEN_REQUEST_TOKEN"))?;
+        TokenRequest::new(&url, Secret::new(bearer)).map(FederatedToken::Request)
+    };
+    var("OIDC_TOKEN_FILE_PATH").map_or_else(
+        || var("OIDC_TOKEN").map(given).or_else(request),
+        |path| token_file(&path),
+    )
 }
 
 fn token_file(path: &str) -> Option<FederatedToken> {
@@ -172,10 +193,10 @@ pub fn from_vars(prefix: &str, get: impl Fn(&str) -> Option<String>) -> Vec<Foun
         .into_iter()
         .filter_map(|family| {
             let family_prefix = family.prefix();
-            let var = |name: &str| {
-                get(&format!("{prefix}{family_prefix}{name}"))
-                    .filter(|value| !value.trim().is_empty())
+            let bare = |name: &str| {
+                get(&format!("{prefix}{name}")).filter(|value| !value.trim().is_empty())
             };
+            let var = |name: &str| bare(&format!("{family_prefix}{name}"));
             let client_id = ClientId::parse(var("CLIENT_ID")?.trim())?;
             let tenant = TenantRef::parse(&var("TENANT_ID")?)?;
             let certificate = var("CLIENT_CERTIFICATE_PATH").map(PathBuf::from);
@@ -185,7 +206,7 @@ pub fn from_vars(prefix: &str, get: impl Fn(&str) -> Option<String>) -> Vec<Foun
                     Credential::Certificate(path)
                 }
                 (None, Some(_)) => return None,
-                (None, None) => Credential::FederatedToken(family.federated_token(var)?),
+                (None, None) => Credential::FederatedToken(family.federated_token(var, bare)?),
             };
             Some(Found {
                 principal: ServicePrincipal {
@@ -210,6 +231,7 @@ mod tests {
     use std::path::Path;
 
     use super::{Credential, FederatedToken, Secret, from_vars, is_pkcs12, is_prefix};
+    use crate::id_token::TokenRequest;
 
     const CLIENT: &str = "33333333-3333-4333-8333-333333333333";
     const TENANT: &str = "11111111-1111-4111-8111-111111111111";
@@ -377,6 +399,72 @@ mod tests {
                 .collect();
             assert_eq!(found, expected, "{pairs:?}");
         }
+    }
+
+    /// azurerm's request URL and token, each falling back to GitHub
+    /// Actions', once no token is given or in a file.
+    #[test]
+    fn a_federated_token_is_requested_from_arm_oidc_or_github_actions() {
+        const ARM_URL: &str = "https://ids.example/arm";
+        const GITHUB_URL: &str = "https://ids.example/github?api-version=2.0";
+        let requested = |url: &str, bearer: &str| {
+            TokenRequest::new(url, Secret::new(bearer.to_owned()))
+                .map(|request| Credential::FederatedToken(FederatedToken::Request(request)))
+        };
+        let github = [
+            ("ACTIONS_ID_TOKEN_REQUEST_URL", GITHUB_URL),
+            ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "github"),
+        ];
+        let arm = [
+            ("ARM_OIDC_REQUEST_URL", ARM_URL),
+            ("ARM_OIDC_REQUEST_TOKEN", "arm"),
+        ];
+        let given = Credential::FederatedToken(FederatedToken::Given(Secret::new("t".to_owned())));
+        for (pairs, expected) in [
+            ([&arm[..], &github[..]].concat(), requested(ARM_URL, "arm")),
+            (github.to_vec(), requested(GITHUB_URL, "github")),
+            (vec![arm[0], github[1]], requested(ARM_URL, "github")),
+            (
+                [&github[..], &[("ARM_OIDC_TOKEN", "t")]].concat(),
+                Some(given),
+            ),
+            (
+                vec![("ARM_OIDC_REQUEST_URL", "http://ids.example/arm"), arm[1]],
+                None,
+            ),
+            (vec![arm[0]], None),
+        ] {
+            let mut env = vars(&pairs);
+            env.extend(vars(&[
+                ("ARM_CLIENT_ID", CLIENT),
+                ("ARM_TENANT_ID", TENANT),
+                ("ARM_USE_OIDC", "true"),
+            ]));
+            let found: Vec<Credential> = from_vars("", |name| env.get(name).cloned())
+                .into_iter()
+                .map(|found| found.principal.credential)
+                .collect();
+            assert_eq!(found, Vec::from_iter(expected), "{pairs:?}");
+        }
+
+        let mut prefixed = vars(&[
+            ("CI_ARM_CLIENT_ID", CLIENT),
+            ("CI_ARM_TENANT_ID", TENANT),
+            ("CI_ARM_USE_OIDC", "true"),
+        ]);
+        prefixed.extend(vars(&github));
+        let credential = |vars: &HashMap<String, String>| {
+            from_vars("CI_", |name| vars.get(name).cloned())
+                .into_iter()
+                .next()
+                .map(|found| found.principal.credential)
+        };
+        assert_eq!(credential(&prefixed), None);
+        prefixed.extend(vars(&[
+            ("CI_ACTIONS_ID_TOKEN_REQUEST_URL", GITHUB_URL),
+            ("CI_ACTIONS_ID_TOKEN_REQUEST_TOKEN", "github"),
+        ]));
+        assert_eq!(credential(&prefixed), requested(GITHUB_URL, "github"));
     }
 
     #[test]

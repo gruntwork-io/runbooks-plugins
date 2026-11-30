@@ -30,7 +30,7 @@ pub(crate) const FEDERATED_TOKEN_FIELD: &str = "federatedToken";
 /// The base environment strips them all, so a value from the app's own
 /// environment or an earlier block never leaks into a run that this sign-in
 /// does not set it for.
-pub(crate) const NAMES: [&str; 23] = [
+pub(crate) const NAMES: [&str; 25] = [
     "AZURE_CONFIG_DIR",
     "AZURE_EXTENSION_DIR",
     "AZURE_TENANT_ID",
@@ -44,6 +44,8 @@ pub(crate) const NAMES: [&str; 23] = [
     "ARM_USE_OIDC",
     "ARM_OIDC_TOKEN",
     "ARM_OIDC_TOKEN_FILE_PATH",
+    "ARM_OIDC_REQUEST_URL",
+    "ARM_OIDC_REQUEST_TOKEN",
     "AZURE_CLIENT_ID",
     "AZURE_CLIENT_SECRET",
     "AZURE_CLIENT_CERTIFICATE_PATH",

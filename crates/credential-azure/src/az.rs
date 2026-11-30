@@ -20,6 +20,7 @@ use tokio::process::Command;
 use tokio::sync::oneshot;
 
 use crate::claims::{Principal, principal_of_token};
+use crate::id_token::IdTokens;
 use crate::ids::{ObjectId, SubscriptionId, TenantId, TenantRef};
 use crate::process_tree::{Killer, ProcessTree, STOP_GRACE};
 use crate::service_principal::{Credential, FederatedToken, Secret, ServicePrincipal};
@@ -207,6 +208,8 @@ pub struct AzCli {
     program: Option<PathBuf>,
     env: Vec<(OsString, OsString)>,
     killer: Killer,
+    /// Where a requested federated token comes from.
+    id_tokens: IdTokens,
 }
 
 /// The environment's names only: its values may hold the person's secrets.
@@ -219,6 +222,7 @@ impl fmt::Debug for AzCli {
                 &self.env.iter().map(|(name, _)| name).collect::<Vec<_>>(),
             )
             .field("killer", &self.killer)
+            .field("id_tokens", &self.id_tokens)
             .finish()
     }
 }
@@ -227,16 +231,19 @@ impl AzCli {
     /// Runs `program` with exactly `env`, plus the sign-in's config
     /// directory and settings that keep `az` quiet. `killer` ends a call's
     /// `az`, and what it started, when the call times out or is dropped.
+    /// `id_tokens` requests a federated token a sign-in asks for.
     #[must_use]
     pub const fn new(
         program: Option<PathBuf>,
         env: Vec<(OsString, OsString)>,
         killer: Killer,
+        id_tokens: IdTokens,
     ) -> Self {
         Self {
             program,
             env,
             killer,
+            id_tokens,
         }
     }
 
@@ -418,6 +425,7 @@ impl Az for AzCli {
                 Some(match token {
                     FederatedToken::Given(token) => token.clone(),
                     FederatedToken::File(path) => read_federated_token(path).await?,
+                    FederatedToken::Request(request) => self.id_tokens.fetch(request).await?,
                 })
             }
             Credential::Certificate(path) => {
