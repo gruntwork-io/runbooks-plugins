@@ -144,6 +144,7 @@ pub(crate) fn describe(profiles: &[FieldChoicesItem]) -> ConfigureResult {
         label: label.to_owned(),
         name: name.to_owned(),
         optional: None,
+        typed: None,
     };
     ConfigureResult {
         cloud: Some(ConfigureResultCloud::Aws),
