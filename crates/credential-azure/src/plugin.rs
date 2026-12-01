@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
-use std::future::{self, Future};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -69,7 +69,10 @@ pub trait Connect: Send + Sync + 'static {
     /// # Errors
     ///
     /// A [`PluginError`] `configure` answers with.
-    fn connect(&self, network: &Network) -> Result<Self::Az, PluginError>;
+    fn connect(
+        &self,
+        network: &Network,
+    ) -> impl Future<Output = Result<Self::Az, PluginError>> + Send;
 }
 
 /// The Azure credential plugin. One process serves one block.
@@ -120,50 +123,6 @@ impl<C: Connect> AzurePlugin<C> {
         self.configured.get().ok_or_else(|| {
             PluginError::new(ErrorKind::NotConfigured, "configure has not succeeded")
         })
-    }
-
-    /// `configure`, which awaits nothing.
-    fn configure_now(&self, params: ConfigureParams) -> Result<ConfigureResult, PluginError> {
-        let state_dir = PathBuf::from(&params.state_dir);
-        if !state_dir.is_absolute() {
-            return Err(PluginError::new(
-                ErrorKind::InvalidParams,
-                format!(
-                    "configure: stateDir must be an absolute path, not {:?}",
-                    params.state_dir
-                ),
-            ));
-        }
-        if !params.settings.is_empty() {
-            return Err(PluginError::new(
-                ErrorKind::InvalidParams,
-                "configure: Azure has no settings, so the block can set none",
-            ));
-        }
-        let network = Network {
-            ca_bundle_file: params.ca_bundle_file.map(PathBuf::from),
-            proxy: params.proxy,
-        };
-        if let Some(configured) = self.configured.get() {
-            return if configured.state.path() == state_dir && configured.network == network {
-                Ok(describe::configure_result(&configured.az))
-            } else {
-                Err(PluginError::new(
-                    ErrorKind::InvalidParams,
-                    "configure: this plugin is already configured with another stateDir or network: start a new process for another block",
-                ))
-            };
-        }
-        let az = self.connect.connect(&network)?;
-        let described = describe::configure_result(&az);
-        // Two configures at once both reach here; the second one's clients
-        // are dropped and it answers as the first did.
-        let _first = self.configured.set(Configured {
-            az,
-            state: StateDir::new(state_dir, self.host.owner_only()),
-            network,
-        });
-        Ok(described)
     }
 
     /// Makes `session` the block's sign-in, deleting the directory of the
@@ -634,11 +593,46 @@ fn not_signed_in() -> PluginError {
 }
 
 impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
-    fn configure(
-        &self,
-        params: ConfigureParams,
-    ) -> impl Future<Output = Result<ConfigureResult, PluginError>> + Send {
-        future::ready(self.configure_now(params))
+    async fn configure(&self, params: ConfigureParams) -> Result<ConfigureResult, PluginError> {
+        let state_dir = PathBuf::from(&params.state_dir);
+        if !state_dir.is_absolute() {
+            return Err(PluginError::new(
+                ErrorKind::InvalidParams,
+                format!(
+                    "configure: stateDir must be an absolute path, not {:?}",
+                    params.state_dir
+                ),
+            ));
+        }
+        if !params.settings.is_empty() {
+            return Err(PluginError::new(
+                ErrorKind::InvalidParams,
+                "configure: Azure has no settings, so the block can set none",
+            ));
+        }
+        let network = Network {
+            ca_bundle_file: params.ca_bundle_file.map(PathBuf::from),
+            proxy: params.proxy,
+        };
+        let configured = if let Some(configured) = self.configured.get() {
+            configured
+        } else {
+            let az = self.connect.connect(&network).await?;
+            // Of configures at once, the first to connect is kept.
+            self.configured.get_or_init(|| Configured {
+                az,
+                state: StateDir::new(state_dir.clone(), self.host.owner_only()),
+                network: network.clone(),
+            })
+        };
+        if configured.state.path() == state_dir && configured.network == network {
+            Ok(describe::configure_result(&configured.az))
+        } else {
+            Err(PluginError::new(
+                ErrorKind::InvalidParams,
+                "configure: this plugin is already configured with another stateDir or network: start a new process for another block",
+            ))
+        }
     }
 
     async fn detect(&self, params: DetectParams) -> Result<DetectResult, PluginError> {

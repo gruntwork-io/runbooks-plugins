@@ -1872,6 +1872,7 @@ dependencies = [
  "runbooks-plugin-protocol",
  "runbooks-plugin-transport",
  "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "tempfile",

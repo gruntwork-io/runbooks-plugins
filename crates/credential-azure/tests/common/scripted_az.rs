@@ -48,7 +48,7 @@ case "$1" in
   login|rest) key="$1" ;;
   *) key="$1-$2" ;;
 esac
-printf '%s|%s|%s|%s\n' "$AZURE_CONFIG_DIR" "$AZURE_EXTENSION_DIR" "$AZURE_CORE_ONLY_SHOW_ERRORS" "$*" >> "$responses/calls"
+printf '%s|%s|%s|%s|%s\n' "$AZURE_CONFIG_DIR" "$AZURE_EXTENSION_DIR" "$AZURE_CORE_ONLY_SHOW_ERRORS" "$REQUESTS_CA_BUNDLE" "$*" >> "$responses/calls"
 if [ "$1" = login ]; then cat > "$responses/stdin"; fi
 if [ -f "$responses/$key.err" ]; then cat "$responses/$key.err" >&2; fi
 if [ -f "$responses/$key.out" ]; then cat "$responses/$key.out"; fi
@@ -65,7 +65,7 @@ const SCRIPT: (&str, &str) = (
 set \"key=%~1-%~2\"\r\n\
 if \"%~1\"==\"login\" set \"key=login\"\r\n\
 if \"%~1\"==\"rest\" set \"key=rest\"\r\n\
->>\"%FAKE_AZ_RESPONSES%\\calls\" echo %AZURE_CONFIG_DIR%^|%AZURE_EXTENSION_DIR%^|%AZURE_CORE_ONLY_SHOW_ERRORS%^|%*\r\n\
+>>\"%FAKE_AZ_RESPONSES%\\calls\" echo %AZURE_CONFIG_DIR%^|%AZURE_EXTENSION_DIR%^|%AZURE_CORE_ONLY_SHOW_ERRORS%^|%REQUESTS_CA_BUNDLE%^|%*\r\n\
 if not \"%~1\"==\"login\" goto respond\r\n\
 set \"stdin=\"\r\n\
 set /p \"stdin=\"\r\n\
@@ -91,6 +91,8 @@ pub(crate) struct ScriptCall {
     pub extension_dir: String,
     /// `AZURE_CORE_ONLY_SHOW_ERRORS`.
     pub only_show_errors: String,
+    /// `REQUESTS_CA_BUNDLE`, empty when unset.
+    pub ca_bundle: String,
     /// Each argument as az reads it, joined by spaces.
     pub args: String,
 }
@@ -141,11 +143,12 @@ impl ScriptedAz {
         Ok(calls
             .lines()
             .filter_map(|line| {
-                let mut parts = line.splitn(4, '|').map(|part| part.trim().to_owned());
+                let mut parts = line.splitn(5, '|').map(|part| part.trim().to_owned());
                 Some(ScriptCall {
                     config_dir: parts.next()?,
                     extension_dir: parts.next()?,
                     only_show_errors: parts.next()?,
+                    ca_bundle: parts.next()?,
                     args: args_as_az_reads(&parts.next()?),
                 })
             })

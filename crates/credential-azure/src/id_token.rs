@@ -3,18 +3,18 @@
 //! [`github_oidc_authorizer.go`](https://raw.githubusercontent.com/hashicorp/go-azure-sdk/main/sdk/auth/github_oidc_authorizer.go).
 
 use std::error::Error;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 use std::{fmt, io, iter};
 
 use reqwest::header::ACCEPT;
 use reqwest::redirect::Policy;
-use reqwest::{Certificate, Client, Proxy, Response, StatusCode, Url};
+use reqwest::{Client, Proxy, Response, StatusCode, Url};
 use runbooks_plugin_protocol::credential::ErrorKind;
 use runbooks_plugin_transport::PluginError;
 use serde::Deserialize;
-use tokio::io::AsyncReadExt;
 
+use crate::ca_bundle::CaBundle;
 use crate::service_principal::Secret;
 
 /// The audience azurerm asks for when the URL names none.
@@ -22,9 +22,6 @@ const AUDIENCE: &str = "api://AzureADTokenExchange";
 
 /// The most an ID token answer may hold. An ID token is a few kilobytes.
 const MAX_ANSWER_BYTES: usize = 64 * 1024;
-
-/// The most a CA bundle may hold.
-const MAX_CA_BUNDLE_BYTES: u64 = 1024 * 1024;
 
 /// Each request's deadline, until its whole answer is read.
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -119,8 +116,7 @@ impl IdTokens {
         token(&read_answer(response).await?)
     }
 
-    /// Built for each request, so only a sign-in that requests a token
-    /// reads the CA bundle.
+    /// Built for each request.
     async fn client(&self) -> Result<Client, PluginError> {
         let mut builder = Client::builder()
             .timeout(self.timeout)
@@ -128,7 +124,7 @@ impl IdTokens {
             .redirect(Policy::none())
             .no_proxy();
         if let Some(path) = &self.ca_bundle_file {
-            builder = builder.tls_certs_merge(ca_bundle(path).await?);
+            builder = builder.tls_certs_merge(CaBundle::read(path).await?.certificates);
         }
         if let Some(proxy) = &self.proxy {
             let proxy = Proxy::all(proxy).map_err(|_invalid| {
@@ -143,33 +139,6 @@ impl IdTokens {
             )
         })
     }
-}
-
-/// The certificates in `path`, which may hold up to [`MAX_CA_BUNDLE_BYTES`].
-async fn ca_bundle(path: &Path) -> Result<Vec<Certificate>, PluginError> {
-    let unusable = |why: &str| {
-        PluginError::new(
-            ErrorKind::InvalidParams,
-            format!("caBundleFile {} {why}", path.display()),
-        )
-    };
-    let unreadable = |error: io::Error| unusable(&format!("could not be read ({error})"));
-    let file = tokio::fs::File::open(path).await.map_err(unreadable)?;
-    let mut pem = Vec::new();
-    let read = tokio::io::copy(&mut file.take(MAX_CA_BUNDLE_BYTES + 1), &mut pem)
-        .await
-        .map_err(unreadable)?;
-    if read > MAX_CA_BUNDLE_BYTES {
-        return Err(unusable(&format!(
-            "holds more than {MAX_CA_BUNDLE_BYTES} bytes"
-        )));
-    }
-    let certificates = Certificate::from_pem_bundle(&pem)
-        .map_err(|error| unusable(&format!("could not be parsed ({error})")))?;
-    if certificates.is_empty() {
-        return Err(unusable("holds no PEM certificate"));
-    }
-    Ok(certificates)
 }
 
 /// A request that got no answer: TLS failed, or it is worth trying again.

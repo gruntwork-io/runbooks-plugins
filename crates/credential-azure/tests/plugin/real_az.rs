@@ -13,6 +13,7 @@ use std::process::Stdio;
 use runbooks_credential_azure::process_tree::Killer;
 use runbooks_credential_azure::{AzurePlugin, InstalledAz};
 use runbooks_plugin_protocol::PROTOCOL_VERSION;
+use rustls_native_certs::CertificateResult;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdout, Command};
@@ -31,6 +32,7 @@ fn installed(scripted: &ScriptedAz) -> InstalledAz {
         Some(scripted.program()),
         scripted.env(),
         scripted_az::killer(),
+        CertificateResult::default,
     )
 }
 
@@ -204,8 +206,18 @@ async fn with_no_az_on_path_a_sign_in_is_tool_missing() -> TestResult {
     let state = tempfile::tempdir()?;
     let missing = state.path().join("not-there").join("az");
     for az in [
-        InstalledAz::new(None, Vec::new(), Killer::ChildOnly),
-        InstalledAz::new(Some(missing), Vec::new(), Killer::ChildOnly),
+        InstalledAz::new(
+            None,
+            Vec::new(),
+            Killer::ChildOnly,
+            CertificateResult::default,
+        ),
+        InstalledAz::new(
+            Some(missing),
+            Vec::new(),
+            Killer::ChildOnly,
+            CertificateResult::default,
+        ),
     ] {
         let mut app = start(az, state.path()).await?;
         let response = app
@@ -230,7 +242,12 @@ async fn with_no_az_on_path_a_sign_in_is_tool_missing() -> TestResult {
 async fn with_no_az_on_path_detecting_a_credential_is_tool_missing() -> TestResult {
     let (state, earlier) = (tempfile::tempdir()?, tempfile::tempdir()?);
     fs::write(earlier.path().join("azureProfile.json"), "{}")?;
-    let az = InstalledAz::new(None, Vec::new(), Killer::ChildOnly);
+    let az = InstalledAz::new(
+        None,
+        Vec::new(),
+        Killer::ChildOnly,
+        CertificateResult::default,
+    );
     let mut app = start(az, state.path()).await?;
     let copy = json!({"AZURE_CONFIG_DIR": earlier.path().to_str().ok_or("not UTF-8")?});
     let principal = json!({
@@ -273,7 +290,12 @@ async fn unavailable(az: InstalledAz, state: &Path) -> Result<Vec<Value>, Box<dy
 async fn with_no_az_on_path_configure_lists_every_method_as_unavailable() -> TestResult {
     let (scripted, state) = (ScriptedAz::new()?, tempfile::tempdir()?);
     let without = unavailable(
-        InstalledAz::new(None, Vec::new(), Killer::ChildOnly),
+        InstalledAz::new(
+            None,
+            Vec::new(),
+            Killer::ChildOnly,
+            CertificateResult::default,
+        ),
         state.path(),
     )
     .await?;
@@ -346,6 +368,10 @@ async fn signs_in_through_the_az_on_path_with_the_blocks_own_config_dir() -> Tes
         assert_eq!(
             call.extension_dir, "",
             "a fresh sign-in keeps az's own extensions: {call:?}"
+        );
+        assert_eq!(
+            call.ca_bundle, "",
+            "without caBundleFile, az keeps its own roots: {call:?}"
         );
     }
     let args: Vec<&str> = calls.iter().map(|call| call.args.as_str()).collect();
@@ -521,5 +547,35 @@ async fn a_service_principal_secret_goes_to_az_on_stdin_and_back_only_in_env() -
         carrying.iter().all(|line| line.contains("\"values\"")),
         "{carrying:?}"
     );
+    Ok(())
+}
+
+/// Each reads its CA bundle before it connects, so both are under way when
+/// the first is kept.
+#[tokio::test]
+async fn of_two_configures_at_once_with_different_networks_one_is_refused() -> TestResult {
+    let (scripted, state, certs) = (
+        ScriptedAz::new()?,
+        tempfile::tempdir()?,
+        tempfile::tempdir()?,
+    );
+    let mut app = App::start(AzurePlugin::new(host([]), installed(&scripted), now))?;
+    let state_dir = state.path().to_str().ok_or("not UTF-8")?;
+    for name in ["one.pem", "two.pem"] {
+        let bundle = certs.path().join(name);
+        fs::write(
+            &bundle,
+            "-----BEGIN CERTIFICATE-----\nQQ==\n-----END CERTIFICATE-----\n",
+        )?;
+        let bundle = bundle.to_str().ok_or("not UTF-8")?;
+        app.request(
+            "configure",
+            json!({"protocolVersion": PROTOCOL_VERSION, "caller": "runbooks/0.31.0", "stateDir": state_dir, "caBundleFile": bundle, "callTimeoutsMillis": runbooks_limits()}),
+        )
+        .await?;
+    }
+    let answers = [app.receive().await?, app.receive().await?];
+    let refused: Vec<&str> = answers.iter().filter_map(error_kind).collect();
+    assert_eq!(refused, ["invalidParams"], "{answers:?}");
     Ok(())
 }

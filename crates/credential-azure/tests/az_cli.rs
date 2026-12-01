@@ -7,11 +7,13 @@ mod id_token_proxy;
 mod scripted_az;
 
 use std::error::Error;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
+use std::{fs, io};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use runbooks_credential_azure::az::{
     Az, AzCli, AzDir, DeviceCode, Interactive, Listing, MAX_FEDERATED_TOKEN_BYTES,
 };
@@ -21,8 +23,12 @@ use runbooks_credential_azure::process_tree::Killer;
 use runbooks_credential_azure::service_principal::{
     Credential, FederatedToken, Secret, ServicePrincipal,
 };
+use runbooks_credential_azure::{Connect, InstalledAz, Network};
 use runbooks_plugin_protocol::PROTOCOL_VERSION;
 use runbooks_plugin_protocol::credential::ErrorKind;
+use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject as _;
+use rustls_native_certs::CertificateResult;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -89,12 +95,14 @@ async fn without_az_every_call_is_tool_missing() -> TestResult {
             Vec::new(),
             Killer::ChildOnly,
             IdTokens::new(None, None),
+            None,
         ),
         AzCli::new(
             Some(missing),
             Vec::new(),
             Killer::ChildOnly,
             IdTokens::new(None, None),
+            None,
         ),
     ] {
         let (sender, _receiver) = oneshot::channel();
@@ -154,6 +162,7 @@ async fn each_call_runs_az_quietly_in_the_sign_ins_config_dir() -> TestResult {
         scripted.env(),
         scripted_az::killer(),
         IdTokens::new(None, None),
+        None,
     );
     let (tenant, subscription, object_id) = ids()?;
 
@@ -235,6 +244,7 @@ async fn a_device_code_is_sent_as_soon_as_az_prints_it() -> TestResult {
         scripted.env(),
         scripted_az::killer(),
         IdTokens::new(None, None),
+        None,
     );
     let (sender, receiver) = oneshot::channel();
     let tenant = TenantRef::parse("contoso.onmicrosoft.com").ok_or("tenant")?;
@@ -290,6 +300,7 @@ async fn a_failure_is_answered_with_its_error_line_and_kind() -> TestResult {
         scripted.env(),
         scripted_az::killer(),
         IdTokens::new(None, None),
+        None,
     );
 
     let (sender, _receiver) = oneshot::channel();
@@ -324,6 +335,7 @@ async fn output_that_is_not_what_az_documents_is_never_quoted() -> TestResult {
         scripted.env(),
         scripted_az::killer(),
         IdTokens::new(None, None),
+        None,
     );
     for answer in [
         "{\"accessToken\": 7, \"x\": \"SECRET-SIGNATURE\"".to_owned(),
@@ -358,6 +370,7 @@ async fn a_token_az_cant_get_for_a_tenant_says_to_sign_in_with_it() -> TestResul
         scripted.env(),
         scripted_az::killer(),
         IdTokens::new(None, None),
+        None,
     );
     let (tenant, _, _) = ids()?;
 
@@ -407,6 +420,7 @@ async fn a_secret_or_federated_token_goes_on_stdin_and_never_into_a_message() ->
             scripted.env(),
             scripted_az::killer(),
             IdTokens::new(None, None),
+            None,
         );
         let principal = service_principal(credential)?;
 
@@ -452,6 +466,7 @@ async fn a_federated_token_file_is_read_onto_stdin_up_to_its_cap() -> TestResult
         scripted.env(),
         scripted_az::killer(),
         IdTokens::new(None, None),
+        None,
     );
     let login = |path: &Path| {
         service_principal(Credential::FederatedToken(FederatedToken::File(
@@ -544,6 +559,7 @@ async fn a_requested_federated_token_comes_through_the_proxy_onto_stdin() -> Tes
             Some(padded_ca(&proxy.ca, CA_BUNDLE_LIMIT)?),
             Some(proxy.url.clone()),
         ),
+        None,
     );
 
     let dir = az_dir(config.path(), None);
@@ -644,6 +660,7 @@ async fn an_id_token_request_that_yields_no_token_is_an_error() -> TestResult {
             scripted.env(),
             scripted_az::killer(),
             IdTokens::new(ca.clone(), Some(proxy.url.clone())),
+            None,
         );
         let error = bounded(Box::pin(az.login_service_principal(&dir, &requested()?)))
             .await?
@@ -679,6 +696,7 @@ async fn an_id_token_request_ends_at_its_deadline() -> TestResult {
         scripted_az::killer(),
         IdTokens::new(Some(proxy.ca.clone()), Some(proxy.url.clone()))
             .timeout(Duration::from_millis(500)),
+        None,
     );
     let dir = az_dir(config.path(), None);
     let error = bounded(Box::pin(az.login_service_principal(&dir, &requested()?)))
@@ -753,6 +771,7 @@ async fn a_service_principal_certificate_is_passed_by_path() -> TestResult {
         scripted.env(),
         scripted_az::killer(),
         IdTokens::new(None, None),
+        None,
     );
     let principal = service_principal(Credential::Certificate(pem.clone()))?;
     az.login_service_principal(&az_dir(config.path(), None), &principal)
@@ -766,5 +785,106 @@ async fn a_service_principal_certificate_is_passed_by_path() -> TestResult {
     );
     assert!(!call.args.contains("--password"), "{call:?}");
     assert_eq!(scripted.stdin()?, "", "nothing on stdin");
+    Ok(())
+}
+
+/// A root the OS store holds, longer than one PEM line. Neither DER is
+/// parsed, only copied.
+const OS_ROOT: &[u8] = &[b'r'; 100];
+/// A CA only `caBundleFile` holds.
+const BUNDLE_CA: &[u8] = b"a CA only the bundle holds";
+
+/// The OS store: one root, and a part of the store that could not be read.
+fn os_roots() -> CertificateResult {
+    let mut roots = CertificateResult::default();
+    roots.certs.push(CertificateDer::from(OS_ROOT.to_vec()));
+    roots.errors.push(rustls_native_certs::Error {
+        context: "a part of the store",
+        kind: rustls_native_certs::ErrorKind::Os(Box::new(io::Error::other("unreadable"))),
+    });
+    roots
+}
+
+fn pem(der: &[u8]) -> String {
+    format!(
+        "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+        STANDARD.encode(der)
+    )
+}
+
+/// Calls at once in one sign-in directory all find the whole bundle.
+#[tokio::test]
+async fn az_trusts_the_os_roots_then_the_ca_bundle() -> TestResult {
+    let scripted = ScriptedAz::new()?;
+    scripted.respond("rest.out", &json!({"value": []}).to_string())?;
+    let (temp, config) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let bundle = temp.path().join("bundle.pem");
+    fs::write(&bundle, pem(BUNDLE_CA))?;
+    let network = Network {
+        ca_bundle_file: Some(bundle),
+        proxy: None,
+    };
+    let az = InstalledAz::new(
+        Some(scripted.program()),
+        scripted.env(),
+        scripted_az::killer(),
+        os_roots,
+    )
+    .connect(&network)
+    .await?;
+    let dir = az_dir(config.path(), None);
+
+    let answers: [_; 3] = bounded(async {
+        tokio::join!(
+            Box::pin(az.tenants(&dir)),
+            Box::pin(az.tenants(&dir)),
+            Box::pin(az.tenants(&dir))
+        )
+    })
+    .await?
+    .into();
+    for answer in answers {
+        answer?;
+    }
+
+    let calls = scripted.calls()?;
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    let trusted = config.path().join("ca-bundle.pem");
+    for call in &calls {
+        assert_eq!(Path::new(&call.ca_bundle), trusted, "{call:?}");
+    }
+    let ders = CertificateDer::pem_file_iter(&trusted)?.collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(ders, [OS_ROOT, BUNDLE_CA].map(CertificateDer::from));
+    let pem = fs::read_to_string(&trusted)?;
+    assert!(
+        pem.lines().all(|line| line.len() <= 64),
+        "RFC 7468's line length: {pem}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_ca_bundle_az_cannot_use_is_invalid_params() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let no_certificate = temp.path().join("no-certificate.pem");
+    fs::write(&no_certificate, "not a certificate")?;
+    let installed = InstalledAz::new(None, Vec::new(), Killer::ChildOnly, os_roots);
+    for (file, why) in [
+        (temp.path().join("missing.pem"), "could not be read"),
+        (no_certificate, "holds no PEM certificate"),
+    ] {
+        let network = Network {
+            ca_bundle_file: Some(file.clone()),
+            proxy: None,
+        };
+        let refused = installed.connect(&network).await.err().ok_or("connected")?;
+        assert_eq!(refused.kind(), ErrorKind::InvalidParams, "{refused}");
+        assert!(
+            refused
+                .message()
+                .starts_with(&format!("caBundleFile {} {why}", file.display())),
+            "{refused}"
+        );
+    }
     Ok(())
 }

@@ -8,6 +8,7 @@ use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use runbooks_plugin_protocol::credential::ErrorKind;
@@ -62,6 +63,51 @@ const QUIET: [(&str, &str); 5] = [
 ];
 
 const TENANTS_URL: &str = "https://management.azure.com/tenants?api-version=2022-12-01";
+
+/// `az`'s CA bundle in a sign-in's config directory.
+const CA_BUNDLE: &str = "ca-bundle.pem";
+
+/// Where [`CA_BUNDLE`] is written before it is renamed into place.
+const CA_BUNDLE_PARTIAL: &str = "ca-bundle.pem.partial";
+
+/// The PEM certificates `az` trusts in place of its own.
+#[derive(Clone)]
+struct Trusted {
+    pem: Arc<[u8]>,
+    /// Held by the call writing [`CA_BUNDLE`].
+    writing: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Trusted {
+    /// [`CA_BUNDLE`] in `config`, written there whole by the first call.
+    async fn in_dir(&self, config: &Path) -> Result<PathBuf, PluginError> {
+        let path = config.join(CA_BUNDLE);
+        let _writing = self.writing.lock().await;
+        let exists = tokio::fs::try_exists(&path)
+            .await
+            .map_err(|error| unwritable(&path, &error))?;
+        if !exists {
+            let partial = config.join(CA_BUNDLE_PARTIAL);
+            tokio::fs::write(&partial, &self.pem)
+                .await
+                .map_err(|error| unwritable(&partial, &error))?;
+            tokio::fs::rename(&partial, &path)
+                .await
+                .map_err(|error| unwritable(&path, &error))?;
+        }
+        Ok(path)
+    }
+}
+
+fn unwritable(path: &Path, error: &std::io::Error) -> PluginError {
+    PluginError::new(
+        ErrorKind::Internal,
+        format!(
+            "az's CA bundle {} could not be written: {error}",
+            path.display()
+        ),
+    )
+}
 
 /// The config directory one sign-in's `az` runs with.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -210,6 +256,7 @@ pub struct AzCli {
     killer: Killer,
     /// Where a requested federated token comes from.
     id_tokens: IdTokens,
+    trusted: Option<Trusted>,
 }
 
 /// The environment's names only: its values may hold the person's secrets.
@@ -223,7 +270,7 @@ impl fmt::Debug for AzCli {
             )
             .field("killer", &self.killer)
             .field("id_tokens", &self.id_tokens)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -231,19 +278,25 @@ impl AzCli {
     /// Runs `program` with exactly `env`, plus the sign-in's config
     /// directory and settings that keep `az` quiet. `killer` ends a call's
     /// `az`, and what it started, when the call times out or is dropped.
-    /// `id_tokens` requests a federated token a sign-in asks for.
+    /// `id_tokens` requests a federated token a sign-in asks for. `az`
+    /// trusts the PEM certificates in `ca_bundle` in place of its own.
     #[must_use]
-    pub const fn new(
+    pub fn new(
         program: Option<PathBuf>,
         env: Vec<(OsString, OsString)>,
         killer: Killer,
         id_tokens: IdTokens,
+        ca_bundle: Option<Arc<[u8]>>,
     ) -> Self {
         Self {
             program,
             env,
             killer,
             id_tokens,
+            trusted: ca_bundle.map(|pem| Trusted {
+                pem,
+                writing: Arc::default(),
+            }),
         }
     }
 
@@ -276,6 +329,9 @@ impl AzCli {
             .stderr(Stdio::piped());
         if let Some(extensions) = &dir.extensions {
             child.env("AZURE_EXTENSION_DIR", extensions);
+        }
+        if let Some(trusted) = &self.trusted {
+            child.env("REQUESTS_CA_BUNDLE", trusted.in_dir(&dir.config).await?);
         }
         let mut tree = ProcessTree::spawn(&mut child, self.killer.clone()).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {

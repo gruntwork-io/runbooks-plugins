@@ -273,8 +273,11 @@ impl FakeAz {
 impl Connect for FakeAz {
     type Az = Self;
 
-    fn connect(&self, _network: &Network) -> Result<Self, PluginError> {
-        Ok(self.clone())
+    fn connect(
+        &self,
+        _network: &Network,
+    ) -> impl Future<Output = Result<Self, PluginError>> + Send {
+        future::ready(Ok(self.clone()))
     }
 }
 
