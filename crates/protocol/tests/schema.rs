@@ -554,3 +554,31 @@ fn an_env_values_kind_sets_sensitive_and_file() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn a_typed_target_is_at_most_1024_characters() -> TestResult {
+    round_trip::<credential::Level>(
+        "credential.schema.json#/$defs/level",
+        &json!({"name": "instance", "label": "Instance", "chosen": "beforeSignIn",
+                "typed": {"label": "Other instance…", "placeholder": "gitlab.example.com"}}),
+    )?;
+    let def = "credential.schema.json#/$defs/targetsParams";
+    round_trip::<credential::TargetsParams>(
+        def,
+        &json!({"level": "instance", "typed": "é".repeat(1024)}),
+    )?;
+    let too_long = json!({"level": "instance", "typed": "é".repeat(1025)});
+    assert_refused::<credential::TargetsParams>(def, &too_long)?;
+    let refused = serde_json::from_value::<credential::TargetsParams>(too_long)
+        .err()
+        .ok_or("too long a typed target was accepted")?;
+    assert!(
+        refused.to_string().contains("longer than 1024 characters"),
+        "{refused}"
+    );
+    assert_refused::<credential::Level>(
+        "credential.schema.json#/$defs/level",
+        &json!({"name": "instance", "label": "Instance", "chosen": "beforeSignIn",
+                "typed": {"placeholder": "gitlab.example.com"}}),
+    )
+}

@@ -3,8 +3,10 @@
 //! kind shares; [`credential`] is the credential kind.
 
 mod timestamp;
+mod typed_target;
 
 pub use timestamp::Timestamp;
+pub use typed_target::{TypedTarget, TypedTargetTooLong};
 
 /// The generated types' public fields hold `serde_json::Map` and `Value`.
 /// Re-exported so callers name them at the version these types use.

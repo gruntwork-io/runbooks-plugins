@@ -116,6 +116,7 @@ fn level(name: &str, label: &str) -> Level {
         label: label.to_owned(),
         name: name.to_owned(),
         optional: None,
+        typed: None,
     }
 }
 

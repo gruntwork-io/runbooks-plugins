@@ -86,6 +86,13 @@ fn settings() -> Result<TypeSpaceSettings, serde_json::Error> {
         "crate::Timestamp",
         iter::empty(),
     );
+    // typify's own newtype for a maxLength string fails the workspace's lints.
+    // Every string schema with this shape becomes TypedTarget.
+    settings.with_conversion(
+        serde_json::from_value(json!({ "type": "string", "maxLength": 1024 }))?,
+        "crate::TypedTarget",
+        iter::empty(),
+    );
     Ok(settings)
 }
 
