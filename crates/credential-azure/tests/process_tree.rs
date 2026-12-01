@@ -33,6 +33,7 @@ async fn cancel_login(hanging: &HangingAz) -> TestResult {
         hanging.env(),
         killer(),
         IdTokens::new(None, None),
+        None,
     );
     let dir = AzDir {
         config: config.path().to_owned(),
