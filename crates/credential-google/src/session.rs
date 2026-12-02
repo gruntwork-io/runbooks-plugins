@@ -15,7 +15,7 @@ use crate::api::GoogleApi;
 use crate::credential::{
     Credential, CredentialType, Origin, access_token, api_error, denies_project,
 };
-use crate::gcloud::{CONFIGURATION_VAR, ConfigurationName};
+use crate::gcloud::{ADC_LOGIN, CONFIGURATION_VAR, ConfigurationName};
 
 /// The one target level: the project commands operate on.
 pub(crate) const PROJECT: &str = "project";
@@ -124,7 +124,15 @@ pub(crate) struct Candidate {
     pub(crate) project: Option<String>,
     pub(crate) region: Option<String>,
     pub(crate) zone: Option<String>,
-    pub(crate) configuration: Option<ConfigurationName>,
+    pub(crate) configuration: Option<ChosenConfiguration>,
+}
+
+/// The gcloud configuration a candidate came with.
+#[derive(Clone, Debug)]
+pub(crate) struct ChosenConfiguration {
+    pub(crate) name: ConfigurationName,
+    /// Its `core/account`, when its file was read.
+    pub(crate) account: Option<String>,
 }
 
 /// A proven credential: what `env` hands a run and what `identity` shows.
@@ -151,13 +159,15 @@ pub(crate) struct Prover<'a, A> {
 
 impl<A: GoogleApi> Prover<'_, A> {
     /// Mints a token for `candidate` and asks Google who it is, then checks
-    /// the required scopes and that a pinned project is readable.
+    /// its gcloud configuration's account, the required scopes and that a
+    /// pinned project is readable.
     ///
     /// # Errors
     ///
-    /// The credential's failure as an error kind; `requirementNotMet` with the
-    /// missing scopes; `pinMismatch` if Google says the identity can't see the
-    /// pinned project.
+    /// The credential's failure as an error kind; `notSignedIn` for a user
+    /// whose configuration was set up for another account;
+    /// `requirementNotMet` with the missing scopes; `pinMismatch` if Google
+    /// says the identity can't see the pinned project.
     pub(crate) async fn prove(
         &self,
         candidate: Candidate,
@@ -172,6 +182,9 @@ impl<A: GoogleApi> Prover<'_, A> {
             .await
             .map_err(|error| api_error(&error, origin))?;
         let credential_type = credential.credential_type();
+        if credential_type == CredentialType::AuthorizedUser {
+            same_account(candidate.configuration.as_ref(), info.email.as_deref())?;
+        }
         let principal = info
             .email
             .or_else(|| credential.own_email())
@@ -224,7 +237,7 @@ impl<A: GoogleApi> Prover<'_, A> {
             expires_at,
             region: candidate.region,
             zone: candidate.zone,
-            configuration: candidate.configuration,
+            configuration: candidate.configuration.map(|chosen| chosen.name),
         })
     }
 
@@ -264,6 +277,27 @@ impl<A: GoogleApi> Prover<'_, A> {
                 id,
             }),
         }
+    }
+}
+
+/// A user login and its gcloud configuration must be one account. Unknown
+/// on either side, they aren't compared.
+fn same_account(
+    configuration: Option<&ChosenConfiguration>,
+    email: Option<&str>,
+) -> Result<(), PluginError> {
+    let (Some(configuration), Some(email)) = (configuration, email) else {
+        return Ok(());
+    };
+    match &configuration.account {
+        Some(account) if account.to_lowercase() != email.to_lowercase() => Err(PluginError::new(
+            ErrorKind::NotSignedIn,
+            format!(
+                "gcloud configuration {} is set up for {account:?}, but the Application Default Credentials sign in as {email:?}. Choose a configuration set up for {email:?}, or sign in as {account:?} with: {ADC_LOGIN}",
+                configuration.name.as_str()
+            ),
+        )),
+        Some(_) | None => Ok(()),
     }
 }
 

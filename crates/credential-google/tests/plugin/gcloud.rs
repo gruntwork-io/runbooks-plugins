@@ -1,8 +1,8 @@
 use serde_json::{Value, json};
 
 use crate::support::{
-    App, BARE_TOKEN, TestResult, USER_ADC, USER_EMAIL, at, detect, env_value, gcloud_root, google,
-    sign_in,
+    App, BARE_TOKEN, SA_EMAIL, TestResult, USER_ADC, USER_EMAIL, at, detect, env_value,
+    gcloud_root, google, rsa_key, sa_key, sign_in,
 };
 
 #[tokio::test]
@@ -278,6 +278,54 @@ async fn the_gcloud_method_signs_in_with_the_active_or_a_named_configuration() -
         message.contains("lower case") && !message.contains("Prod"),
         "{message}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_configuration_set_up_for_another_user_is_refused() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let root = gcloud_root(dir.path(), Some(USER_ADC))?;
+    let configurations = std::path::Path::new(&root).join("configurations");
+    std::fs::write(
+        configurations.join("config_other"),
+        "[core]\naccount = ana@example.org\nproject = sandbox-1234\n",
+    )?;
+    std::fs::write(
+        configurations.join("config_cased"),
+        "[core]\naccount = Someone@Example.com\n",
+    )?;
+    let env = [
+        ("CLOUDSDK_CONFIG", root.as_str()),
+        ("CLOUDSDK_ACTIVE_CONFIG_NAME", "other"),
+    ];
+    let mut app = App::start(&env, &google())?;
+    app.configure(&dir.path().join("state")).await?;
+
+    let refused = |error: &Value| {
+        let message = at(error, "/message");
+        let message = message.as_str().unwrap_or_default();
+        assert!(
+            message.contains("ana@example.org") && message.contains(USER_EMAIL),
+            "{error}"
+        );
+    };
+    let named = sign_in("gcloud", &json!({"configuration": "other"}));
+    refused(&app.error("signIn", named, "notSignedIn").await?);
+    let gcloud = detect(&json!([{"kind": "named", "name": "gcloud"}]));
+    refused(&app.error("detect", gcloud, "notSignedIn").await?);
+
+    let cased = sign_in("gcloud", &json!({"configuration": "cased"}));
+    let identity = app.ok("signIn", "signInResult", cased).await?;
+    assert_eq!(at(&identity, "/principal"), USER_EMAIL);
+
+    // A service account is never the user a configuration was set up for.
+    std::fs::write(
+        std::path::Path::new(&root).join("application_default_credentials.json"),
+        sa_key(&rsa_key()?),
+    )?;
+    let named = sign_in("gcloud", &json!({"configuration": "other"}));
+    let identity = app.ok("signIn", "signInResult", named).await?;
+    assert_eq!(at(&identity, "/principal"), SA_EMAIL);
     Ok(())
 }
 

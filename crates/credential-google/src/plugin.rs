@@ -24,7 +24,9 @@ use crate::credential::{
 use crate::files::{self, CREDENTIALS_FILE, ReadError};
 use crate::gcloud::{ADC_LOGIN, Configuration, ConfigurationName, Root};
 use crate::oauth::{self, ClientFields, DEFAULT_SCOPES};
-use crate::session::{self, Candidate, Constraints, PROJECT, Prover, Session, invalid_params};
+use crate::session::{
+    self, Candidate, ChosenConfiguration, Constraints, PROJECT, Prover, Session, invalid_params,
+};
 use crate::settings::Settings;
 use crate::sources::{self, FoundVars, Prefix, VarCredential};
 
@@ -480,7 +482,10 @@ fn gcloud_candidate(document: Document, configuration: Option<Configuration>) ->
         candidate.project = configuration.project;
         candidate.region = configuration.region;
         candidate.zone = configuration.zone;
-        candidate.configuration = Some(configuration.name);
+        candidate.configuration = Some(ChosenConfiguration {
+            name: configuration.name,
+            account: configuration.account,
+        });
     }
     candidate
 }
@@ -503,7 +508,10 @@ async fn candidate_from_vars(found: FoundVars, source: &str) -> Result<Candidate
         project: found.project,
         region: found.region,
         zone: found.zone,
-        configuration: found.configuration,
+        configuration: found.configuration.map(|name| ChosenConfiguration {
+            name,
+            account: None,
+        }),
     })
 }
 
