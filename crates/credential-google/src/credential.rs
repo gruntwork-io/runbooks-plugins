@@ -191,6 +191,8 @@ pub(crate) enum DocumentError {
     NotObject,
     #[error("has an object holding two keys that differ only in case")]
     KeysDifferOnlyInCase,
+    #[error("has an object key that isn't ASCII")]
+    NonAsciiKey,
     #[error("has a {0} that isn't an https URL on googleapis.com or accounts.google.com")]
     NotGoogleHost(&'static str),
     #[error(
@@ -258,7 +260,7 @@ pub(crate) fn parse_document(text: String) -> Result<Document, DocumentError> {
 fn parse(text: String, accepted: Accepted) -> Result<Document, DocumentError> {
     // serde's message can quote the text, so only the kind of failure is kept.
     let value: Value = serde_json::from_str(&text).map_err(|_syntax| DocumentError::NotJson)?;
-    distinct_keys(&value)?;
+    unambiguous_keys(&value)?;
     let Value::Object(fields) = value else {
         return Err(DocumentError::NotObject);
     };
@@ -289,12 +291,16 @@ fn parse(text: String, accepted: Accepted) -> Result<Document, DocumentError> {
     })
 }
 
-/// No object under `value` holds two keys equal ignoring ASCII case.
-fn distinct_keys(value: &Value) -> Result<(), DocumentError> {
+/// Every object key under `value` is ASCII, and no object holds two keys
+/// equal ignoring case.
+fn unambiguous_keys(value: &Value) -> Result<(), DocumentError> {
     let mut pending = vec![value];
     while let Some(value) = pending.pop() {
         match value {
             Value::Object(fields) => {
+                if !fields.keys().all(|key| key.is_ascii()) {
+                    return Err(DocumentError::NonAsciiKey);
+                }
                 let mut seen = HashSet::new();
                 if !fields
                     .keys()
@@ -565,6 +571,8 @@ mod tests {
         DocumentError, DocumentKind, Origin, ServiceAccountKey, api_error, denies_project,
         parse_document,
     };
+    use serde_json::json;
+
     use crate::api::ApiError;
 
     #[test]
@@ -580,7 +588,8 @@ mod tests {
     }
 
     #[test]
-    fn keys_differing_only_in_case_are_refused_and_a_repeated_key_reads_its_last() {
+    fn a_key_that_isnt_ascii_or_differs_only_in_case_is_refused_and_a_repeated_key_reads_its_last()
+    -> Result<(), Box<dyn std::error::Error>> {
         for document in [
             r#"{"type":"impersonated_service_account","service_account_impersonation_url":"u","SERVICE_ACCOUNT_IMPERSONATION_URL":"v"}"#,
             r#"{"type":"impersonated_service_account","source_credentials":{"token_uri":"a","Token_Uri":"b"}}"#,
@@ -592,9 +601,25 @@ mod tests {
                 "{document}: {error:?}"
             );
         }
+        let long_s = char::from_u32(0x17F).ok_or("U+017F")?.to_string();
+        let kelvin = char::from_u32(0x212A).ok_or("U+212A")?.to_string();
+        let url = "service_account_impersonation_url";
+        for document in [
+            json!({"type": "impersonated_service_account", url: "u",
+                url.replacen('s', &long_s, 1): "v"}),
+            json!({"type": "service_account", "client_email": "a@b", "private_key": "k",
+                "private_key".replacen('k', &kelvin, 1): "x"}),
+        ] {
+            let error = parse_document(document.to_string()).err();
+            assert!(
+                matches!(error, Some(DocumentError::NonAsciiKey)),
+                "{document}: {error:?}"
+            );
+        }
         let repeated = r#"{"type":"authorized_user","type":"service_account","client_email":"a@b","private_key":"k"}"#;
         let key = parse_document(repeated.to_owned()).map(|document| document.kind);
         assert!(matches!(key, Ok(DocumentKind::ServiceAccount(_))));
+        Ok(())
     }
 
     #[test]

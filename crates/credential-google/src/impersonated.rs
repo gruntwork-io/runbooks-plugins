@@ -265,6 +265,7 @@ mod tests {
         for field in ["token_uri", "auth_uri"] {
             for url in [
                 "https://oauth2.googleapis.com/token",
+                "https://googleapis.com/token",
                 "https://accounts.google.com/o/oauth2/token",
                 "https://accounts.google.com/o/oauth2/auth",
             ] {
@@ -272,6 +273,10 @@ mod tests {
             }
             for url in [
                 "http://oauth2.googleapis.com/token",
+                "https://user:pw@oauth2.googleapis.com/token",
+                "https://user@oauth2.googleapis.com/token",
+                "https://:pw@oauth2.googleapis.com/token",
+                "https://evilgoogleapis.com/token",
                 "https://oauth2.googleapis.com@evil.example/token",
                 "https://evil.example/token",
                 "https://googleapis.com.evil.example/token",
