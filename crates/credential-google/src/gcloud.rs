@@ -96,12 +96,14 @@ impl Root {
         }
     }
 
-    /// The names of the configurations that exist, sorted, for an error.
+    /// The names of the configurations that exist and could be named, sorted,
+    /// for an error.
     pub(crate) async fn configuration_names(&self) -> Vec<String> {
         let mut names: Vec<String> = files::list_dir(&self.configurations(), MAX_LISTED)
             .await
             .into_iter()
             .filter_map(|file| file.strip_prefix("config_").map(str::to_owned))
+            .filter(|name| ConfigurationName::parse(name.clone()).is_ok())
             .collect();
         names.sort_unstable();
         names

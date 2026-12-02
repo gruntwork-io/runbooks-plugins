@@ -1,9 +1,80 @@
 use serde_json::{Value, json};
 
 use crate::support::{
-    App, BARE_TOKEN, SA_EMAIL, TestResult, USER_ADC, USER_EMAIL, at, detect, env_value,
-    gcloud_root, google, rsa_key, sa_key, sign_in,
+    App, BARE_TOKEN, CLOUD_PLATFORM, Google, Grant, NOW, SA_EMAIL, TestResult, USER_ACCESS_TOKEN,
+    USER_ADC, USER_EMAIL, USER_REFRESH_TOKEN, at, detect, env_value, gcloud_root, google, rsa_key,
+    sa_key, sign_in,
 };
+
+/// A Google whose user login's token carries `email`.
+fn user_with_email(email: Option<&'static str>) -> Google {
+    let google = google();
+    google.grant(
+        USER_REFRESH_TOKEN,
+        Ok(Grant {
+            access_token: USER_ACCESS_TOKEN,
+            email,
+            scopes: &[CLOUD_PLATFORM],
+            expires_at: Some(NOW + 3600),
+        }),
+    );
+    google
+}
+
+/// A gcloud root under `dir` with the user login as its ADC, and
+/// configuration `other` set up for `account`.
+fn root_for(dir: &std::path::Path, account: &str) -> TestResult<String> {
+    let root = gcloud_root(dir, Some(USER_ADC))?;
+    std::fs::write(
+        std::path::Path::new(&root).join("configurations/config_other"),
+        format!("[core]\naccount = {account}\n"),
+    )?;
+    Ok(root)
+}
+
+/// Accounts are compared only when both are known, and without case.
+#[tokio::test]
+async fn a_login_is_compared_with_its_configuration_only_by_a_known_email() -> TestResult {
+    let other = sign_in("gcloud", &json!({"configuration": "other"}));
+    for (account, email, principal) in [
+        ("ana@example.org", None, "1234567890"),
+        (
+            "someone@example.com",
+            Some("SOMEONE@Example.com"),
+            "SOMEONE@Example.com",
+        ),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let root = root_for(dir.path(), account)?;
+        let mut app = App::start(&[("CLOUDSDK_CONFIG", &root)], &user_with_email(email))?;
+        app.configure(&dir.path().join("state")).await?;
+        let identity = app.ok("signIn", "signInResult", other.clone()).await?;
+        assert_eq!(at(&identity, "/principal"), principal);
+    }
+    Ok(())
+}
+
+/// The refusal shows each account escaped and cut short, however long or
+/// strange, so it stays a `notSignedIn` answer.
+#[tokio::test]
+async fn a_refusal_shows_each_account_escaped_and_bounded() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let account = format!("\"\u{1b}]0;{}", "x".repeat(60_000));
+    let root = root_for(dir.path(), &account)?;
+    let email = format!("{}@example.org", "\u{1b}".repeat(300_000)).leak();
+    let mut app = App::start(&[("CLOUDSDK_CONFIG", &root)], &user_with_email(Some(email)))?;
+    app.configure(&dir.path().join("state")).await?;
+
+    let other = sign_in("gcloud", &json!({"configuration": "other"}));
+    let error = app.error("signIn", other, "notSignedIn").await?;
+    let message = at(&error, "/message");
+    let message = message.as_str().unwrap_or_default();
+    assert!(message.len() < 4096, "{}", message.len());
+    assert!(!message.chars().any(char::is_control), "{message:?}");
+    assert!(message.contains(r#""\"\u{1b}]0;xxx"#), "{message}");
+    assert!(message.contains(r#""\u{1b}\u{1b}"#), "{message}");
+    Ok(())
+}
 
 #[tokio::test]
 async fn configure_offers_the_gcloud_method_and_named_sources() -> TestResult {
@@ -318,6 +389,19 @@ async fn a_configuration_set_up_for_another_user_is_refused() -> TestResult {
     let identity = app.ok("signIn", "signInResult", cased).await?;
     assert_eq!(at(&identity, "/principal"), USER_EMAIL);
 
+    // A configuration the field names must exist. The list names only what
+    // a configuration can be named.
+    #[cfg(unix)]
+    std::fs::write(configurations.join("config_bad\u{1b}\nname"), "")?;
+    let absent = sign_in("gcloud", &json!({"configuration": "absent"}));
+    let error = app.error("signIn", absent, "invalidParams").await?;
+    let message = at(&error, "/message");
+    let message = message.as_str().unwrap_or_default();
+    assert!(
+        message.ends_with("its configurations are cased, default, dev, other"),
+        "{message:?}"
+    );
+
     // A service account is never the user a configuration was set up for.
     std::fs::write(
         std::path::Path::new(&root).join("application_default_credentials.json"),
@@ -354,6 +438,9 @@ async fn with_no_configuration_the_gcloud_method_signs_in_with_adc_alone() -> Te
     );
     let values = app.ok("env", "envResult", json!({})).await?;
     assert!(env_value(&values, "CLOUDSDK_ACTIVE_CONFIG_NAME").is_none());
+    let gcloud = detect(&json!([{"kind": "named", "name": "gcloud"}]));
+    let found = app.ok("detect", "detectResult", gcloud.clone()).await?;
+    assert_eq!(at(&found, "/found"), false);
 
     // gcloud's own fallback, `default`, is used once it exists.
     let configurations = root.join("configurations");
@@ -371,6 +458,8 @@ async fn with_no_configuration_the_gcloud_method_signs_in_with_adc_alone() -> Te
         env_value(&values, "CLOUDSDK_ACTIVE_CONFIG_NAME").map(|value| value.0),
         Some("default")
     );
+    let found = app.ok("detect", "detectResult", gcloud).await?;
+    assert_eq!(at(&found, "/identity/targets/project/id"), "sandbox-1234");
     Ok(())
 }
 

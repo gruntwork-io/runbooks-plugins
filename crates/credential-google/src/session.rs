@@ -290,15 +290,29 @@ fn same_account(
         return Ok(());
     };
     match &configuration.account {
-        Some(account) if account.to_lowercase() != email.to_lowercase() => Err(PluginError::new(
-            ErrorKind::NotSignedIn,
-            format!(
-                "gcloud configuration {} is set up for {account:?}, but the Application Default Credentials sign in as {email:?}. Choose a configuration set up for {email:?}, or sign in as {account:?} with: {ADC_LOGIN}",
-                configuration.name.as_str()
-            ),
-        )),
+        Some(account) if account.to_lowercase() != email.to_lowercase() => {
+            let (account, email) = (quoted(account), quoted(email));
+            Err(PluginError::new(
+                ErrorKind::NotSignedIn,
+                format!(
+                    "gcloud configuration {} is set up for {account}, but the Application Default Credentials sign in as {email}. Choose a configuration set up for {email}, or sign in as {account} with: {ADC_LOGIN}",
+                    configuration.name.as_str()
+                ),
+            ))
+        }
         Some(_) | None => Ok(()),
     }
+}
+
+/// The most characters a message shows of a value it quotes.
+const MAX_QUOTED_CHARS: usize = 256;
+
+/// `text` quoted and escaped as `{:?}` shows it, cut to [`MAX_QUOTED_CHARS`].
+fn quoted(text: &str) -> String {
+    let mut chars = text.escape_debug();
+    let head: String = chars.by_ref().take(MAX_QUOTED_CHARS).collect();
+    let cut = if chars.next().is_some() { "…" } else { "" };
+    format!("\"{head}{cut}\"")
 }
 
 fn scopes_not_met(missing: &[String], required: &[String]) -> PluginError {
