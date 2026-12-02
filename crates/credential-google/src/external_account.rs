@@ -9,15 +9,13 @@ use serde_json::{Map, Value};
 
 use crate::Secret;
 use crate::api::{
-    ApiError, FetchError, GoogleApi, MAX_SUBJECT_TOKEN_BYTES, SERVICE_ACCOUNTS_URL, STS_URL,
-    SubjectRequest, SubjectRequestError, TokenExchange,
+    ApiError, FetchError, GoogleApi, IMPERSONATION_URL, MAX_SUBJECT_TOKEN_BYTES, STS_URL,
+    SubjectRequest, SubjectRequestError, TokenExchange, impersonated_account,
 };
 use crate::credential::{CLOUD_PLATFORM_SCOPE, DocumentError, Origin, api_error, required, string};
 use crate::files::{self, ReadError};
 const TOKEN_INFO_URL: &str = "https://sts.googleapis.com/v1/introspect";
 const UNIVERSE_DOMAIN: &str = "googleapis.com";
-const GENERATE_ACCESS_TOKEN: &str = ":generateAccessToken";
-const IMPERSONATION_URL: &str = "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/ACCOUNT:generateAccessToken";
 /// The keys that mark AIP-4117's other sources, in the order it tells them
 /// apart: an AWS source can hold `url` too.
 const OTHER_SOURCES: [&str; 2] = ["environment_id", "executable"];
@@ -118,14 +116,7 @@ fn absent_or(
 fn service_account(fields: &Map<String, Value>) -> Result<String, DocumentError> {
     let url = string(fields, "service_account_impersonation_url")
         .ok_or(DocumentError::NoImpersonation)?;
-    url.strip_prefix(SERVICE_ACCOUNTS_URL)
-        .and_then(|rest| rest.strip_suffix(GENERATE_ACCESS_TOKEN))
-        .filter(|account| {
-            !account.is_empty()
-                && account
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"@._-".contains(&byte))
-        })
+    impersonated_account(&url)
         .map(str::to_owned)
         .ok_or(DocumentError::NotGoogle(
             "service_account_impersonation_url",

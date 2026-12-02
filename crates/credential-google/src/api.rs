@@ -27,6 +27,23 @@ pub(crate) const STS_URL: &str = "https://sts.googleapis.com/v1/token";
 /// The service accounts a federated token impersonates are under here.
 pub(crate) const SERVICE_ACCOUNTS_URL: &str =
     "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/";
+const GENERATE_ACCESS_TOKEN: &str = ":generateAccessToken";
+/// The only `service_account_impersonation_url` a document may name, with
+/// its account as `ACCOUNT`.
+pub(crate) const IMPERSONATION_URL: &str = "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/ACCOUNT:generateAccessToken";
+
+/// The account `url` names, if it is the `generateAccessToken` that
+/// [`GoogleApi::impersonate`] calls.
+pub(crate) fn impersonated_account(url: &str) -> Option<&str> {
+    url.strip_prefix(SERVICE_ACCOUNTS_URL)
+        .and_then(|rest| rest.strip_suffix(GENERATE_ACCESS_TOKEN))
+        .filter(|account| {
+            !account.is_empty()
+                && account
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"@._-".contains(&byte))
+        })
+}
 const PROJECTS_URL: &str = "https://cloudresourcemanager.googleapis.com/v3/projects";
 
 /// Each call's whole deadline, from connecting to the end of the body.

@@ -34,18 +34,69 @@ pub(crate) struct Document {
 
 #[derive(Clone, Debug)]
 pub(crate) enum DocumentKind {
-    ServiceAccount {
-        client_email: String,
-        private_key: Secret,
-        project_id: Option<String>,
-    },
-    AuthorizedUser {
-        client_id: String,
-        client_secret: Secret,
-        refresh_token: Secret,
-        quota_project_id: Option<String>,
-    },
+    ServiceAccount(ServiceAccountKey),
+    AuthorizedUser(UserLogin),
     ExternalAccount(ExternalAccount),
+}
+
+/// A `service_account` document.
+#[derive(Clone, Debug)]
+pub(crate) struct ServiceAccountKey {
+    client_email: String,
+    private_key: Secret,
+    project_id: Option<String>,
+}
+
+impl ServiceAccountKey {
+    fn parse(fields: &Map<String, Value>) -> Result<Self, DocumentError> {
+        Ok(Self {
+            client_email: required(fields, "client_email")?,
+            private_key: Secret::new(required(fields, "private_key")?),
+            project_id: string(fields, "project_id"),
+        })
+    }
+
+    /// A signed assertion for a cloud-platform token.
+    fn token_request(&self, now_unix: i64) -> Result<TokenRequest, PluginError> {
+        let claims = JwtClaims {
+            issuer: self.client_email.clone(),
+            scope: CLOUD_PLATFORM_SCOPE.to_owned(),
+            audience: TOKEN_URL.to_owned(),
+            issued_at: now_unix,
+            expires_at: now_unix + ASSERTION_SECONDS,
+        };
+        let assertion =
+            crypto::sign_jwt(&claims, &self.private_key).map_err(|error| crypto_error(&error))?;
+        Ok(TokenRequest::JwtBearer { assertion })
+    }
+}
+
+/// An `authorized_user` document: a user's refresh token for an OAuth client.
+#[derive(Clone, Debug)]
+pub(crate) struct UserLogin {
+    client_id: String,
+    client_secret: Secret,
+    refresh_token: Secret,
+    quota_project_id: Option<String>,
+}
+
+impl UserLogin {
+    fn parse(fields: &Map<String, Value>) -> Result<Self, DocumentError> {
+        Ok(Self {
+            client_id: required(fields, "client_id")?,
+            client_secret: Secret::new(required(fields, "client_secret")?),
+            refresh_token: Secret::new(required(fields, "refresh_token")?),
+            quota_project_id: string(fields, "quota_project_id"),
+        })
+    }
+
+    fn token_request(&self) -> TokenRequest {
+        TokenRequest::Refresh {
+            client_id: self.client_id.clone(),
+            client_secret: self.client_secret.clone(),
+            refresh_token: self.refresh_token.clone(),
+        }
+    }
 }
 
 /// How the credential was obtained, as `GOOGLE_AUTH_TYPE` names it.
@@ -82,8 +133,8 @@ impl Credential {
         match self {
             Self::AccessToken(_) => CredentialType::AccessToken,
             Self::Document(document) => match document.kind {
-                DocumentKind::ServiceAccount { .. } => CredentialType::ServiceAccount,
-                DocumentKind::AuthorizedUser { .. } => CredentialType::AuthorizedUser,
+                DocumentKind::ServiceAccount(_) => CredentialType::ServiceAccount,
+                DocumentKind::AuthorizedUser(_) => CredentialType::AuthorizedUser,
                 DocumentKind::ExternalAccount(_) => CredentialType::ExternalAccount,
             },
         }
@@ -94,10 +145,8 @@ impl Credential {
         match self {
             Self::AccessToken(_) => None,
             Self::Document(document) => match &document.kind {
-                DocumentKind::ServiceAccount { project_id, .. } => project_id.clone(),
-                DocumentKind::AuthorizedUser {
-                    quota_project_id, ..
-                } => quota_project_id.clone(),
+                DocumentKind::ServiceAccount(key) => key.project_id.clone(),
+                DocumentKind::AuthorizedUser(login) => login.quota_project_id.clone(),
                 DocumentKind::ExternalAccount(_) => None,
             },
         }
@@ -107,9 +156,9 @@ impl Credential {
     pub(crate) fn own_email(&self) -> Option<String> {
         match self {
             Self::Document(Document {
-                kind: DocumentKind::ServiceAccount { client_email, .. },
+                kind: DocumentKind::ServiceAccount(key),
                 ..
-            }) => Some(client_email.clone()),
+            }) => Some(key.client_email.clone()),
             Self::Document(Document {
                 kind: DocumentKind::ExternalAccount(account),
                 ..
@@ -190,17 +239,12 @@ fn parse(text: String, accepted: Accepted) -> Result<Document, DocumentError> {
     };
     let kind = match (string(&fields, "type").as_deref(), accepted) {
         (None, _) => return Err(DocumentError::NoType),
-        (Some("service_account"), _) => DocumentKind::ServiceAccount {
-            client_email: required(&fields, "client_email")?,
-            private_key: Secret::new(required(&fields, "private_key")?),
-            project_id: string(&fields, "project_id"),
-        },
-        (Some("authorized_user"), Accepted::AnyDocument) => DocumentKind::AuthorizedUser {
-            client_id: required(&fields, "client_id")?,
-            client_secret: Secret::new(required(&fields, "client_secret")?),
-            refresh_token: Secret::new(required(&fields, "refresh_token")?),
-            quota_project_id: string(&fields, "quota_project_id"),
-        },
+        (Some("service_account"), _) => {
+            DocumentKind::ServiceAccount(ServiceAccountKey::parse(&fields)?)
+        }
+        (Some("authorized_user"), Accepted::AnyDocument) => {
+            DocumentKind::AuthorizedUser(UserLogin::parse(&fields)?)
+        }
         (Some("external_account"), Accepted::AnyDocument) => {
             DocumentKind::ExternalAccount(external_account::parse(&fields)?)
         }
@@ -279,32 +323,8 @@ pub(crate) async fn access_token<A: GoogleApi>(
     let request = match credential {
         Credential::AccessToken(token) => return Ok(token.clone()),
         Credential::Document(document) => match &document.kind {
-            DocumentKind::ServiceAccount {
-                client_email,
-                private_key,
-                ..
-            } => {
-                let claims = JwtClaims {
-                    issuer: client_email.clone(),
-                    scope: CLOUD_PLATFORM_SCOPE.to_owned(),
-                    audience: TOKEN_URL.to_owned(),
-                    issued_at: now_unix,
-                    expires_at: now_unix + ASSERTION_SECONDS,
-                };
-                let assertion =
-                    crypto::sign_jwt(&claims, private_key).map_err(|error| crypto_error(&error))?;
-                TokenRequest::JwtBearer { assertion }
-            }
-            DocumentKind::AuthorizedUser {
-                client_id,
-                client_secret,
-                refresh_token,
-                ..
-            } => TokenRequest::Refresh {
-                client_id: client_id.clone(),
-                client_secret: client_secret.clone(),
-                refresh_token: refresh_token.clone(),
-            },
+            DocumentKind::ServiceAccount(key) => key.token_request(now_unix)?,
+            DocumentKind::AuthorizedUser(login) => login.token_request(),
             DocumentKind::ExternalAccount(account) => {
                 return external_account::access_token(api, account).await;
             }
@@ -451,7 +471,10 @@ pub(crate) fn denies_project(error: &ApiError) -> bool {
 mod tests {
     use runbooks_plugin_protocol::credential::ErrorKind;
 
-    use super::{DocumentError, DocumentKind, Origin, api_error, denies_project, parse_document};
+    use super::{
+        DocumentError, DocumentKind, Origin, ServiceAccountKey, api_error, denies_project,
+        parse_document,
+    };
     use crate::api::ApiError;
 
     #[test]
@@ -475,7 +498,7 @@ mod tests {
         );
         assert!(matches!(
             key.map(|document| document.kind),
-            Ok(DocumentKind::ServiceAccount { project_id: Some(ref id), .. }) if id == "p"
+            Ok(DocumentKind::ServiceAccount(ServiceAccountKey { project_id: Some(ref id), .. })) if id == "p"
         ));
     }
 
