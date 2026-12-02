@@ -199,6 +199,55 @@ async fn a_credential_that_fails_is_skipped_for_the_next_source() -> TestResult 
     Ok(())
 }
 
+/// The refusal's message when a user login lacks `scopes`.
+async fn missing_scopes_message(scopes: &[&str]) -> TestResult<String> {
+    let dir = tempfile::tempdir()?;
+    let mut app = App::start(&[("GOOGLE_CREDENTIALS", USER_ADC)], &google())?;
+    app.configure(dir.path()).await?;
+    let params = json!({
+        "sources": [{"kind": "env"}],
+        "pins": {},
+        "requirements": [{"kind": "scopes", "scopes": scopes}],
+    });
+    let error = app.error("detect", params, "requirementNotMet").await?;
+    Ok(at(&error, "/message")
+        .as_str()
+        .ok_or("no message")?
+        .to_owned())
+}
+
+/// A scope is named on one line of printable ASCII, whatever it holds.
+#[tokio::test]
+async fn a_missing_scope_is_named_escaped() -> TestResult {
+    let message = missing_scopes_message(&["\u{1b}[2J", "a\u{202e}b", "\u{e9}", "a'b"]).await?;
+    assert!(
+        message.ends_with(r"scopes: \u{1b}[2J, a\u{202e}b, \u{e9}, a\'b."),
+        "{message:?}"
+    );
+    assert!(
+        message
+            .bytes()
+            .all(|byte| byte == b' ' || byte.is_ascii_graphic()),
+        "{message:?}"
+    );
+    Ok(())
+}
+
+/// However many scopes a block requires, and however long, the refusal still
+/// fits in an answer.
+#[tokio::test]
+async fn a_refusal_for_a_megabyte_of_scopes_names_some_and_counts_the_rest() -> TestResult {
+    let long = "a".repeat(300);
+    let scopes: Vec<String> = (0..2800)
+        .map(|index| format!("https://example.com/{index}/{long}"))
+        .collect();
+    let scopes: Vec<&str> = scopes.iter().map(String::as_str).collect();
+    let message = missing_scopes_message(&scopes).await?;
+    assert!(message.len() < 16 * 1024, "{}", message.len());
+    assert!(message.ends_with("…, and 2780 more."), "{message}");
+    Ok(())
+}
+
 /// A user credential missing a required scope is passed over for the next
 /// source. With none found, it is the answer over a refusal, naming the
 /// scope.
@@ -235,6 +284,12 @@ async fn a_user_credential_missing_a_required_scope_is_passed_over() -> TestResu
         json!([{"kind": "scopes", "scopes": [admin]}])
     );
     crate::support::assert_valid("requirementNotMetData", &at(&error, "/data"))?;
+    // The message names what's missing and stops there: the block shows how
+    // to sign in.
+    let message = at(&error, "/message");
+    let message = message.as_str().unwrap_or_default();
+    let names = format!("missing required OAuth scopes: {admin}.");
+    assert!(message.ends_with(&names), "{message}");
 
     // A service account is exempt: its tokens are cloud-platform only.
     let params = json!({
