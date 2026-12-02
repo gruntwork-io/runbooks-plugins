@@ -291,7 +291,8 @@ impl<A: GoogleApi> GooglePlugin<A> {
     }
 
     /// gcloud's configuration, the active one unless the field names one, with
-    /// the Application Default Credentials every configuration shares.
+    /// the Application Default Credentials every configuration shares. With
+    /// no configuration, the Application Default Credentials alone.
     async fn sign_in_gcloud(
         &self,
         fields: HashMap<String, String>,
@@ -305,37 +306,27 @@ impl<A: GoogleApi> GooglePlugin<A> {
                 "There is no gcloud configuration directory: CLOUDSDK_CONFIG is set to nothing, or no home directory is set. Run: gcloud init",
             )
         })?;
-        let name = match &requested {
-            Some(name) => ConfigurationName::parse(name.clone()).map_err(|_name| {
-                invalid_params(format!(
-                    "The configuration field must be {CONFIGURATION_NAME_RULE}."
-                ))
-            })?,
-            None => active_configuration_name(&root, &self.host.env).await?,
+        let named = match requested {
+            Some(name) => Some((
+                ConfigurationName::parse(name).map_err(|_name| {
+                    invalid_params(format!(
+                        "The configuration field must be {CONFIGURATION_NAME_RULE}."
+                    ))
+                })?,
+                NamedBy::Field,
+            )),
+            None => active_configuration_name(&root, &self.host.env)
+                .await?
+                .map(|name| (name, NamedBy::Active)),
         };
-        let Some(configuration) = read_configuration(&root, &name).await? else {
-            let names = root.configuration_names().await;
-            let listed = if names.is_empty() {
-                format!(
-                    "there are none in {}. Run: gcloud init",
-                    root.path().display()
-                )
-            } else {
-                format!("its configurations are {}", names.join(", "))
-            };
-            return Err(match requested {
-                Some(_) => invalid_params(format!(
-                    "gcloud has no configuration {}; {listed}",
-                    name.as_str()
-                )),
-                None => PluginError::new(
-                    ErrorKind::NotSignedIn,
-                    format!(
-                        "gcloud's active configuration {} doesn't exist; {listed}",
-                        name.as_str()
-                    ),
-                ),
-            });
+        let configuration = match named {
+            Some((name, named_by)) => {
+                let Some(configuration) = read_configuration(&root, &name).await? else {
+                    return Err(missing_configuration(&root, &name, named_by).await);
+                };
+                Some(configuration)
+            }
+            None => read_configuration(&root, &ConfigurationName::gcloud_default()).await?,
         };
         let document = root.adc().await?.ok_or_else(|| {
             PluginError::new(
@@ -395,27 +386,72 @@ impl<A: GoogleApi> GooglePlugin<A> {
         let Some(root) = Root::resolve(&self.host.env) else {
             return Ok(None);
         };
-        let name = active_configuration_name(&root, &self.host.env).await?;
+        let name = active_configuration_name(&root, &self.host.env)
+            .await?
+            .unwrap_or_else(ConfigurationName::gcloud_default);
         let Some(configuration) = read_configuration(&root, &name).await? else {
             return Ok(None);
         };
         Ok(root
             .adc()
             .await?
-            .map(|document| gcloud_candidate(document, configuration)))
+            .map(|document| gcloud_candidate(document, Some(configuration))))
     }
+}
+
+/// What named the configuration a gcloud sign-in uses.
+#[derive(Clone, Copy)]
+enum NamedBy {
+    /// The method's `configuration` field.
+    Field,
+    /// `CLOUDSDK_ACTIVE_CONFIG_NAME` or gcloud's `active_config` file.
+    Active,
 }
 
 async fn active_configuration_name(
     root: &Root,
     env: &HashMap<String, String>,
-) -> Result<ConfigurationName, PluginError> {
-    ConfigurationName::parse(root.active_name(env).await).map_err(|_name| {
-        invalid_params(format!(
-            "gcloud's active configuration, from CLOUDSDK_ACTIVE_CONFIG_NAME or {}, must be {CONFIGURATION_NAME_RULE}.",
-            root.path().join("active_config").display()
-        ))
-    })
+) -> Result<Option<ConfigurationName>, PluginError> {
+    root.active_name(env)
+        .await
+        .map(ConfigurationName::parse)
+        .transpose()
+        .map_err(|_name| {
+            invalid_params(format!(
+                "gcloud's active configuration, from CLOUDSDK_ACTIVE_CONFIG_NAME or {}, must be {CONFIGURATION_NAME_RULE}.",
+                root.path().join("active_config").display()
+            ))
+        })
+}
+
+/// Why configuration `name` can't be used: it doesn't exist.
+async fn missing_configuration(
+    root: &Root,
+    name: &ConfigurationName,
+    named_by: NamedBy,
+) -> PluginError {
+    let names = root.configuration_names().await;
+    let listed = if names.is_empty() {
+        format!(
+            "there are none in {}. Run: gcloud init",
+            root.path().display()
+        )
+    } else {
+        format!("its configurations are {}", names.join(", "))
+    };
+    match named_by {
+        NamedBy::Field => invalid_params(format!(
+            "gcloud has no configuration {}; {listed}",
+            name.as_str()
+        )),
+        NamedBy::Active => PluginError::new(
+            ErrorKind::NotSignedIn,
+            format!(
+                "gcloud's active configuration {} doesn't exist; {listed}",
+                name.as_str()
+            ),
+        ),
+    }
 }
 
 async fn read_configuration(
@@ -431,15 +467,22 @@ async fn read_configuration(
     })
 }
 
-fn gcloud_candidate(document: Document, configuration: Configuration) -> Candidate {
-    Candidate {
+fn gcloud_candidate(document: Document, configuration: Option<Configuration>) -> Candidate {
+    let mut candidate = Candidate {
         credential: Credential::Document(document),
         method: GCLOUD.to_owned(),
-        project: configuration.project,
-        region: configuration.region,
-        zone: configuration.zone,
-        configuration: Some(configuration.name),
+        project: None,
+        region: None,
+        zone: None,
+        configuration: None,
+    };
+    if let Some(configuration) = configuration {
+        candidate.project = configuration.project;
+        candidate.region = configuration.region;
+        candidate.zone = configuration.zone;
+        candidate.configuration = Some(configuration.name);
     }
+    candidate
 }
 
 /// The candidate in variables an `env` or `values` source found.

@@ -282,6 +282,51 @@ async fn the_gcloud_method_signs_in_with_the_active_or_a_named_configuration() -
 }
 
 #[tokio::test]
+async fn with_no_configuration_the_gcloud_method_signs_in_with_adc_alone() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("gcloud");
+    std::fs::create_dir_all(&root)?;
+    std::fs::write(root.join("application_default_credentials.json"), USER_ADC)?;
+    std::fs::write(root.join("active_config"), "\n")?;
+    let env = [("CLOUDSDK_CONFIG", root.to_str().ok_or("utf-8")?)];
+    let mut app = App::start(&env, &google())?;
+    app.configure(&dir.path().join("state")).await?;
+
+    let identity = app
+        .ok("signIn", "signInResult", sign_in("gcloud", &json!({})))
+        .await?;
+    assert_eq!(
+        (at(&identity, "/method"), at(&identity, "/principal")),
+        (json!("gcloud"), json!(USER_EMAIL))
+    );
+    assert_eq!(
+        at(&identity, "/targets/project/id"),
+        "quota-5678",
+        "the quota project"
+    );
+    let values = app.ok("env", "envResult", json!({})).await?;
+    assert!(env_value(&values, "CLOUDSDK_ACTIVE_CONFIG_NAME").is_none());
+
+    // gcloud's own fallback, `default`, is used once it exists.
+    let configurations = root.join("configurations");
+    std::fs::create_dir_all(&configurations)?;
+    std::fs::write(
+        configurations.join("config_default"),
+        "[core]\nproject = sandbox-1234\n",
+    )?;
+    let identity = app
+        .ok("signIn", "signInResult", sign_in("gcloud", &json!({})))
+        .await?;
+    assert_eq!(at(&identity, "/targets/project/id"), "sandbox-1234");
+    let values = app.ok("env", "envResult", json!({})).await?;
+    assert_eq!(
+        env_value(&values, "CLOUDSDK_ACTIVE_CONFIG_NAME").map(|value| value.0),
+        Some("default")
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_gcloud_method_says_what_to_run_when_gcloud_has_nothing() -> TestResult {
     let dir = tempfile::tempdir()?;
     let state = dir.path().join("state");

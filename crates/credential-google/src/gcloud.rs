@@ -66,19 +66,20 @@ impl Root {
         self.0.join("configurations")
     }
 
-    /// The configuration gcloud uses: [`CONFIGURATION_VAR`], then the
-    /// `active_config` file, then `default`.
-    pub(crate) async fn active_name(&self, env: &HashMap<String, String>) -> String {
+    /// The configuration [`CONFIGURATION_VAR`], else the `active_config`
+    /// file, names. `None` when neither does, and gcloud uses
+    /// [`ConfigurationName::gcloud_default`].
+    pub(crate) async fn active_name(&self, env: &HashMap<String, String>) -> Option<String> {
         if let Some(name) = env
             .get(CONFIGURATION_VAR)
             .map(|name| name.trim())
             .filter(|name| !name.is_empty())
         {
-            return name.to_owned();
+            return Some(name.to_owned());
         }
         match files::read_text(&self.0.join("active_config"), MAX_CONFIGURATION_BYTES).await {
-            Ok(text) if !text.trim().is_empty() => text.trim().to_owned(),
-            Ok(_) | Err(_) => "default".to_owned(),
+            Ok(text) if !text.trim().is_empty() => Some(text.trim().to_owned()),
+            Ok(_) | Err(_) => None,
         }
     }
 
@@ -148,6 +149,11 @@ impl ConfigurationName {
                 .iter()
                 .all(|&byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
         if valid { Ok(Self(name)) } else { Err(name) }
+    }
+
+    /// The configuration gcloud uses when nothing names one.
+    pub(crate) fn gcloud_default() -> Self {
+        Self("default".to_owned())
     }
 
     pub(crate) fn as_str(&self) -> &str {
