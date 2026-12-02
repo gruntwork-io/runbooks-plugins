@@ -14,6 +14,7 @@ mod crypto;
 mod external_account;
 mod files;
 mod gcloud;
+mod impersonated;
 mod oauth;
 mod plugin;
 mod secret;

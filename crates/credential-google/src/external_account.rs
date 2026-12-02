@@ -12,10 +12,12 @@ use crate::api::{
     ApiError, FetchError, GoogleApi, IMPERSONATION_URL, MAX_SUBJECT_TOKEN_BYTES, STS_URL,
     SubjectRequest, SubjectRequestError, TokenExchange, impersonated_account,
 };
-use crate::credential::{CLOUD_PLATFORM_SCOPE, DocumentError, Origin, api_error, required, string};
+use crate::credential::{
+    CLOUD_PLATFORM_SCOPE, DocumentError, Origin, UNIVERSE_DOMAIN, absent_or, api_error, exactly,
+    required, string,
+};
 use crate::files::{self, ReadError};
 const TOKEN_INFO_URL: &str = "https://sts.googleapis.com/v1/introspect";
-const UNIVERSE_DOMAIN: &str = "googleapis.com";
 /// The keys that mark AIP-4117's other sources, in the order it tells them
 /// apart: an AWS source can hold `url` too.
 const OTHER_SOURCES: [&str; 2] = ["environment_id", "executable"];
@@ -86,29 +88,6 @@ pub(crate) fn parse(fields: &Map<String, Value>) -> Result<ExternalAccount, Docu
         subject: subject(fields.get("credential_source"))?,
         service_account: service_account(fields)?,
     })
-}
-
-fn exactly(
-    fields: &Map<String, Value>,
-    name: &'static str,
-    expected: &'static str,
-) -> Result<(), DocumentError> {
-    match string(fields, name) {
-        None => Err(DocumentError::Missing(name)),
-        Some(value) if value == expected => Ok(()),
-        Some(_) => Err(DocumentError::NotGoogle(name, expected)),
-    }
-}
-
-fn absent_or(
-    fields: &Map<String, Value>,
-    name: &'static str,
-    expected: &'static str,
-) -> Result<(), DocumentError> {
-    match string(fields, name) {
-        None => Ok(()),
-        Some(_) => exactly(fields, name, expected),
-    }
 }
 
 /// The account `service_account_impersonation_url` names, which the plugin
@@ -254,9 +233,14 @@ pub(crate) async fn access_token<A: GoogleApi>(
         .exchange(&exchange)
         .await
         .map_err(|error| api_error(&error, Origin::ExternalAccount).context(&source))?;
-    api.impersonate(&federated, &account.service_account, CLOUD_PLATFORM_SCOPE)
-        .await
-        .map_err(|error| impersonation_error(&error, &account.service_account))
+    api.impersonate(
+        &federated,
+        &account.service_account,
+        &[],
+        CLOUD_PLATFORM_SCOPE,
+    )
+    .await
+    .map_err(|error| impersonation_error(&error, &account.service_account))
 }
 
 /// The URL itself is never named: its query can hold a secret.

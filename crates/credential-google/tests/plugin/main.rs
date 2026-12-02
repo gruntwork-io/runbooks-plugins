@@ -4,6 +4,7 @@
 mod detect;
 mod external_account;
 mod gcloud;
+mod impersonated;
 mod oauth;
 mod resume;
 mod secrets;

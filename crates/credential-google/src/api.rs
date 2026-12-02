@@ -352,11 +352,12 @@ pub trait GoogleApi: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Secret, ApiError>> + Send;
 
     /// An access token for `service_account` with `scope`, granted to the
-    /// holder of `federated`.
+    /// holder of `token` through the service accounts in `delegates`.
     fn impersonate(
         &self,
-        federated: &Secret,
+        token: &Secret,
         service_account: &str,
+        delegates: &[String],
         scope: &str,
     ) -> impl Future<Output = Result<Secret, ApiError>> + Send;
 
@@ -552,8 +553,9 @@ impl GoogleApi for HttpApi {
 
     async fn impersonate(
         &self,
-        federated: &Secret,
+        token: &Secret,
         service_account: &str,
+        delegates: &[String],
         scope: &str,
     ) -> Result<Secret, ApiError> {
         let mut url = Url::parse(SERVICE_ACCOUNTS_URL).map_err(|_bad| ApiError::Malformed)?;
@@ -561,12 +563,13 @@ impl GoogleApi for HttpApi {
             .map_err(|()| ApiError::Malformed)?
             .pop_if_empty()
             .push(&format!("{service_account}:generateAccessToken"));
-        let body = serde_json::to_vec(&serde_json::json!({ "scope": [scope] }))
-            .map_err(|_unencodable| ApiError::Malformed)?;
+        let body =
+            serde_json::to_vec(&serde_json::json!({ "delegates": delegates, "scope": [scope] }))
+                .map_err(|_unencodable| ApiError::Malformed)?;
         let response = self
             .client
             .post(url)
-            .bearer_auth(federated.expose())
+            .bearer_auth(token.expose())
             .header(header::CONTENT_TYPE, "application/json")
             .body(body)
             .send()
