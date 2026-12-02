@@ -329,9 +329,16 @@ impl GoogleApi for Google {
         token: &Secret,
         service_account: &str,
         delegates: &[String],
-        _scope: &str,
+        scope: &str,
     ) -> impl Future<Output = Result<Secret, ApiError>> + Send {
         let token = token.expose();
+        if scope != CLOUD_PLATFORM {
+            return future::ready(Err(ApiError::Status {
+                status: 400,
+                rpc_status: Some("INVALID_ARGUMENT".to_owned()),
+                reasons: Vec::new(),
+            }));
+        }
         future::ready(self.with(|state| {
             let via = if delegates.is_empty() {
                 String::new()

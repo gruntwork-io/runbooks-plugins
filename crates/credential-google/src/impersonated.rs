@@ -9,7 +9,7 @@ use crate::Secret;
 use crate::api::{ApiError, GoogleApi, IMPERSONATION_URL, impersonated_account};
 use crate::credential::{
     CLOUD_PLATFORM_SCOPE, DocumentError, Origin, ServiceAccountKey, UNIVERSE_DOMAIN, UserLogin,
-    absent_or, api_error, string, type_name,
+    absent_or, absent_or_google_url, api_error, string, type_name,
 };
 
 /// A service account that a source credential impersonates.
@@ -75,6 +75,8 @@ pub(crate) fn parse(fields: &Map<String, Value>) -> Result<Impersonated, Documen
 /// federated or impersonated is refused.
 fn source_credentials(fields: &Map<String, Value>) -> Result<Source, DocumentError> {
     absent_or(fields, "universe_domain", UNIVERSE_DOMAIN)?;
+    absent_or_google_url(fields, "token_uri")?;
+    absent_or_google_url(fields, "auth_uri")?;
     match string(fields, "type").as_deref() {
         Some("authorized_user") => Ok(Source::AuthorizedUser(UserLogin::parse(fields)?)),
         Some("service_account") => Ok(Source::ServiceAccount(ServiceAccountKey::parse(fields)?)),
@@ -170,25 +172,42 @@ mod tests {
     }
 
     /// Whether `error` is a source's error that `inner` accepts.
-    fn in_source(error: Option<&DocumentError>, inner: fn(&DocumentError) -> bool) -> bool {
+    fn in_source(error: Option<&DocumentError>, inner: impl Fn(&DocumentError) -> bool) -> bool {
         matches!(error, Some(DocumentError::InSource(error)) if inner(error))
     }
 
     #[test]
-    fn a_document_naming_anything_but_googles_endpoints_is_refused() {
-        let elsewhere =
-            "https://iam.example.invalid/v1/projects/-/serviceAccounts/a:generateAccessToken";
-        let error = refused(&json!({"service_account_impersonation_url": elsewhere}));
-        assert!(
-            matches!(
-                error,
-                Some(DocumentError::NotGoogle(
-                    "service_account_impersonation_url",
-                    _
-                ))
+    fn a_document_naming_anything_but_googles_endpoints_is_refused() -> Result<(), DocumentError> {
+        let long = "a".repeat(257);
+        for elsewhere in [
+            "https://iam.example.invalid/v1/projects/-/serviceAccounts/a:generateAccessToken"
+                .to_owned(),
+            format!(
+                "http://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/{ACCOUNT}:generateAccessToken"
             ),
-            "{error:?}"
+            format!("{SERVICE_ACCOUNTS_URL}{ACCOUNT}:signBlob"),
+            format!("{SERVICE_ACCOUNTS_URL}{ACCOUNT}"),
+            format!("{SERVICE_ACCOUNTS_URL}{long}:generateAccessToken"),
+        ] {
+            let error = refused(&json!({"service_account_impersonation_url": elsewhere}));
+            assert!(
+                matches!(
+                    error,
+                    Some(DocumentError::NotGoogle(
+                        "service_account_impersonation_url",
+                        _
+                    ))
+                ),
+                "{elsewhere}: {error:?}"
+            );
+        }
+        let longest = format!(
+            "{SERVICE_ACCOUNTS_URL}{}:generateAccessToken",
+            "a".repeat(256)
         );
+        parse(&document(
+            &json!({"service_account_impersonation_url": longest}),
+        ))?;
         let error = refused(&json!({"universe_domain": "example.invalid"}));
         assert!(
             matches!(error, Some(DocumentError::NotGoogle("universe_domain", _))),
@@ -203,6 +222,7 @@ mod tests {
             )),
             "{error:?}"
         );
+        Ok(())
     }
 
     #[test]
@@ -230,6 +250,56 @@ mod tests {
             parse(&fields),
             Err(DocumentError::Missing("source_credentials"))
         ));
+    }
+
+    #[test]
+    fn a_sources_token_and_auth_uris_must_be_googles() -> Result<(), DocumentError> {
+        let source = |field: &str, url: &str| {
+            json!({"source_credentials": {
+                "type": "service_account",
+                "client_email": ACCOUNT,
+                "private_key": "k",
+                field: url,
+            }})
+        };
+        for field in ["token_uri", "auth_uri"] {
+            for url in [
+                "https://oauth2.googleapis.com/token",
+                "https://accounts.google.com/o/oauth2/token",
+                "https://accounts.google.com/o/oauth2/auth",
+            ] {
+                parse(&document(&source(field, url)))?;
+            }
+            for url in [
+                "http://oauth2.googleapis.com/token",
+                "https://oauth2.googleapis.com@evil.example/token",
+                "https://evil.example/token",
+                "https://googleapis.com.evil.example/token",
+                "https://oauth2.googleapis.com:8443/token",
+                "https://mail.google.com/token",
+                "not a url",
+            ] {
+                let error = refused(&source(field, url));
+                assert!(
+                    in_source(error.as_ref(), |inner| matches!(
+                        inner,
+                        DocumentError::NotGoogleHost(name) if *name == field
+                    )),
+                    "{field} {url}: {error:?}"
+                );
+            }
+        }
+        let user = json!({"type": "authorized_user", "client_id": "c", "client_secret": "s",
+            "refresh_token": "r", "token_uri": "https://evil.example/token"});
+        let error = refused(&json!({"source_credentials": user}));
+        assert!(
+            in_source(error.as_ref(), |inner| matches!(
+                inner,
+                DocumentError::NotGoogleHost("token_uri")
+            )),
+            "{error:?}"
+        );
+        Ok(())
     }
 
     #[test]

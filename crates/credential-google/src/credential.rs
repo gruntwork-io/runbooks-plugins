@@ -1,12 +1,14 @@
 //! Google credentials: the documents a person or a detection source supplies,
 //! and turning one into an access token.
 
+use std::collections::HashSet;
+
 use runbooks_plugin_protocol::credential::ErrorKind;
 use runbooks_plugin_transport::PluginError;
 use serde_json::{Map, Value};
 
 use crate::Secret;
-use crate::api::{ApiError, GoogleApi, OAuthError, TOKEN_URL, TokenRequest};
+use crate::api::{ApiError, GoogleApi, OAuthError, TOKEN_URL, TokenRequest, is_google_url};
 use crate::crypto::{self, CryptoError, JwtClaims};
 use crate::external_account::{self, ExternalAccount};
 use crate::impersonated::{self, Impersonated};
@@ -187,6 +189,10 @@ pub(crate) enum DocumentError {
     NotJson,
     #[error("is not a JSON object")]
     NotObject,
+    #[error("has an object holding two keys that differ only in case")]
+    KeysDifferOnlyInCase,
+    #[error("has a {0} that isn't an https URL on googleapis.com or accounts.google.com")]
+    NotGoogleHost(&'static str),
     #[error(
         "has no \"type\": expected a Google credentials document such as a service account key"
     )]
@@ -252,6 +258,7 @@ pub(crate) fn parse_document(text: String) -> Result<Document, DocumentError> {
 fn parse(text: String, accepted: Accepted) -> Result<Document, DocumentError> {
     // serde's message can quote the text, so only the kind of failure is kept.
     let value: Value = serde_json::from_str(&text).map_err(|_syntax| DocumentError::NotJson)?;
+    distinct_keys(&value)?;
     let Value::Object(fields) = value else {
         return Err(DocumentError::NotObject);
     };
@@ -280,6 +287,39 @@ fn parse(text: String, accepted: Accepted) -> Result<Document, DocumentError> {
         text: Secret::new(text),
         kind,
     })
+}
+
+/// No object under `value` holds two keys equal ignoring ASCII case.
+fn distinct_keys(value: &Value) -> Result<(), DocumentError> {
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Object(fields) => {
+                let mut seen = HashSet::new();
+                if !fields
+                    .keys()
+                    .all(|key| seen.insert(key.to_ascii_lowercase()))
+                {
+                    return Err(DocumentError::KeysDifferOnlyInCase);
+                }
+                pending.extend(fields.values());
+            }
+            Value::Array(items) => pending.extend(items),
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Absent, or an https URL on a Google host with no credentials in it.
+pub(crate) fn absent_or_google_url(
+    fields: &Map<String, Value>,
+    name: &'static str,
+) -> Result<(), DocumentError> {
+    match string(fields, name) {
+        Some(url) if !is_google_url(&url) => Err(DocumentError::NotGoogleHost(name)),
+        Some(_) | None => Ok(()),
+    }
 }
 
 /// A non-empty string field, trimmed.
@@ -537,6 +577,24 @@ mod tests {
 
         let error = parse_document("{\"type\": \"service_account\", hunter2".to_owned()).err();
         assert!(matches!(error, Some(DocumentError::NotJson)), "{error:?}");
+    }
+
+    #[test]
+    fn keys_differing_only_in_case_are_refused_and_a_repeated_key_reads_its_last() {
+        for document in [
+            r#"{"type":"impersonated_service_account","service_account_impersonation_url":"u","SERVICE_ACCOUNT_IMPERSONATION_URL":"v"}"#,
+            r#"{"type":"impersonated_service_account","source_credentials":{"token_uri":"a","Token_Uri":"b"}}"#,
+            r#"{"type":"external_account","list":[{"k":1,"K":2}]}"#,
+        ] {
+            let error = parse_document(document.to_owned()).err();
+            assert!(
+                matches!(error, Some(DocumentError::KeysDifferOnlyInCase)),
+                "{document}: {error:?}"
+            );
+        }
+        let repeated = r#"{"type":"authorized_user","type":"service_account","client_email":"a@b","private_key":"k"}"#;
+        let key = parse_document(repeated.to_owned()).map(|document| document.kind);
+        assert!(matches!(key, Ok(DocumentKind::ServiceAccount(_))));
     }
 
     #[test]

@@ -28,6 +28,7 @@ pub(crate) const STS_URL: &str = "https://sts.googleapis.com/v1/token";
 pub(crate) const SERVICE_ACCOUNTS_URL: &str =
     "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/";
 const GENERATE_ACCESS_TOKEN: &str = ":generateAccessToken";
+const MAX_ACCOUNT_BYTES: usize = 256;
 /// The only `service_account_impersonation_url` a document may name, with
 /// its account as `ACCOUNT`.
 pub(crate) const IMPERSONATION_URL: &str = "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/ACCOUNT:generateAccessToken";
@@ -39,10 +40,27 @@ pub(crate) fn impersonated_account(url: &str) -> Option<&str> {
         .and_then(|rest| rest.strip_suffix(GENERATE_ACCESS_TOKEN))
         .filter(|account| {
             !account.is_empty()
+                && account.len() <= MAX_ACCOUNT_BYTES
                 && account
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || b"@._-".contains(&byte))
         })
+}
+
+/// An https URL on `googleapis.com` or `accounts.google.com`, on the default
+/// port, with no credentials in it.
+pub(crate) fn is_google_url(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.port().is_none()
+            && url.host_str().is_some_and(|host| {
+                host == "googleapis.com"
+                    || host.ends_with(".googleapis.com")
+                    || host == "accounts.google.com"
+            })
+    })
 }
 const PROJECTS_URL: &str = "https://cloudresourcemanager.googleapis.com/v3/projects";
 

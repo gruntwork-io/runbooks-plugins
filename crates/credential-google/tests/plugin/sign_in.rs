@@ -248,6 +248,10 @@ async fn service_account_fields_are_checked_before_anything_is_read() -> TestRes
             "has type \"authorized_user\": expected a service account key",
         ),
         (
+            json!({"key": "{\"type\":\"impersonated_service_account\"}"}),
+            "has type \"impersonated_service_account\": expected a service account key",
+        ),
+        (
             json!({"keyFile": user_file.to_str().ok_or("utf-8")?}),
             "has type \"authorized_user\": expected a service account key",
         ),
