@@ -409,11 +409,14 @@ async fn a_subject_token_is_exchanged_at_sts_and_impersonates_at_iam_credentials
     };
     let federated = api.exchange(&exchange).await?;
     assert_eq!(federated.expose(), FEDERATED_TOKEN);
-    let impersonated = api.impersonate(&federated, SA, CLOUD_PLATFORM).await?;
+    let delegate = "projects/-/serviceAccounts/hop@sandbox-1234.iam.gserviceaccount.com";
+    let impersonated = api
+        .impersonate(&federated, SA, &[delegate.to_owned()], CLOUD_PLATFORM)
+        .await?;
     assert_eq!(impersonated.expose(), IMPERSONATED_TOKEN);
 
     let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
-    let [sts, exchanged, form, iam, impersonating, scope] = seen.as_slice() else {
+    let [sts, exchanged, form, iam, impersonating, body] = seen.as_slice() else {
         return Err(format!("{seen:?}").into());
     };
     assert_eq!(
@@ -450,8 +453,8 @@ async fn a_subject_token_is_exchanged_at_sts_and_impersonates_at_iam_credentials
         )
     );
     assert_eq!(
-        serde_json::from_str::<Value>(scope)?,
-        json!({"scope": [CLOUD_PLATFORM]})
+        serde_json::from_str::<Value>(body)?,
+        json!({"delegates": [delegate], "scope": [CLOUD_PLATFORM]})
     );
     Ok(())
 }

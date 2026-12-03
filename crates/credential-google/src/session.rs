@@ -225,7 +225,8 @@ impl<A: GoogleApi> Prover<'_, A> {
                 .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok()),
             CredentialType::ServiceAccount
             | CredentialType::AuthorizedUser
-            | CredentialType::ExternalAccount => None,
+            | CredentialType::ExternalAccount
+            | CredentialType::ImpersonatedServiceAccount => None,
         };
         Ok(Session {
             credential,

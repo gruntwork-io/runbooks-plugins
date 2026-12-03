@@ -1,16 +1,21 @@
 //! Google credentials: the documents a person or a detection source supplies,
 //! and turning one into an access token.
 
+use std::collections::HashSet;
+
 use runbooks_plugin_protocol::credential::ErrorKind;
 use runbooks_plugin_transport::PluginError;
 use serde_json::{Map, Value};
 
 use crate::Secret;
-use crate::api::{ApiError, GoogleApi, OAuthError, TOKEN_URL, TokenRequest};
+use crate::api::{ApiError, GoogleApi, OAuthError, TOKEN_URL, TokenRequest, is_google_url};
 use crate::crypto::{self, CryptoError, JwtClaims};
 use crate::external_account::{self, ExternalAccount};
+use crate::impersonated::{self, Impersonated};
 
 pub(crate) const CLOUD_PLATFORM_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
+/// The only `universe_domain` a document may name.
+pub(crate) const UNIVERSE_DOMAIN: &str = "googleapis.com";
 /// The largest credentials document read. Google's are about 2 KB.
 pub(crate) const MAX_DOCUMENT_BYTES: usize = 64 * 1024;
 /// How long a service account's assertion asks its token to last.
@@ -34,18 +39,70 @@ pub(crate) struct Document {
 
 #[derive(Clone, Debug)]
 pub(crate) enum DocumentKind {
-    ServiceAccount {
-        client_email: String,
-        private_key: Secret,
-        project_id: Option<String>,
-    },
-    AuthorizedUser {
-        client_id: String,
-        client_secret: Secret,
-        refresh_token: Secret,
-        quota_project_id: Option<String>,
-    },
+    ServiceAccount(ServiceAccountKey),
+    AuthorizedUser(UserLogin),
     ExternalAccount(ExternalAccount),
+    Impersonated(Impersonated),
+}
+
+/// A `service_account` document.
+#[derive(Clone, Debug)]
+pub(crate) struct ServiceAccountKey {
+    client_email: String,
+    private_key: Secret,
+    project_id: Option<String>,
+}
+
+impl ServiceAccountKey {
+    pub(crate) fn parse(fields: &Map<String, Value>) -> Result<Self, DocumentError> {
+        Ok(Self {
+            client_email: required(fields, "client_email")?,
+            private_key: Secret::new(required(fields, "private_key")?),
+            project_id: string(fields, "project_id"),
+        })
+    }
+
+    /// A signed assertion for a cloud-platform token.
+    pub(crate) fn token_request(&self, now_unix: i64) -> Result<TokenRequest, PluginError> {
+        let claims = JwtClaims {
+            issuer: self.client_email.clone(),
+            scope: CLOUD_PLATFORM_SCOPE.to_owned(),
+            audience: TOKEN_URL.to_owned(),
+            issued_at: now_unix,
+            expires_at: now_unix + ASSERTION_SECONDS,
+        };
+        let assertion =
+            crypto::sign_jwt(&claims, &self.private_key).map_err(|error| crypto_error(&error))?;
+        Ok(TokenRequest::JwtBearer { assertion })
+    }
+}
+
+/// An `authorized_user` document: a user's refresh token for an OAuth client.
+#[derive(Clone, Debug)]
+pub(crate) struct UserLogin {
+    client_id: String,
+    client_secret: Secret,
+    refresh_token: Secret,
+    quota_project_id: Option<String>,
+}
+
+impl UserLogin {
+    pub(crate) fn parse(fields: &Map<String, Value>) -> Result<Self, DocumentError> {
+        Ok(Self {
+            client_id: required(fields, "client_id")?,
+            client_secret: Secret::new(required(fields, "client_secret")?),
+            refresh_token: Secret::new(required(fields, "refresh_token")?),
+            quota_project_id: string(fields, "quota_project_id"),
+        })
+    }
+
+    pub(crate) fn token_request(&self) -> TokenRequest {
+        TokenRequest::Refresh {
+            client_id: self.client_id.clone(),
+            client_secret: self.client_secret.clone(),
+            refresh_token: self.refresh_token.clone(),
+        }
+    }
 }
 
 /// How the credential was obtained, as `GOOGLE_AUTH_TYPE` names it.
@@ -54,6 +111,7 @@ pub(crate) enum CredentialType {
     ServiceAccount,
     AuthorizedUser,
     ExternalAccount,
+    ImpersonatedServiceAccount,
     AccessToken,
 }
 
@@ -63,6 +121,7 @@ impl CredentialType {
             Self::ServiceAccount => "service_account",
             Self::AuthorizedUser => "authorized_user",
             Self::ExternalAccount => "external_account",
+            Self::ImpersonatedServiceAccount => "impersonated_service_account",
             Self::AccessToken => "access_token",
         }
     }
@@ -71,7 +130,7 @@ impl CredentialType {
     /// they are exempt from the `scopes` requirement.
     pub(crate) const fn is_service_account(self) -> bool {
         match self {
-            Self::ServiceAccount | Self::ExternalAccount => true,
+            Self::ServiceAccount | Self::ExternalAccount | Self::ImpersonatedServiceAccount => true,
             Self::AuthorizedUser | Self::AccessToken => false,
         }
     }
@@ -82,9 +141,10 @@ impl Credential {
         match self {
             Self::AccessToken(_) => CredentialType::AccessToken,
             Self::Document(document) => match document.kind {
-                DocumentKind::ServiceAccount { .. } => CredentialType::ServiceAccount,
-                DocumentKind::AuthorizedUser { .. } => CredentialType::AuthorizedUser,
+                DocumentKind::ServiceAccount(_) => CredentialType::ServiceAccount,
+                DocumentKind::AuthorizedUser(_) => CredentialType::AuthorizedUser,
                 DocumentKind::ExternalAccount(_) => CredentialType::ExternalAccount,
+                DocumentKind::Impersonated(_) => CredentialType::ImpersonatedServiceAccount,
             },
         }
     }
@@ -94,10 +154,9 @@ impl Credential {
         match self {
             Self::AccessToken(_) => None,
             Self::Document(document) => match &document.kind {
-                DocumentKind::ServiceAccount { project_id, .. } => project_id.clone(),
-                DocumentKind::AuthorizedUser {
-                    quota_project_id, ..
-                } => quota_project_id.clone(),
+                DocumentKind::ServiceAccount(key) => key.project_id.clone(),
+                DocumentKind::AuthorizedUser(login) => login.quota_project_id.clone(),
+                DocumentKind::Impersonated(impersonated) => impersonated.quota_project_id.clone(),
                 DocumentKind::ExternalAccount(_) => None,
             },
         }
@@ -107,13 +166,17 @@ impl Credential {
     pub(crate) fn own_email(&self) -> Option<String> {
         match self {
             Self::Document(Document {
-                kind: DocumentKind::ServiceAccount { client_email, .. },
+                kind: DocumentKind::ServiceAccount(key),
                 ..
-            }) => Some(client_email.clone()),
+            }) => Some(key.client_email.clone()),
             Self::Document(Document {
                 kind: DocumentKind::ExternalAccount(account),
                 ..
             }) => account.email().map(str::to_owned),
+            Self::Document(Document {
+                kind: DocumentKind::Impersonated(impersonated),
+                ..
+            }) => impersonated.email().map(str::to_owned),
             Self::Document(_) | Self::AccessToken(_) => None,
         }
     }
@@ -126,14 +189,26 @@ pub(crate) enum DocumentError {
     NotJson,
     #[error("is not a JSON object")]
     NotObject,
+    #[error("has an object holding two keys that differ only in case")]
+    KeysDifferOnlyInCase,
+    #[error("has an object key that isn't ASCII")]
+    NonAsciiKey,
+    #[error("has a {0} that isn't an https URL on googleapis.com or accounts.google.com")]
+    NotGoogleHost(&'static str),
     #[error(
         "has no \"type\": expected a Google credentials document such as a service account key"
     )]
     NoType,
     #[error(
-        "has type {0}, which this plugin can't use: expected service_account, authorized_user or external_account"
+        "has type {0}, which this plugin can't use: expected service_account, authorized_user, external_account or impersonated_service_account"
     )]
     UnsupportedType(String),
+    #[error("has source_credentials that {0}")]
+    InSource(Box<Self>),
+    #[error("has type {0}: expected authorized_user or service_account")]
+    NotImpersonationSource(String),
+    #[error("has delegates that are not a list of service account names")]
+    BadDelegates,
     #[error("has type {0}: expected a service account key, of type service_account")]
     NotServiceAccountKey(String),
     #[error("is missing {0}")]
@@ -185,24 +260,23 @@ pub(crate) fn parse_document(text: String) -> Result<Document, DocumentError> {
 fn parse(text: String, accepted: Accepted) -> Result<Document, DocumentError> {
     // serde's message can quote the text, so only the kind of failure is kept.
     let value: Value = serde_json::from_str(&text).map_err(|_syntax| DocumentError::NotJson)?;
+    unambiguous_keys(&value)?;
     let Value::Object(fields) = value else {
         return Err(DocumentError::NotObject);
     };
     let kind = match (string(&fields, "type").as_deref(), accepted) {
         (None, _) => return Err(DocumentError::NoType),
-        (Some("service_account"), _) => DocumentKind::ServiceAccount {
-            client_email: required(&fields, "client_email")?,
-            private_key: Secret::new(required(&fields, "private_key")?),
-            project_id: string(&fields, "project_id"),
-        },
-        (Some("authorized_user"), Accepted::AnyDocument) => DocumentKind::AuthorizedUser {
-            client_id: required(&fields, "client_id")?,
-            client_secret: Secret::new(required(&fields, "client_secret")?),
-            refresh_token: Secret::new(required(&fields, "refresh_token")?),
-            quota_project_id: string(&fields, "quota_project_id"),
-        },
+        (Some("service_account"), _) => {
+            DocumentKind::ServiceAccount(ServiceAccountKey::parse(&fields)?)
+        }
+        (Some("authorized_user"), Accepted::AnyDocument) => {
+            DocumentKind::AuthorizedUser(UserLogin::parse(&fields)?)
+        }
         (Some("external_account"), Accepted::AnyDocument) => {
             DocumentKind::ExternalAccount(external_account::parse(&fields)?)
+        }
+        (Some("impersonated_service_account"), Accepted::AnyDocument) => {
+            DocumentKind::Impersonated(impersonated::parse(&fields)?)
         }
         (Some(other), Accepted::ServiceAccountKey) => {
             return Err(DocumentError::NotServiceAccountKey(type_name(other)));
@@ -215,6 +289,43 @@ fn parse(text: String, accepted: Accepted) -> Result<Document, DocumentError> {
         text: Secret::new(text),
         kind,
     })
+}
+
+/// Every object key under `value` is ASCII, and no object holds two keys
+/// equal ignoring case.
+fn unambiguous_keys(value: &Value) -> Result<(), DocumentError> {
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Object(fields) => {
+                if !fields.keys().all(|key| key.is_ascii()) {
+                    return Err(DocumentError::NonAsciiKey);
+                }
+                let mut seen = HashSet::new();
+                if !fields
+                    .keys()
+                    .all(|key| seen.insert(key.to_ascii_lowercase()))
+                {
+                    return Err(DocumentError::KeysDifferOnlyInCase);
+                }
+                pending.extend(fields.values());
+            }
+            Value::Array(items) => pending.extend(items),
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Absent, or an https URL on a Google host with no credentials in it.
+pub(crate) fn absent_or_google_url(
+    fields: &Map<String, Value>,
+    name: &'static str,
+) -> Result<(), DocumentError> {
+    match string(fields, name) {
+        Some(url) if !is_google_url(&url) => Err(DocumentError::NotGoogleHost(name)),
+        Some(_) | None => Ok(()),
+    }
 }
 
 /// A non-empty string field, trimmed.
@@ -234,9 +345,32 @@ pub(crate) fn required(
     string(fields, name).ok_or(DocumentError::Missing(name))
 }
 
+pub(crate) fn exactly(
+    fields: &Map<String, Value>,
+    name: &'static str,
+    expected: &'static str,
+) -> Result<(), DocumentError> {
+    match string(fields, name) {
+        None => Err(DocumentError::Missing(name)),
+        Some(value) if value == expected => Ok(()),
+        Some(_) => Err(DocumentError::NotGoogle(name, expected)),
+    }
+}
+
+pub(crate) fn absent_or(
+    fields: &Map<String, Value>,
+    name: &'static str,
+    expected: &'static str,
+) -> Result<(), DocumentError> {
+    match string(fields, name) {
+        None => Ok(()),
+        Some(_) => exactly(fields, name, expected),
+    }
+}
+
 /// A `type` value fit to repeat: a document's type is a short identifier,
 /// and anything else may be pasted material.
-fn type_name(value: &str) -> String {
+pub(crate) fn type_name(value: &str) -> String {
     let plain = value.len() <= 64
         && value
             .bytes()
@@ -261,11 +395,14 @@ pub(crate) enum Origin {
 
 impl Origin {
     pub(crate) const fn of(credential: &Credential) -> Self {
-        match credential.credential_type() {
-            CredentialType::ServiceAccount => Self::ServiceAccountKey,
-            CredentialType::AuthorizedUser => Self::Adc,
-            CredentialType::ExternalAccount => Self::ExternalAccount,
-            CredentialType::AccessToken => Self::AccessToken,
+        match credential {
+            Credential::AccessToken(_) => Self::AccessToken,
+            Credential::Document(document) => match &document.kind {
+                DocumentKind::ServiceAccount(_) => Self::ServiceAccountKey,
+                DocumentKind::AuthorizedUser(_) => Self::Adc,
+                DocumentKind::ExternalAccount(_) => Self::ExternalAccount,
+                DocumentKind::Impersonated(impersonated) => impersonated.origin(),
+            },
         }
     }
 }
@@ -279,34 +416,13 @@ pub(crate) async fn access_token<A: GoogleApi>(
     let request = match credential {
         Credential::AccessToken(token) => return Ok(token.clone()),
         Credential::Document(document) => match &document.kind {
-            DocumentKind::ServiceAccount {
-                client_email,
-                private_key,
-                ..
-            } => {
-                let claims = JwtClaims {
-                    issuer: client_email.clone(),
-                    scope: CLOUD_PLATFORM_SCOPE.to_owned(),
-                    audience: TOKEN_URL.to_owned(),
-                    issued_at: now_unix,
-                    expires_at: now_unix + ASSERTION_SECONDS,
-                };
-                let assertion =
-                    crypto::sign_jwt(&claims, private_key).map_err(|error| crypto_error(&error))?;
-                TokenRequest::JwtBearer { assertion }
-            }
-            DocumentKind::AuthorizedUser {
-                client_id,
-                client_secret,
-                refresh_token,
-                ..
-            } => TokenRequest::Refresh {
-                client_id: client_id.clone(),
-                client_secret: client_secret.clone(),
-                refresh_token: refresh_token.clone(),
-            },
+            DocumentKind::ServiceAccount(key) => key.token_request(now_unix)?,
+            DocumentKind::AuthorizedUser(login) => login.token_request(),
             DocumentKind::ExternalAccount(account) => {
                 return external_account::access_token(api, account).await;
+            }
+            DocumentKind::Impersonated(impersonated) => {
+                return impersonated::access_token(api, now_unix, impersonated).await;
             }
         },
     };
@@ -451,7 +567,12 @@ pub(crate) fn denies_project(error: &ApiError) -> bool {
 mod tests {
     use runbooks_plugin_protocol::credential::ErrorKind;
 
-    use super::{DocumentError, DocumentKind, Origin, api_error, denies_project, parse_document};
+    use super::{
+        DocumentError, DocumentKind, Origin, ServiceAccountKey, api_error, denies_project,
+        parse_document,
+    };
+    use serde_json::json;
+
     use crate::api::ApiError;
 
     #[test]
@@ -467,6 +588,41 @@ mod tests {
     }
 
     #[test]
+    fn a_key_that_isnt_ascii_or_differs_only_in_case_is_refused_and_a_repeated_key_reads_its_last()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for document in [
+            r#"{"type":"impersonated_service_account","service_account_impersonation_url":"u","SERVICE_ACCOUNT_IMPERSONATION_URL":"v"}"#,
+            r#"{"type":"impersonated_service_account","source_credentials":{"token_uri":"a","Token_Uri":"b"}}"#,
+            r#"{"type":"external_account","list":[{"k":1,"K":2}]}"#,
+        ] {
+            let error = parse_document(document.to_owned()).err();
+            assert!(
+                matches!(error, Some(DocumentError::KeysDifferOnlyInCase)),
+                "{document}: {error:?}"
+            );
+        }
+        let long_s = char::from_u32(0x17F).ok_or("U+017F")?.to_string();
+        let kelvin = char::from_u32(0x212A).ok_or("U+212A")?.to_string();
+        let url = "service_account_impersonation_url";
+        for document in [
+            json!({"type": "impersonated_service_account", url: "u",
+                url.replacen('s', &long_s, 1): "v"}),
+            json!({"type": "service_account", "client_email": "a@b", "private_key": "k",
+                "private_key".replacen('k', &kelvin, 1): "x"}),
+        ] {
+            let error = parse_document(document.to_string()).err();
+            assert!(
+                matches!(error, Some(DocumentError::NonAsciiKey)),
+                "{document}: {error:?}"
+            );
+        }
+        let repeated = r#"{"type":"authorized_user","type":"service_account","client_email":"a@b","private_key":"k"}"#;
+        let key = parse_document(repeated.to_owned()).map(|document| document.kind);
+        assert!(matches!(key, Ok(DocumentKind::ServiceAccount(_))));
+        Ok(())
+    }
+
+    #[test]
     fn a_service_account_key_needs_its_email_and_key() {
         let error = parse_document(r#"{"type":"service_account","private_key":"k"}"#.to_owned());
         assert!(matches!(error, Err(DocumentError::Missing("client_email"))));
@@ -475,7 +631,7 @@ mod tests {
         );
         assert!(matches!(
             key.map(|document| document.kind),
-            Ok(DocumentKind::ServiceAccount { project_id: Some(ref id), .. }) if id == "p"
+            Ok(DocumentKind::ServiceAccount(ServiceAccountKey { project_id: Some(ref id), .. })) if id == "p"
         ));
     }
 

@@ -322,23 +322,33 @@ impl GoogleApi for Google {
         }))
     }
 
-    /// Grants the token `tokens` holds under `"{federated} as {account}"`,
-    /// or is denied as IAM Credentials denies an account it may not use.
+    /// Grants the token `tokens` holds under `"{token} as {account}"`, or is
+    /// denied as IAM Credentials denies an account it may not use.
     fn impersonate(
         &self,
-        federated: &Secret,
+        token: &Secret,
         service_account: &str,
-        _scope: &str,
+        delegates: &[String],
+        scope: &str,
     ) -> impl Future<Output = Result<Secret, ApiError>> + Send {
-        let federated = federated.expose();
+        let token = token.expose();
+        if scope != CLOUD_PLATFORM {
+            return future::ready(Err(ApiError::Status {
+                status: 400,
+                rpc_status: Some("INVALID_ARGUMENT".to_owned()),
+                reasons: Vec::new(),
+            }));
+        }
         future::ready(self.with(|state| {
+            let via = if delegates.is_empty() {
+                String::new()
+            } else {
+                format!(" via {}", delegates.join(", "))
+            };
             state
                 .federation
-                .push(format!("impersonate {service_account} with {federated}"));
-            match state
-                .tokens
-                .get(&format!("{federated} as {service_account}"))
-            {
+                .push(format!("impersonate {service_account} with {token}{via}"));
+            match state.tokens.get(&format!("{token} as {service_account}")) {
                 Some(Ok(grant)) => Ok(Secret::new(grant.access_token)),
                 Some(Err(_)) | None => Err(ApiError::Status {
                     status: 403,

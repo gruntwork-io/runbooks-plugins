@@ -27,6 +27,41 @@ pub(crate) const STS_URL: &str = "https://sts.googleapis.com/v1/token";
 /// The service accounts a federated token impersonates are under here.
 pub(crate) const SERVICE_ACCOUNTS_URL: &str =
     "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/";
+const GENERATE_ACCESS_TOKEN: &str = ":generateAccessToken";
+const MAX_ACCOUNT_BYTES: usize = 256;
+/// The only `service_account_impersonation_url` a document may name, with
+/// its account as `ACCOUNT`.
+pub(crate) const IMPERSONATION_URL: &str = "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/ACCOUNT:generateAccessToken";
+
+/// The account `url` names, if it is the `generateAccessToken` that
+/// [`GoogleApi::impersonate`] calls.
+pub(crate) fn impersonated_account(url: &str) -> Option<&str> {
+    url.strip_prefix(SERVICE_ACCOUNTS_URL)
+        .and_then(|rest| rest.strip_suffix(GENERATE_ACCESS_TOKEN))
+        .filter(|account| {
+            !account.is_empty()
+                && account.len() <= MAX_ACCOUNT_BYTES
+                && account
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"@._-".contains(&byte))
+        })
+}
+
+/// An https URL on `googleapis.com` or `accounts.google.com`, on the default
+/// port, with no credentials in it.
+pub(crate) fn is_google_url(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.port().is_none()
+            && url.host_str().is_some_and(|host| {
+                host == "googleapis.com"
+                    || host.ends_with(".googleapis.com")
+                    || host == "accounts.google.com"
+            })
+    })
+}
 const PROJECTS_URL: &str = "https://cloudresourcemanager.googleapis.com/v3/projects";
 
 /// Each call's whole deadline, from connecting to the end of the body.
@@ -335,11 +370,12 @@ pub trait GoogleApi: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Secret, ApiError>> + Send;
 
     /// An access token for `service_account` with `scope`, granted to the
-    /// holder of `federated`.
+    /// holder of `token` through the service accounts in `delegates`.
     fn impersonate(
         &self,
-        federated: &Secret,
+        token: &Secret,
         service_account: &str,
+        delegates: &[String],
         scope: &str,
     ) -> impl Future<Output = Result<Secret, ApiError>> + Send;
 
@@ -535,8 +571,9 @@ impl GoogleApi for HttpApi {
 
     async fn impersonate(
         &self,
-        federated: &Secret,
+        token: &Secret,
         service_account: &str,
+        delegates: &[String],
         scope: &str,
     ) -> Result<Secret, ApiError> {
         let mut url = Url::parse(SERVICE_ACCOUNTS_URL).map_err(|_bad| ApiError::Malformed)?;
@@ -544,12 +581,13 @@ impl GoogleApi for HttpApi {
             .map_err(|()| ApiError::Malformed)?
             .pop_if_empty()
             .push(&format!("{service_account}:generateAccessToken"));
-        let body = serde_json::to_vec(&serde_json::json!({ "scope": [scope] }))
-            .map_err(|_unencodable| ApiError::Malformed)?;
+        let body =
+            serde_json::to_vec(&serde_json::json!({ "delegates": delegates, "scope": [scope] }))
+                .map_err(|_unencodable| ApiError::Malformed)?;
         let response = self
             .client
             .post(url)
-            .bearer_auth(federated.expose())
+            .bearer_auth(token.expose())
             .header(header::CONTENT_TYPE, "application/json")
             .body(body)
             .send()
