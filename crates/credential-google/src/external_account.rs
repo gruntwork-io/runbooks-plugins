@@ -354,6 +354,11 @@ mod tests {
                 "has a token_url other than https://sts.googleapis.com/v1/token",
             ),
             (
+                "token_url",
+                json!("https://sts.us-east1.rep.googleapis.com/v1/token"),
+                "has a token_url other than https://sts.googleapis.com/v1/token",
+            ),
+            (
                 "token_info_url",
                 json!("https://sts.example.invalid/v1/introspect"),
                 "has a token_info_url other than https://sts.googleapis.com/v1/introspect",

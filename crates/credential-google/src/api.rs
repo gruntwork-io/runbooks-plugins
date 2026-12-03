@@ -32,6 +32,9 @@ pub(crate) const INTROSPECT_PATH: &str = "/v1/introspect";
 
 /// The STS host a workforce pool login refreshes and introspects at:
 /// Google's global one, or a regional `sts.REGION.rep.googleapis.com`.
+///
+/// REGION is checked by shape, not against a list, so a region Google lacks
+/// is accepted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StsHost(String);
 
@@ -1141,6 +1144,10 @@ mod tests {
             (
                 "https://sts.europe-west12.rep.googleapis.com/v1/oauthtoken",
                 "sts.europe-west12.rep.googleapis.com",
+            ),
+            (
+                "https://sts.zz-nowhere9.rep.googleapis.com/v1/oauthtoken",
+                "sts.zz-nowhere9.rep.googleapis.com",
             ),
         ];
         for (url, host) in named {
