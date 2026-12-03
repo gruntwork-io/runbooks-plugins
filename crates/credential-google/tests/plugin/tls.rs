@@ -17,7 +17,7 @@ use base64::engine::general_purpose::STANDARD;
 use reqwest::Url;
 use runbooks_credential_google::{
     ApiError, FetchError, GoogleApi, GooglePlugin, HttpApi, MAX_RESPONSE_BYTES,
-    MAX_SUBJECT_TOKEN_BYTES, Network, OAuthError, Secret, SubjectRequest, TokenExchange,
+    MAX_SUBJECT_TOKEN_BYTES, Network, OAuthError, Secret, StsHost, SubjectRequest, TokenExchange,
     TokenRequest,
 };
 use runbooks_plugin_protocol::PROTOCOL_VERSION;
@@ -57,7 +57,7 @@ CN = oauth2.googleapis.com
 basicConstraints = critical,CA:FALSE
 keyUsage = critical,digitalSignature
 extendedKeyUsage = serverAuth
-subjectAltName = DNS:oauth2.googleapis.com,DNS:cloudresourcemanager.googleapis.com,DNS:sts.googleapis.com,DNS:iamcredentials.googleapis.com,DNS:token.actions.example.invalid
+subjectAltName = DNS:oauth2.googleapis.com,DNS:cloudresourcemanager.googleapis.com,DNS:sts.googleapis.com,DNS:sts.us-east1.rep.googleapis.com,DNS:iamcredentials.googleapis.com,DNS:token.actions.example.invalid
 ";
 
 /// An OIDC token request URL, as GitHub Actions gives one.
@@ -86,6 +86,10 @@ const WORKFORCE_TOKEN: &str = "ya29.workforce";
 const WORKFORCE_CLIENT: &str = "Basic Y2xpZW50OnNlY3JldA==";
 const WORKFORCE_PRINCIPAL: &str =
     "principal://iam.googleapis.com/locations/global/workforcePools/pool/subject/ana";
+
+fn global_sts() -> Result<StsHost, &'static str> {
+    StsHost::of_token_url("https://sts.googleapis.com/v1/oauthtoken").ok_or("not an STS token URL")
+}
 
 /// Writes to `dir` a new test CA, `ca.pem`, and a certificate it signs for
 /// Google's API hosts, `google.pem`, with its key, `google-key.pem`. All are
@@ -516,61 +520,67 @@ async fn a_subject_token_is_exchanged_at_sts_and_impersonates_at_iam_credentials
     Ok(())
 }
 
+/// Both calls go to the STS host the login config's `token_url` names.
 #[tokio::test]
-async fn a_workforce_login_is_refreshed_and_introspected_at_sts() -> TestResult {
-    let dir = tempfile::tempdir()?;
-    make_certificates(dir.path())?;
-    let (proxy, seen) = inspecting_proxy(dir.path())?;
-    let api = HttpApi::new(&Network {
-        ca_bundle: Some(fs::read(dir.path().join("ca.pem"))?),
-        proxy: Some(proxy),
-    })?;
-    let client_secret = Secret::new("secret");
-    let token = api
-        .token(TokenRequest::WorkforceRefresh {
-            client_id: "client".to_owned(),
-            client_secret: client_secret.clone(),
-            refresh_token: Secret::new("1//refresh"),
-        })
-        .await?;
-    assert_eq!(token.access_token.expose(), WORKFORCE_TOKEN);
-    let info = api
-        .introspect(&token.access_token, "client", &client_secret)
-        .await?;
-    assert_eq!(
-        (info.subject.as_deref(), info.scopes),
-        (Some(WORKFORCE_PRINCIPAL), vec![CLOUD_PLATFORM.to_owned()])
-    );
-    let inactive = api
-        .introspect(&Secret::new("ya29.expired"), "client", &client_secret)
-        .await;
-    assert!(
-        matches!(inactive, Err(ApiError::Refused(OAuthError::InvalidToken))),
-        "{inactive:?}"
-    );
+async fn a_workforce_login_is_refreshed_and_introspected_at_its_sts() -> TestResult {
+    for host in ["sts.googleapis.com", "sts.us-east1.rep.googleapis.com"] {
+        let sts = StsHost::of_token_url(&format!("https://{host}/v1/oauthtoken"))
+            .ok_or("not an STS token URL")?;
+        let dir = tempfile::tempdir()?;
+        make_certificates(dir.path())?;
+        let (proxy, seen) = inspecting_proxy(dir.path())?;
+        let api = HttpApi::new(&Network {
+            ca_bundle: Some(fs::read(dir.path().join("ca.pem"))?),
+            proxy: Some(proxy),
+        })?;
+        let client_secret = Secret::new("secret");
+        let token = api
+            .token(TokenRequest::WorkforceRefresh {
+                sts: sts.clone(),
+                client_id: "client".to_owned(),
+                client_secret: client_secret.clone(),
+                refresh_token: Secret::new("1//refresh"),
+            })
+            .await?;
+        assert_eq!(token.access_token.expose(), WORKFORCE_TOKEN);
+        let info = api
+            .introspect(&sts, &token.access_token, "client", &client_secret)
+            .await?;
+        assert_eq!(
+            (info.subject.as_deref(), info.scopes),
+            (Some(WORKFORCE_PRINCIPAL), vec![CLOUD_PLATFORM.to_owned()])
+        );
+        let inactive = api
+            .introspect(&sts, &Secret::new("ya29.expired"), "client", &client_secret)
+            .await;
+        assert!(
+            matches!(inactive, Err(ApiError::Refused(OAuthError::InvalidToken))),
+            "{inactive:?}"
+        );
 
-    let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
-    let connect = "CONNECT sts.googleapis.com:443 HTTP/1.1".to_owned();
-    let client = format!("authorization: {WORKFORCE_CLIENT}");
-    let introspect = "POST /v1/introspect HTTP/1.1".to_owned();
-    let hint = "token_type_hint=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token";
-    assert_eq!(
-        seen,
-        [
-            connect.clone(),
-            "POST /v1/oauthtoken HTTP/1.1".to_owned(),
-            client.clone(),
-            "grant_type=refresh_token&refresh_token=1%2F%2Frefresh".to_owned(),
-            connect.clone(),
-            introspect.clone(),
-            client.clone(),
-            format!("token={WORKFORCE_TOKEN}&{hint}"),
-            connect,
-            introspect,
-            client,
-            format!("token=ya29.expired&{hint}"),
-        ]
-    );
+        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let connect = format!("CONNECT {host}:443 HTTP/1.1");
+        let client = format!("authorization: {WORKFORCE_CLIENT}");
+        let introspect = "POST /v1/introspect HTTP/1.1".to_owned();
+        let hint = "token_type_hint=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token";
+        assert_eq!(
+            seen,
+            [
+                connect.clone(),
+                "POST /v1/oauthtoken HTTP/1.1".to_owned(),
+                client.clone(),
+                "grant_type=refresh_token&refresh_token=1%2F%2Frefresh".to_owned(),
+                connect.clone(),
+                introspect.clone(),
+                client.clone(),
+                format!("token={WORKFORCE_TOKEN}&{hint}"),
+                connect,
+                introspect,
+                client,
+                format!("token=ya29.expired&{hint}"),
+            ]
+        );
+    }
     Ok(())
 }
 
@@ -587,7 +597,12 @@ async fn an_introspection_naming_no_plain_user_is_refused() -> TestResult {
     })?;
     for token in ["ya29.nameless", "ya29.escape"] {
         let info = api
-            .introspect(&Secret::new(token), "client", &Secret::new("secret"))
+            .introspect(
+                &global_sts()?,
+                &Secret::new(token),
+                "client",
+                &Secret::new("secret"),
+            )
             .await;
         assert!(matches!(info, Err(ApiError::Unnamed)), "{token}: {info:?}");
     }
@@ -606,6 +621,7 @@ async fn an_introspection_without_a_scope_grants_none() -> TestResult {
     })?;
     let info = api
         .introspect(
+            &global_sts()?,
             &Secret::new("ya29.scopeless"),
             "client",
             &Secret::new("secret"),
@@ -631,6 +647,7 @@ async fn a_workforce_logins_hostile_values_stay_inside_their_fields() -> TestRes
     })?;
     let refused = api
         .token(TokenRequest::WorkforceRefresh {
+            sts: global_sts()?,
             client_id: "a:b\nc\u{e9}".to_owned(),
             client_secret: Secret::new("secret"),
             refresh_token: Secret::new("r&grant_type=x"),

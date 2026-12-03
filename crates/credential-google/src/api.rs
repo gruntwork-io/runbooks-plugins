@@ -24,11 +24,52 @@ const TOKEN_INFO_URL: &str = "https://oauth2.googleapis.com/tokeninfo";
 /// Where every subject token is exchanged. An `external_account` document
 /// that names another `token_url` is refused.
 pub(crate) const STS_URL: &str = "https://sts.googleapis.com/v1/token";
-/// Where every workforce pool user's refresh token is refreshed. A document
-/// that names another `token_url` is refused.
-pub(crate) const STS_OAUTH_TOKEN_URL: &str = "https://sts.googleapis.com/v1/oauthtoken";
 /// STS's token introspection.
 pub(crate) const INTROSPECT_URL: &str = "https://sts.googleapis.com/v1/introspect";
+const GLOBAL_STS: &str = "sts.googleapis.com";
+const OAUTH_TOKEN_PATH: &str = "/v1/oauthtoken";
+pub(crate) const INTROSPECT_PATH: &str = "/v1/introspect";
+
+/// The STS host a workforce pool login refreshes and introspects at:
+/// Google's global one, or a regional `sts.REGION.rep.googleapis.com`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StsHost(String);
+
+impl StsHost {
+    /// The host of `token_url`, if it is `https://HOST/v1/oauthtoken` on
+    /// Google's global STS host or a regional one, whose region is like
+    /// `us-east1`.
+    #[must_use]
+    pub fn of_token_url(token_url: &str) -> Option<Self> {
+        let host = token_url
+            .strip_prefix("https://")?
+            .strip_suffix(OAUTH_TOKEN_PATH)?;
+        let region = host
+            .strip_prefix("sts.")
+            .and_then(|rest| rest.strip_suffix(".rep.googleapis.com"));
+        (host == GLOBAL_STS || region.is_some_and(is_region)).then(|| Self(host.to_owned()))
+    }
+
+    /// The host, such as `sts.us-east1.rep.googleapis.com`.
+    #[must_use]
+    pub fn host(&self) -> &str {
+        &self.0
+    }
+
+    /// `path` on this host.
+    pub(crate) fn url(&self, path: &str) -> String {
+        format!("https://{}{path}", self.0)
+    }
+}
+
+/// `[a-z]+-[a-z]+[0-9]+`, as `us-east1`.
+fn is_region(region: &str) -> bool {
+    let letters = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase());
+    region.split_once('-').is_some_and(|(area, place)| {
+        let name = place.trim_end_matches(|c: char| c.is_ascii_digit());
+        letters(area) && letters(name) && name.len() < place.len()
+    })
+}
 const ACCESS_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
 /// The service accounts a federated token impersonates are under here.
 pub(crate) const SERVICE_ACCOUNTS_URL: &str =
@@ -95,6 +136,8 @@ pub enum TokenRequest {
     /// An `external_account_authorized_user` credential's refresh token,
     /// refreshed at STS.
     WorkforceRefresh {
+        /// The STS host to refresh at.
+        sts: StsHost,
         /// The OAuth client's ID.
         client_id: String,
         /// The OAuth client's secret.
@@ -378,10 +421,11 @@ pub trait GoogleApi: Send + Sync + 'static {
         access_token: &Secret,
     ) -> impl Future<Output = Result<TokenInfo, ApiError>> + Send;
 
-    /// What STS introspection says about `access_token`, asked as the OAuth
-    /// client that refreshed it. An inactive token is refused.
+    /// What `sts`'s introspection says about `access_token`, asked as the
+    /// OAuth client that refreshed it. An inactive token is refused.
     fn introspect(
         &self,
+        sts: &StsHost,
         access_token: &Secret,
         client_id: &str,
         client_secret: &Secret,
@@ -497,12 +541,13 @@ impl GoogleApi for HttpApi {
                 ("refresh_token", refresh_token.expose()),
             ])?),
             TokenRequest::WorkforceRefresh {
+                sts,
                 client_id,
                 client_secret,
                 refresh_token,
             } => self
                 .client
-                .post(STS_OAUTH_TOKEN_URL)
+                .post(sts.url(OAUTH_TOKEN_PATH))
                 .basic_auth(client_id, Some(client_secret.expose()))
                 .body(form(&[
                     ("grant_type", "refresh_token"),
@@ -563,6 +608,7 @@ impl GoogleApi for HttpApi {
 
     async fn introspect(
         &self,
+        sts: &StsHost,
         access_token: &Secret,
         client_id: &str,
         client_secret: &Secret,
@@ -573,7 +619,7 @@ impl GoogleApi for HttpApi {
         ])?;
         let response = self
             .client
-            .post(INTROSPECT_URL)
+            .post(sts.url(INTROSPECT_PATH))
             .basic_auth(client_id, Some(client_secret.expose()))
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .body(body)
@@ -948,7 +994,7 @@ mod tests {
 
     use super::{
         ApiError, GoogleApi, HeaderValue, HttpApi, Network, NetworkError, OAuthError, StatusCode,
-        SubjectRequest, error_from, form, plain,
+        StsHost, SubjectRequest, error_from, form, plain,
     };
     use crate::Secret;
 
@@ -1074,6 +1120,62 @@ mod tests {
         ];
         for name in hidden {
             assert!(!plain(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_token_url_is_sts_on_googles_global_or_a_regional_host() {
+        let named = [
+            (
+                "https://sts.googleapis.com/v1/oauthtoken",
+                "sts.googleapis.com",
+            ),
+            (
+                "https://sts.us-east1.rep.googleapis.com/v1/oauthtoken",
+                "sts.us-east1.rep.googleapis.com",
+            ),
+            (
+                "https://sts.northamerica-northeast2.rep.googleapis.com/v1/oauthtoken",
+                "sts.northamerica-northeast2.rep.googleapis.com",
+            ),
+            (
+                "https://sts.europe-west12.rep.googleapis.com/v1/oauthtoken",
+                "sts.europe-west12.rep.googleapis.com",
+            ),
+        ];
+        for (url, host) in named {
+            assert_eq!(
+                StsHost::of_token_url(url).as_ref().map(StsHost::host),
+                Some(host),
+                "{url}"
+            );
+        }
+        let refused = [
+            "",
+            "https://sts.us-east.rep.googleapis.com/v1/oauthtoken",
+            "https://sts.useast1.rep.googleapis.com/v1/oauthtoken",
+            "https://sts.us-east1-b.rep.googleapis.com/v1/oauthtoken",
+            "https://sts.US-EAST1.rep.googleapis.com/v1/oauthtoken",
+            "https://sts.-east1.rep.googleapis.com/v1/oauthtoken",
+            "https://sts.us-1.rep.googleapis.com/v1/oauthtoken",
+            "https://sts..rep.googleapis.com/v1/oauthtoken",
+            "https://sts.us-east1.rep.example.com/v1/oauthtoken",
+            "https://sts.us-east1.rep.googleapis.com.evil.example/v1/oauthtoken",
+            "https://sts.evil.example/us-east1.rep.googleapis.com/v1/oauthtoken",
+            "https://user@sts.us-east1.rep.googleapis.com/v1/oauthtoken",
+            "https://sts.us-east1.rep.googleapis.com./v1/oauthtoken",
+            "http://sts.us-east1.rep.googleapis.com/v1/oauthtoken",
+            "http://sts.googleapis.com/v1/oauthtoken",
+            "https://sts.us-east1.rep.googleapis.com:8443/v1/oauthtoken",
+            "https://sts.us-east1.rep.googleapis.com:443/v1/oauthtoken",
+            "https://sts.us-east1.rep.googleapis.com/v1/token",
+            "https://sts.us-east1.rep.googleapis.com/v1/oauthtoken/",
+            "https://sts.us-east1.rep.googleapis.com/v1/oauthtoken?x=1",
+            "https://sts.us-east1.rep.mtls.googleapis.com/v1/oauthtoken",
+            "https://sts.mtls.googleapis.com/v1/oauthtoken",
+        ];
+        for url in refused {
+            assert_eq!(StsHost::of_token_url(url), None, "{url}");
         }
     }
 

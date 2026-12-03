@@ -16,7 +16,7 @@ use jsonschema::{Draft, Registry, Validator};
 use reqwest::Url;
 use runbooks_credential_google::{
     ApiError, FetchError, GoogleApi, GooglePlugin, Host, OAuthError, Project, ProjectPage, Secret,
-    SubjectRequest, Token, TokenExchange, TokenInfo, TokenRequest,
+    StsHost, SubjectRequest, Token, TokenExchange, TokenInfo, TokenRequest,
 };
 use runbooks_plugin_protocol::PROTOCOL_VERSION;
 use runbooks_plugin_transport::{OwnerOnly, ServeError, serve};
@@ -238,6 +238,7 @@ impl GoogleApi for Google {
         let key = match &request {
             TokenRequest::Refresh { refresh_token, .. } => refresh_token.expose().to_owned(),
             TokenRequest::WorkforceRefresh {
+                sts,
                 client_id,
                 refresh_token,
                 ..
@@ -245,7 +246,7 @@ impl GoogleApi for Google {
                 self.with(|state| {
                     state
                         .federation
-                        .push(format!("refresh at STS for {client_id}"));
+                        .push(format!("refresh at {} for {client_id}", sts.host()));
                 });
                 refresh_token.expose().to_owned()
             }
@@ -303,15 +304,17 @@ impl GoogleApi for Google {
     /// none is refused as [`ApiError::Unnamed`].
     fn introspect(
         &self,
+        sts: &StsHost,
         access_token: &Secret,
         client_id: &str,
         _client_secret: &Secret,
     ) -> impl Future<Output = Result<TokenInfo, ApiError>> + Send {
         let token = access_token.expose();
         self.with(|state| {
-            state
-                .federation
-                .push(format!("introspect {token} for {client_id}"));
+            state.federation.push(format!(
+                "introspect {token} at {} for {client_id}",
+                sts.host()
+            ));
         });
         future::ready(
             self.grant_for(access_token)

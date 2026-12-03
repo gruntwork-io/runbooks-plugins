@@ -25,8 +25,8 @@ mod workforce;
 
 pub use api::{
     ApiError, FetchError, GoogleApi, HttpApi, MAX_RESPONSE_BYTES, MAX_SUBJECT_TOKEN_BYTES, Network,
-    NetworkError, OAuthError, Project, ProjectPage, SubjectRequest, SubjectRequestError, TIMEOUT,
-    TOKEN_URL, Token, TokenExchange, TokenInfo, TokenRequest,
+    NetworkError, OAuthError, Project, ProjectPage, StsHost, SubjectRequest, SubjectRequestError,
+    TIMEOUT, TOKEN_URL, Token, TokenExchange, TokenInfo, TokenRequest,
 };
 pub use plugin::{Connect, GooglePlugin, Host, MAX_PAGES, MAX_PROJECTS};
 pub use secret::Secret;

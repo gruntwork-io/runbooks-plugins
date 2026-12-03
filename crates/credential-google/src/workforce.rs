@@ -4,13 +4,10 @@
 use serde_json::{Map, Value};
 
 use crate::Secret;
-use crate::api::{INTROSPECT_URL, STS_OAUTH_TOKEN_URL, TokenRequest};
-use crate::credential::{
-    DocumentError, UNIVERSE_DOMAIN, absent_or, exactly, optional, required, string,
-};
+use crate::api::{INTROSPECT_PATH, StsHost, TokenRequest};
+use crate::credential::{DocumentError, UNIVERSE_DOMAIN, absent_or, optional, required, string};
 
-/// Where a `revoke_url` may point. The plugin never calls it.
-const REVOKE_URL_PREFIX: &str = "https://sts.googleapis.com/";
+const TOKEN_URLS: &str = "https://sts.googleapis.com/v1/oauthtoken or https://sts.REGION.rep.googleapis.com/v1/oauthtoken";
 /// What gcloud runs to write this document.
 pub(crate) const POOL_LOGIN: &str =
     "gcloud auth application-default login --login-config=LOGIN_CONFIG_FILE";
@@ -18,6 +15,7 @@ pub(crate) const POOL_LOGIN: &str =
 /// A workforce pool user's sign-in.
 #[derive(Clone, Debug)]
 pub(crate) struct WorkforceLogin {
+    pub(crate) sts: StsHost,
     pub(crate) client_id: String,
     pub(crate) client_secret: Secret,
     refresh_token: Secret,
@@ -26,15 +24,22 @@ pub(crate) struct WorkforceLogin {
 
 impl WorkforceLogin {
     /// Every URL the document names must be Google's own, since a run's tools
-    /// send the refresh token to them.
+    /// send the refresh token to them. Its STS URLs share `token_url`'s host.
     pub(crate) fn parse(fields: &Map<String, Value>) -> Result<Self, DocumentError> {
-        exactly(fields, "token_url", STS_OAUTH_TOKEN_URL)?;
-        absent_or(fields, "token_info_url", INTROSPECT_URL)?;
+        let sts = StsHost::of_token_url(&required(fields, "token_url")?)
+            .ok_or(DocumentError::NotGoogle("token_url", TOKEN_URLS))?;
+        if optional(fields, "token_info_url")?.is_some_and(|url| url != sts.url(INTROSPECT_PATH)) {
+            return Err(DocumentError::NotGoogle(
+                "token_info_url",
+                "/v1/introspect on token_url's host",
+            ));
+        }
         absent_or(fields, "universe_domain", UNIVERSE_DOMAIN)?;
-        if optional(fields, "revoke_url")?.is_some_and(|url| !url.starts_with(REVOKE_URL_PREFIX)) {
-            return Err(DocumentError::NotUnder("revoke_url", REVOKE_URL_PREFIX));
+        if optional(fields, "revoke_url")?.is_some_and(|url| !url.starts_with(&sts.url("/"))) {
+            return Err(DocumentError::NotUnder("revoke_url", "token_url's host"));
         }
         Ok(Self {
+            sts,
             client_id: required(fields, "client_id")?,
             client_secret: Secret::new(required(fields, "client_secret")?),
             refresh_token: Secret::new(required(fields, "refresh_token")?),
@@ -44,6 +49,7 @@ impl WorkforceLogin {
 
     pub(crate) fn token_request(&self) -> TokenRequest {
         TokenRequest::WorkforceRefresh {
+            sts: self.sts.clone(),
             client_id: self.client_id.clone(),
             client_secret: self.client_secret.clone(),
             refresh_token: self.refresh_token.clone(),
@@ -102,6 +108,46 @@ mod tests {
             );
         }
         parsed(&json!({ "revoke_url": "https://sts.googleapis.com/v1/revoke" }))?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_regional_login_keeps_every_sts_url_on_its_host() -> Result<(), DocumentError> {
+        let regional = |path: &str| format!("https://sts.us-east1.rep.googleapis.com{path}");
+        let (token_url, introspect) = (regional("/v1/oauthtoken"), regional("/v1/introspect"));
+        let login = parsed(&json!({
+            "token_url": token_url,
+            "token_info_url": introspect,
+            "revoke_url": regional("/v1/revoke"),
+        }))?;
+        assert_eq!(login.sts.host(), "sts.us-east1.rep.googleapis.com");
+        for (field, changes) in [
+            (
+                "token_info_url",
+                json!({
+                    "token_url": token_url,
+                    "token_info_url": "https://sts.googleapis.com/v1/introspect",
+                }),
+            ),
+            (
+                "revoke_url",
+                json!({
+                    "token_url": token_url,
+                    "token_info_url": introspect,
+                    "revoke_url": "https://sts.googleapis.com/v1/revoke",
+                }),
+            ),
+        ] {
+            let error = parsed(&changes).err();
+            assert!(
+                matches!(
+                    error,
+                    Some(DocumentError::NotGoogle(name, _) | DocumentError::NotUnder(name, _))
+                        if name == field
+                ),
+                "{field}: {error:?}"
+            );
+        }
         Ok(())
     }
 

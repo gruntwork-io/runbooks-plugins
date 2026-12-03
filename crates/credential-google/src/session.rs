@@ -179,7 +179,7 @@ impl<A: GoogleApi> Prover<'_, A> {
         let info = match credential.workforce_login() {
             Some(login) => {
                 self.api
-                    .introspect(&token, &login.client_id, &login.client_secret)
+                    .introspect(&login.sts, &token, &login.client_id, &login.client_secret)
                     .await
             }
             None => self.api.token_info(&token).await,
