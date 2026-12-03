@@ -66,19 +66,20 @@ impl Root {
         self.0.join("configurations")
     }
 
-    /// The configuration gcloud uses: [`CONFIGURATION_VAR`], then the
-    /// `active_config` file, then `default`.
-    pub(crate) async fn active_name(&self, env: &HashMap<String, String>) -> String {
+    /// The configuration [`CONFIGURATION_VAR`], else the `active_config`
+    /// file, names. `None` when neither does, and gcloud uses
+    /// [`ConfigurationName::gcloud_default`].
+    pub(crate) async fn active_name(&self, env: &HashMap<String, String>) -> Option<String> {
         if let Some(name) = env
             .get(CONFIGURATION_VAR)
             .map(|name| name.trim())
             .filter(|name| !name.is_empty())
         {
-            return name.to_owned();
+            return Some(name.to_owned());
         }
         match files::read_text(&self.0.join("active_config"), MAX_CONFIGURATION_BYTES).await {
-            Ok(text) if !text.trim().is_empty() => text.trim().to_owned(),
-            Ok(_) | Err(_) => "default".to_owned(),
+            Ok(text) if !text.trim().is_empty() => Some(text.trim().to_owned()),
+            Ok(_) | Err(_) => None,
         }
     }
 
@@ -95,12 +96,14 @@ impl Root {
         }
     }
 
-    /// The names of the configurations that exist, sorted, for an error.
+    /// The names of the configurations that exist and could be named, sorted,
+    /// for an error.
     pub(crate) async fn configuration_names(&self) -> Vec<String> {
         let mut names: Vec<String> = files::list_dir(&self.configurations(), MAX_LISTED)
             .await
             .into_iter()
             .filter_map(|file| file.strip_prefix("config_").map(str::to_owned))
+            .filter(|name| ConfigurationName::parse(name.clone()).is_ok())
             .collect();
         names.sort_unstable();
         names
@@ -150,6 +153,11 @@ impl ConfigurationName {
         if valid { Ok(Self(name)) } else { Err(name) }
     }
 
+    /// The configuration gcloud uses when nothing names one.
+    pub(crate) fn gcloud_default() -> Self {
+        Self("default".to_owned())
+    }
+
     pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
@@ -159,19 +167,23 @@ impl ConfigurationName {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Configuration {
     pub(crate) name: ConfigurationName,
+    /// The account it was set up for.
+    pub(crate) account: Option<String>,
     pub(crate) project: Option<String>,
     pub(crate) region: Option<String>,
     pub(crate) zone: Option<String>,
 }
 
 impl Configuration {
-    /// Reads `core/project`, `compute/region` and `compute/zone` from the
-    /// INI text. A line that isn't a section or a `key = value` is skipped,
-    /// so a damaged file reads as one with fewer settings.
+    /// Reads `core/account`, `core/project`, `compute/region` and
+    /// `compute/zone` from the INI text. A line that isn't a section or a
+    /// `key = value` is skipped, so a damaged file reads as one with fewer
+    /// settings.
     fn parse(name: ConfigurationName, text: &str) -> Self {
         let mut section = "";
         let mut configuration = Self {
             name,
+            account: None,
             project: None,
             region: None,
             zone: None,
@@ -192,6 +204,7 @@ impl Configuration {
             };
             let value = Some(value.trim().to_owned()).filter(|value| !value.is_empty());
             match (section, key.trim()) {
+                ("core", "account") => configuration.account = value,
                 ("core", "project") => configuration.project = value,
                 ("compute", "region") => configuration.region = value,
                 ("compute", "zone") => configuration.zone = value,
@@ -248,7 +261,7 @@ mod tests {
     }
 
     #[test]
-    fn a_configuration_reads_its_project_region_and_zone() -> Result<(), String> {
+    fn a_configuration_reads_its_account_project_region_and_zone() -> Result<(), String> {
         let text = "[core]\naccount = a@example.com\nproject = sandbox-1234\n\n# note\n[compute]\nregion=europe-west1\nzone =\nnot a setting\n";
         let name = ConfigurationName::parse("dev".to_owned())?;
         let configuration = Configuration::parse(name.clone(), text);
@@ -256,6 +269,7 @@ mod tests {
             configuration,
             Configuration {
                 name,
+                account: Some("a@example.com".to_owned()),
                 project: Some("sandbox-1234".to_owned()),
                 region: Some("europe-west1".to_owned()),
                 zone: None,
