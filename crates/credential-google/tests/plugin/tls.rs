@@ -12,10 +12,13 @@ use std::thread;
 
 use std::collections::BTreeMap;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use reqwest::Url;
 use runbooks_credential_google::{
     ApiError, FetchError, GoogleApi, GooglePlugin, HttpApi, MAX_RESPONSE_BYTES,
-    MAX_SUBJECT_TOKEN_BYTES, Network, Secret, SubjectRequest, TokenExchange,
+    MAX_SUBJECT_TOKEN_BYTES, Network, OAuthError, Secret, SubjectRequest, TokenExchange,
+    TokenRequest,
 };
 use runbooks_plugin_protocol::PROTOCOL_VERSION;
 use rustls::pki_types::pem::PemObject;
@@ -78,6 +81,11 @@ const MAX_HEAD: u64 = 64 * 1024;
 
 const FEDERATED_TOKEN: &str = "ya29.SENTINEL-FEDERATED";
 const IMPERSONATED_TOKEN: &str = "ya29.impersonated";
+const WORKFORCE_TOKEN: &str = "ya29.workforce";
+/// `client:secret`, as HTTP Basic sends it.
+const WORKFORCE_CLIENT: &str = "Basic Y2xpZW50OnNlY3JldA==";
+const WORKFORCE_PRINCIPAL: &str =
+    "principal://iam.googleapis.com/locations/global/workforcePools/pool/subject/ana";
 
 /// Writes to `dir` a new test CA, `ca.pem`, and a certificate it signs for
 /// Google's API hosts, `google.pem`, with its key, `google-key.pem`. All are
@@ -164,6 +172,44 @@ fn inspecting_proxy(dir: &Path) -> TestResult<(String, Arc<Mutex<Vec<String>>>)>
     Ok((url, lines))
 }
 
+/// STS's refresh of a workforce pool user, or its introspection: active for
+/// [`WORKFORCE_TOKEN`] alone. Both take the client in a Basic header.
+fn workforce_answer(request: &Head) -> (&'static str, String) {
+    if request.header("authorization") != Some(WORKFORCE_CLIENT) {
+        return (
+            "401 Unauthorized",
+            json!({"error": "invalid_client"}).to_string(),
+        );
+    }
+    if request.line.starts_with("POST /v1/oauthtoken ") {
+        let token = json!({
+            "access_token": WORKFORCE_TOKEN,
+            "expires_in": 3599,
+            "token_type": "Bearer",
+        });
+        return ("200 OK", token.to_string());
+    }
+    let body = String::from_utf8_lossy(&request.body);
+    let token = body
+        .split('&')
+        .next()
+        .and_then(|field| field.strip_prefix("token="));
+    let info = match token {
+        Some(WORKFORCE_TOKEN) => json!({
+            "active": true,
+            "client_id": "client",
+            "exp": NOW + 3599,
+            "scope": CLOUD_PLATFORM,
+            "username": WORKFORCE_PRINCIPAL,
+        }),
+        Some("ya29.nameless") => json!({"active": true, "scope": CLOUD_PLATFORM}),
+        Some("ya29.scopeless") => json!({"active": true, "username": WORKFORCE_PRINCIPAL}),
+        Some("ya29.escape") => json!({"active": true, "username": "ana\u{1b}[2J\nroot"}),
+        _ => json!({"active": false}),
+    };
+    ("200 OK", info.to_string())
+}
+
 /// Accepts the tunnel `stream` asks for but reaches nowhere: it answers the
 /// one request inside itself as Google would, from the answers in Google's
 /// reference docs.
@@ -185,7 +231,13 @@ fn tunnel(
     let (status, body) = answer(&request);
     {
         let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
-        seen.push(request.line);
+        seen.push(request.line.clone());
+        if let Some(basic) = request
+            .header("authorization")
+            .filter(|value| value.starts_with("Basic "))
+        {
+            seen.push(format!("authorization: {basic}"));
+        }
         if !request.body.is_empty() {
             seen.push(String::from_utf8_lossy(&request.body).into_owned());
         }
@@ -240,6 +292,11 @@ fn answer(request: &Head) -> (&'static str, String) {
             "expires_in": 3599,
         });
         return ("200 OK", token.to_string());
+    }
+    if request.line.starts_with("POST /v1/oauthtoken ")
+        || request.line.starts_with("POST /v1/introspect ")
+    {
+        return workforce_answer(request);
     }
     if request.line.contains(":generateAccessToken ") {
         if bearer != Some(&format!("Bearer {FEDERATED_TOKEN}")) {
@@ -455,6 +512,147 @@ async fn a_subject_token_is_exchanged_at_sts_and_impersonates_at_iam_credentials
     assert_eq!(
         serde_json::from_str::<Value>(body)?,
         json!({"delegates": [delegate], "scope": [CLOUD_PLATFORM]})
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_workforce_login_is_refreshed_and_introspected_at_sts() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    make_certificates(dir.path())?;
+    let (proxy, seen) = inspecting_proxy(dir.path())?;
+    let api = HttpApi::new(&Network {
+        ca_bundle: Some(fs::read(dir.path().join("ca.pem"))?),
+        proxy: Some(proxy),
+    })?;
+    let client_secret = Secret::new("secret");
+    let token = api
+        .token(TokenRequest::WorkforceRefresh {
+            client_id: "client".to_owned(),
+            client_secret: client_secret.clone(),
+            refresh_token: Secret::new("1//refresh"),
+        })
+        .await?;
+    assert_eq!(token.access_token.expose(), WORKFORCE_TOKEN);
+    let info = api
+        .introspect(&token.access_token, "client", &client_secret)
+        .await?;
+    assert_eq!(
+        (info.subject.as_deref(), info.scopes),
+        (Some(WORKFORCE_PRINCIPAL), vec![CLOUD_PLATFORM.to_owned()])
+    );
+    let inactive = api
+        .introspect(&Secret::new("ya29.expired"), "client", &client_secret)
+        .await;
+    assert!(
+        matches!(inactive, Err(ApiError::Refused(OAuthError::InvalidToken))),
+        "{inactive:?}"
+    );
+
+    let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let connect = "CONNECT sts.googleapis.com:443 HTTP/1.1".to_owned();
+    let client = format!("authorization: {WORKFORCE_CLIENT}");
+    let introspect = "POST /v1/introspect HTTP/1.1".to_owned();
+    let hint = "token_type_hint=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token";
+    assert_eq!(
+        seen,
+        [
+            connect.clone(),
+            "POST /v1/oauthtoken HTTP/1.1".to_owned(),
+            client.clone(),
+            "grant_type=refresh_token&refresh_token=1%2F%2Frefresh".to_owned(),
+            connect.clone(),
+            introspect.clone(),
+            client.clone(),
+            format!("token={WORKFORCE_TOKEN}&{hint}"),
+            connect,
+            introspect,
+            client,
+            format!("token=ya29.expired&{hint}"),
+        ]
+    );
+    Ok(())
+}
+
+/// Introspection names the user, so an answer naming none, or one that
+/// can't be shown as is, is refused.
+#[tokio::test]
+async fn an_introspection_naming_no_plain_user_is_refused() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    make_certificates(dir.path())?;
+    let (proxy, _seen) = inspecting_proxy(dir.path())?;
+    let api = HttpApi::new(&Network {
+        ca_bundle: Some(fs::read(dir.path().join("ca.pem"))?),
+        proxy: Some(proxy),
+    })?;
+    for token in ["ya29.nameless", "ya29.escape"] {
+        let info = api
+            .introspect(&Secret::new(token), "client", &Secret::new("secret"))
+            .await;
+        assert!(matches!(info, Err(ApiError::Unnamed)), "{token}: {info:?}");
+    }
+    Ok(())
+}
+
+/// RFC 7662 makes `scope` optional. An introspection without one grants none.
+#[tokio::test]
+async fn an_introspection_without_a_scope_grants_none() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    make_certificates(dir.path())?;
+    let (proxy, _seen) = inspecting_proxy(dir.path())?;
+    let api = HttpApi::new(&Network {
+        ca_bundle: Some(fs::read(dir.path().join("ca.pem"))?),
+        proxy: Some(proxy),
+    })?;
+    let info = api
+        .introspect(
+            &Secret::new("ya29.scopeless"),
+            "client",
+            &Secret::new("secret"),
+        )
+        .await?;
+    assert_eq!(
+        (info.subject.as_deref(), info.scopes.len()),
+        (Some(WORKFORCE_PRINCIPAL), 0)
+    );
+    Ok(())
+}
+
+/// A client ID and refresh token holding separators reach STS encoded, as
+/// one Basic header and one form field each.
+#[tokio::test]
+async fn a_workforce_logins_hostile_values_stay_inside_their_fields() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    make_certificates(dir.path())?;
+    let (proxy, seen) = inspecting_proxy(dir.path())?;
+    let api = HttpApi::new(&Network {
+        ca_bundle: Some(fs::read(dir.path().join("ca.pem"))?),
+        proxy: Some(proxy),
+    })?;
+    let refused = api
+        .token(TokenRequest::WorkforceRefresh {
+            client_id: "a:b\nc\u{e9}".to_owned(),
+            client_secret: Secret::new("secret"),
+            refresh_token: Secret::new("r&grant_type=x"),
+        })
+        .await;
+    assert!(
+        matches!(refused, Err(ApiError::Refused(OAuthError::InvalidClient))),
+        "{refused:?}"
+    );
+    let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let basic = format!(
+        "authorization: Basic {}",
+        STANDARD.encode("a:b\nc\u{e9}:secret")
+    );
+    assert_eq!(
+        seen,
+        [
+            "CONNECT sts.googleapis.com:443 HTTP/1.1",
+            "POST /v1/oauthtoken HTTP/1.1",
+            basic.as_str(),
+            "grant_type=refresh_token&refresh_token=r%26grant_type%3Dx",
+        ]
     );
     Ok(())
 }

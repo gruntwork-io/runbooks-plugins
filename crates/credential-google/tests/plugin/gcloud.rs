@@ -376,7 +376,9 @@ async fn a_configuration_set_up_for_another_user_is_refused() -> TestResult {
         let message = at(error, "/message");
         let message = message.as_str().unwrap_or_default();
         assert!(
-            message.contains("ana@example.org") && message.contains(USER_EMAIL),
+            message.contains("ana@example.org")
+                && message.contains(USER_EMAIL)
+                && message.ends_with("with: gcloud auth application-default login"),
             "{error}"
         );
     };

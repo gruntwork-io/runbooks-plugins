@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use runbooks_plugin_protocol::credential::ErrorKind;
+use runbooks_plugin_protocol::credential::{ErrorKind, IdentityKind};
 use runbooks_plugin_transport::PluginError;
 use serde_json::{Map, Value};
 
@@ -12,6 +12,7 @@ use crate::api::{ApiError, GoogleApi, OAuthError, TOKEN_URL, TokenRequest, is_go
 use crate::crypto::{self, CryptoError, JwtClaims};
 use crate::external_account::{self, ExternalAccount};
 use crate::impersonated::{self, Impersonated};
+use crate::workforce::{POOL_LOGIN, WorkforceLogin};
 
 pub(crate) const CLOUD_PLATFORM_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
 /// The only `universe_domain` a document may name.
@@ -20,6 +21,7 @@ pub(crate) const UNIVERSE_DOMAIN: &str = "googleapis.com";
 pub(crate) const MAX_DOCUMENT_BYTES: usize = 64 * 1024;
 /// How long a service account's assertion asks its token to last.
 const ASSERTION_SECONDS: i64 = 3600;
+const SERVICE_ACCOUNT_EMAIL_SUFFIX: &str = ".gserviceaccount.com";
 
 /// A credential the plugin can get access tokens from.
 #[derive(Clone, Debug)]
@@ -43,6 +45,7 @@ pub(crate) enum DocumentKind {
     AuthorizedUser(UserLogin),
     ExternalAccount(ExternalAccount),
     Impersonated(Impersonated),
+    Workforce(WorkforceLogin),
 }
 
 /// A `service_account` document.
@@ -112,6 +115,7 @@ pub(crate) enum CredentialType {
     AuthorizedUser,
     ExternalAccount,
     ImpersonatedServiceAccount,
+    WorkforceUser,
     AccessToken,
 }
 
@@ -120,18 +124,28 @@ impl CredentialType {
         match self {
             Self::ServiceAccount => "service_account",
             Self::AuthorizedUser => "authorized_user",
-            Self::ExternalAccount => "external_account",
+            Self::ExternalAccount | Self::WorkforceUser => "external_account",
             Self::ImpersonatedServiceAccount => "impersonated_service_account",
             Self::AccessToken => "access_token",
         }
     }
 
-    /// A service account's tokens are minted for cloud-platform alone, so
-    /// they are exempt from the `scopes` requirement.
-    pub(crate) const fn is_service_account(self) -> bool {
+    /// Who `principal` is. A service account's tokens are minted for
+    /// cloud-platform alone, so it is exempt from the `scopes` requirement.
+    /// A user login or a bare token may belong to one, as its email says. A
+    /// workforce pool's identity provider names its subjects, so a pool
+    /// login is always a user.
+    pub(crate) fn identity_kind(self, principal: &str) -> IdentityKind {
         match self {
-            Self::ServiceAccount | Self::ExternalAccount | Self::ImpersonatedServiceAccount => true,
-            Self::AuthorizedUser | Self::AccessToken => false,
+            Self::ServiceAccount | Self::ExternalAccount | Self::ImpersonatedServiceAccount => {
+                IdentityKind::ServiceAccount
+            }
+            Self::AuthorizedUser | Self::AccessToken
+                if principal.ends_with(SERVICE_ACCOUNT_EMAIL_SUFFIX) =>
+            {
+                IdentityKind::ServiceAccount
+            }
+            Self::AuthorizedUser | Self::AccessToken | Self::WorkforceUser => IdentityKind::User,
         }
     }
 }
@@ -145,7 +159,19 @@ impl Credential {
                 DocumentKind::AuthorizedUser(_) => CredentialType::AuthorizedUser,
                 DocumentKind::ExternalAccount(_) => CredentialType::ExternalAccount,
                 DocumentKind::Impersonated(_) => CredentialType::ImpersonatedServiceAccount,
+                DocumentKind::Workforce(_) => CredentialType::WorkforceUser,
             },
+        }
+    }
+
+    /// The workforce pool sign-in this credential is, if it is one.
+    pub(crate) const fn workforce_login(&self) -> Option<&WorkforceLogin> {
+        match self {
+            Self::Document(Document {
+                kind: DocumentKind::Workforce(login),
+                ..
+            }) => Some(login),
+            Self::Document(_) | Self::AccessToken(_) => None,
         }
     }
 
@@ -157,6 +183,7 @@ impl Credential {
                 DocumentKind::ServiceAccount(key) => key.project_id.clone(),
                 DocumentKind::AuthorizedUser(login) => login.quota_project_id.clone(),
                 DocumentKind::Impersonated(impersonated) => impersonated.quota_project_id.clone(),
+                DocumentKind::Workforce(login) => login.quota_project_id.clone(),
                 DocumentKind::ExternalAccount(_) => None,
             },
         }
@@ -193,6 +220,8 @@ pub(crate) enum DocumentError {
     KeysDifferOnlyInCase,
     #[error("has an object key that isn't ASCII")]
     NonAsciiKey,
+    #[error("has a {0} that isn't a string with text in it")]
+    NotAString(&'static str),
     #[error("has a {0} that isn't an https URL on googleapis.com or accounts.google.com")]
     NotGoogleHost(&'static str),
     #[error(
@@ -200,13 +229,17 @@ pub(crate) enum DocumentError {
     )]
     NoType,
     #[error(
-        "has type {0}, which this plugin can't use: expected service_account, authorized_user, external_account or impersonated_service_account"
+        "has type {0}, which this plugin can't use: expected service_account, authorized_user, external_account, external_account_authorized_user or impersonated_service_account"
     )]
     UnsupportedType(String),
     #[error("has source_credentials that {0}")]
     InSource(Box<Self>),
-    #[error("has type {0}: expected authorized_user or service_account")]
+    #[error(
+        "has type {0}: expected authorized_user, service_account or external_account_authorized_user"
+    )]
     NotImpersonationSource(String),
+    #[error("has a {0} that isn't under {1}")]
+    NotUnder(&'static str, &'static str),
     #[error("has delegates that are not a list of service account names")]
     BadDelegates,
     #[error("has type {0}: expected a service account key, of type service_account")]
@@ -278,6 +311,9 @@ fn parse(text: String, accepted: Accepted) -> Result<Document, DocumentError> {
         (Some("impersonated_service_account"), Accepted::AnyDocument) => {
             DocumentKind::Impersonated(impersonated::parse(&fields)?)
         }
+        (Some("external_account_authorized_user"), Accepted::AnyDocument) => {
+            DocumentKind::Workforce(WorkforceLogin::parse(&fields)?)
+        }
         (Some(other), Accepted::ServiceAccountKey) => {
             return Err(DocumentError::NotServiceAccountKey(type_name(other)));
         }
@@ -322,9 +358,21 @@ pub(crate) fn absent_or_google_url(
     fields: &Map<String, Value>,
     name: &'static str,
 ) -> Result<(), DocumentError> {
-    match string(fields, name) {
+    match optional(fields, name)? {
         Some(url) if !is_google_url(&url) => Err(DocumentError::NotGoogleHost(name)),
         Some(_) | None => Ok(()),
+    }
+}
+
+/// A field that is absent or null, or else a string with text, trimmed.
+pub(crate) fn optional(
+    fields: &Map<String, Value>,
+    name: &'static str,
+) -> Result<Option<String>, DocumentError> {
+    match fields.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) if !text.trim().is_empty() => Ok(Some(text.trim().to_owned())),
+        Some(_) => Err(DocumentError::NotAString(name)),
     }
 }
 
@@ -362,9 +410,9 @@ pub(crate) fn absent_or(
     name: &'static str,
     expected: &'static str,
 ) -> Result<(), DocumentError> {
-    match string(fields, name) {
-        None => Ok(()),
-        Some(_) => exactly(fields, name, expected),
+    match optional(fields, name)? {
+        Some(value) if value != expected => Err(DocumentError::NotGoogle(name, expected)),
+        Some(_) | None => Ok(()),
     }
 }
 
@@ -390,6 +438,7 @@ pub(crate) enum Origin {
     Adc,
     ServiceAccountKey,
     ExternalAccount,
+    WorkforcePool,
     AccessToken,
 }
 
@@ -402,6 +451,7 @@ impl Origin {
                 DocumentKind::AuthorizedUser(_) => Self::Adc,
                 DocumentKind::ExternalAccount(_) => Self::ExternalAccount,
                 DocumentKind::Impersonated(impersonated) => impersonated.origin(),
+                DocumentKind::Workforce(_) => Self::WorkforcePool,
             },
         }
     }
@@ -424,6 +474,7 @@ pub(crate) async fn access_token<A: GoogleApi>(
             DocumentKind::Impersonated(impersonated) => {
                 return impersonated::access_token(api, now_unix, impersonated).await;
             }
+            DocumentKind::Workforce(login) => login.token_request(),
         },
     };
     let token = api
@@ -463,6 +514,21 @@ pub(crate) fn api_error(error: &ApiError, origin: Origin) -> PluginError {
         (ApiError::Refused(OAuthError::InvalidGrant), Origin::ServiceAccountKey) => (
             ErrorKind::Expired,
             "This service account key has been disabled, deleted, or revoked. Generate a new key, or check that the service account still exists.".to_owned(),
+        ),
+        (
+            ApiError::Refused(OAuthError::InvalidGrant | OAuthError::InvalidToken),
+            Origin::WorkforcePool,
+        ) => (
+            ErrorKind::Expired,
+            format!(
+                "Your workforce pool sign-in has expired or been revoked. Run `{POOL_LOGIN}` to sign in again."
+            ),
+        ),
+        (ApiError::Refused(OAuthError::InvalidClient), Origin::WorkforcePool) => (
+            ErrorKind::AccessDenied,
+            format!(
+                "Google's Security Token Service refused the workforce pool sign-in's OAuth client. Run `{POOL_LOGIN}` to sign in again."
+            ),
         ),
         (ApiError::Refused(OAuthError::InvalidGrant), Origin::ExternalAccount) => (
             ErrorKind::AccessDenied,
@@ -511,6 +577,10 @@ pub(crate) fn api_error(error: &ApiError, origin: Origin) -> PluginError {
             format!(
                 "Google refused the plugin's request with HTTP {status}. Report this as a bug in the Google plugin."
             ),
+        ),
+        (ApiError::Unnamed, _) => (
+            ErrorKind::AccessDenied,
+            format!("{error}. Check the workforce pool provider's google.subject mapping."),
         ),
         (ApiError::Connect | ApiError::TooLarge | ApiError::Malformed, _) => (
             ErrorKind::Network,
@@ -567,13 +637,15 @@ pub(crate) fn denies_project(error: &ApiError) -> bool {
 mod tests {
     use runbooks_plugin_protocol::credential::ErrorKind;
 
+    use runbooks_plugin_protocol::credential::IdentityKind;
+
     use super::{
-        DocumentError, DocumentKind, Origin, ServiceAccountKey, api_error, denies_project,
-        parse_document,
+        CredentialType, DocumentError, DocumentKind, Origin, ServiceAccountKey, api_error,
+        denies_project, parse_document,
     };
     use serde_json::json;
 
-    use crate::api::ApiError;
+    use crate::api::{ApiError, OAuthError};
 
     #[test]
     fn a_document_error_never_quotes_the_document() {
@@ -670,6 +742,42 @@ mod tests {
         }
         for code in [400, 404, 411] {
             assert_eq!(kind(code), ErrorKind::Internal, "{code}");
+        }
+    }
+
+    #[test]
+    fn only_a_user_login_or_bare_token_takes_its_kind_from_its_email() {
+        let (service, user) = (IdentityKind::ServiceAccount, IdentityKind::User);
+        for (credential, kinds) in [
+            (CredentialType::ServiceAccount, [service, service]),
+            (CredentialType::ExternalAccount, [service, service]),
+            (
+                CredentialType::ImpersonatedServiceAccount,
+                [service, service],
+            ),
+            (CredentialType::AuthorizedUser, [service, user]),
+            (CredentialType::AccessToken, [service, user]),
+            (CredentialType::WorkforceUser, [user, user]),
+        ] {
+            let found = ["x@p.iam.gserviceaccount.com", "ana@example.com"]
+                .map(|principal| credential.identity_kind(principal));
+            assert_eq!(found, kinds, "{credential:?}");
+        }
+    }
+
+    #[test]
+    fn a_refused_workforce_login_says_to_sign_in_with_the_login_config() {
+        for error in [
+            OAuthError::InvalidGrant,
+            OAuthError::InvalidToken,
+            OAuthError::InvalidClient,
+        ] {
+            let refusal = api_error(&ApiError::Refused(error), Origin::WorkforcePool);
+            assert!(
+                refusal.message().contains("--login-config"),
+                "{error}: {}",
+                refusal.message()
+            );
         }
     }
 }

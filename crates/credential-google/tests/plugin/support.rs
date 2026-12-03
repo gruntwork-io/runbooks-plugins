@@ -237,6 +237,18 @@ impl GoogleApi for Google {
     fn token(&self, request: TokenRequest) -> impl Future<Output = Result<Token, ApiError>> + Send {
         let key = match &request {
             TokenRequest::Refresh { refresh_token, .. } => refresh_token.expose().to_owned(),
+            TokenRequest::WorkforceRefresh {
+                client_id,
+                refresh_token,
+                ..
+            } => {
+                self.with(|state| {
+                    state
+                        .federation
+                        .push(format!("refresh at STS for {client_id}"));
+                });
+                refresh_token.expose().to_owned()
+            }
             TokenRequest::JwtBearer { .. } => "jwt".to_owned(),
             TokenRequest::AuthorizationCode { code, .. } => {
                 let exchanged = self.with(|state| {
@@ -283,6 +295,38 @@ impl GoogleApi for Google {
                         .map(|scope| (*scope).to_owned())
                         .collect(),
                     expires_at: grant.expires_at,
+                }),
+        )
+    }
+
+    /// Names the token's grant by its `email`, as `username`. A grant with
+    /// none is refused as [`ApiError::Unnamed`].
+    fn introspect(
+        &self,
+        access_token: &Secret,
+        client_id: &str,
+        _client_secret: &Secret,
+    ) -> impl Future<Output = Result<TokenInfo, ApiError>> + Send {
+        let token = access_token.expose();
+        self.with(|state| {
+            state
+                .federation
+                .push(format!("introspect {token} for {client_id}"));
+        });
+        future::ready(
+            self.grant_for(access_token)
+                .ok_or(ApiError::Refused(OAuthError::InvalidToken))
+                .and_then(|grant| {
+                    Ok(TokenInfo {
+                        email: None,
+                        subject: Some(grant.email.ok_or(ApiError::Unnamed)?.to_owned()),
+                        scopes: grant
+                            .scopes
+                            .iter()
+                            .map(|scope| (*scope).to_owned())
+                            .collect(),
+                        expires_at: None,
+                    })
                 }),
         )
     }

@@ -1,7 +1,7 @@
 //! `impersonated_service_account` documents, as
 //! `gcloud auth application-default login --impersonate-service-account`
-//! writes them: a user login or a key, signed in as the service account it
-//! impersonates.
+//! writes them: a user login, a key or a workforce pool sign-in, signed in
+//! as the service account it impersonates.
 
 use serde_json::{Map, Value, json};
 
@@ -9,6 +9,7 @@ use crate::support::{
     App, CLOUD_PLATFORM, Google, Grant, NOW, TestResult, USER_ACCESS_TOKEN, USER_ADC, at,
     env_value, gcloud_root, google, rsa_key, sa_key,
 };
+use crate::workforce::{WORKFORCE_TOKEN, pool, workforce_adc};
 
 const TARGET_SA: &str = "target@sandbox-1234.iam.gserviceaccount.com";
 const DELEGATE: &str = "projects/-/serviceAccounts/hop@sandbox-1234.iam.gserviceaccount.com";
@@ -76,15 +77,17 @@ fn detect_params() -> Value {
 }
 
 #[tokio::test]
-async fn a_login_or_a_key_signs_in_as_the_service_account_it_impersonates() -> TestResult {
+async fn a_login_a_key_or_a_workforce_login_signs_in_as_the_service_account_it_impersonates()
+-> TestResult {
     signs_in_as_the_target(USER_ADC, USER_ACCESS_TOKEN).await?;
-    signs_in_as_the_target(&key()?, "ya29.service-account").await
+    signs_in_as_the_target(&key()?, "ya29.service-account").await?;
+    signs_in_as_the_target(&workforce_adc(), WORKFORCE_TOKEN).await
 }
 
 /// `source`, whose access token is `source_token`, impersonates [`TARGET_SA`].
 async fn signs_in_as_the_target(source: &str, source_token: &str) -> TestResult {
     let document = impersonated(source)?;
-    let google = google();
+    let google = pool();
     google.grant(
         &format!("{source_token} as {TARGET_SA}"),
         Ok(Grant {
@@ -109,10 +112,10 @@ async fn signs_in_as_the_target(source: &str, source_token: &str) -> TestResult 
         "{found}"
     );
     assert_eq!(
-        google.federation(),
-        [format!(
+        google.federation().last(),
+        Some(&format!(
             "impersonate {TARGET_SA} with {source_token} via {DELEGATE}, {LAST_DELEGATE}"
-        )]
+        ))
     );
 
     let env = app.ok("env", "envResult", json!({})).await?;
@@ -157,6 +160,7 @@ async fn an_expired_source_names_the_fix_for_its_kind() -> TestResult {
     for (source, advice) in [
         (USER_ADC.to_owned(), "Application Default Credentials"),
         (key()?, "service account key"),
+        (workforce_adc(), "--login-config"),
     ] {
         let (mut app, _dir) = detect_adc(&impersonated(&source)?, &Google::default()).await?;
         let error = app.error("detect", detect_params(), "expired").await?;
