@@ -29,6 +29,7 @@ use tokio::sync::{Mutex, oneshot};
 use crate::az::{Az, AzDir, Interactive, Listing, Token};
 use crate::choose::{self, Pins, Resolution, TenantPin};
 use crate::claims::Principal;
+use crate::cloud::Cloud;
 use crate::describe::{self, CLI_SOURCE, SUBSCRIPTION_LEVEL, TENANT_LEVEL};
 use crate::host::Host;
 use crate::ids::{SubscriptionId, TenantId, TenantRef};
@@ -103,6 +104,17 @@ struct Configured<A> {
     az: A,
     state: StateDir,
     network: Network,
+    cloud: Option<Cloud>,
+}
+
+impl<A: Az> Configured<A> {
+    /// Sets `dir` to the block's cloud, if it names one.
+    async fn enter_cloud(&self, dir: &AzDir) -> Result<(), PluginError> {
+        match self.cloud {
+            Some(cloud) => self.az.set_cloud(dir, cloud).await,
+            None => Ok(()),
+        }
+    }
 }
 
 impl<C: Connect> AzurePlugin<C> {
@@ -154,14 +166,18 @@ impl<C: Connect> AzurePlugin<C> {
             Some(_) | None => None,
         };
         let dir = AzDir { config, extensions };
-        let session = establish(
-            &configured.az,
-            method,
-            dir.clone(),
-            listing,
-            constraints,
-            None,
-        )
+        let session = async {
+            configured.enter_cloud(&dir).await?;
+            establish(
+                &configured.az,
+                method,
+                dir.clone(),
+                listing,
+                constraints,
+                None,
+            )
+            .await
+        }
         .await;
         let session = keep_or_remove(&configured.state, &dir, session).await;
         unusable_is_none(session, &[ErrorKind::NotSignedIn, ErrorKind::Expired])
@@ -310,6 +326,7 @@ impl<C: Connect> AzurePlugin<C> {
             extensions: None,
         };
         let session = async {
+            configured.enter_cloud(&dir).await?;
             if let Credential::Certificate(path) = &principal.credential {
                 let copy = configured.state.copy_certificate(path, &dir.config).await?;
                 principal.credential = Credential::Certificate(copy);
@@ -432,6 +449,7 @@ async fn establish<A: Az>(
         }),
     };
     let accounts = az.accounts(&dir, listing).await?;
+    let cloud = az.cloud(&dir).await?;
     // Azure's tenant list adds only names and tenants with no subscription:
     // the sign-in works without it, as it does today, and logs why.
     let listed = az.tenants(&dir).await.unwrap_or_else(|error| {
@@ -449,6 +467,7 @@ async fn establish<A: Az>(
     let mut session = Session {
         method,
         dir,
+        cloud,
         home,
         tenants,
         subscriptions: accounts.subscriptions,
@@ -604,12 +623,7 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
                 ),
             ));
         }
-        if !params.settings.is_empty() {
-            return Err(PluginError::new(
-                ErrorKind::InvalidParams,
-                "configure: Azure has no settings, so the block can set none",
-            ));
-        }
+        let cloud = Cloud::of_settings(&params.settings)?;
         let network = Network {
             ca_bundle_file: params.ca_bundle_file.map(PathBuf::from),
             proxy: params.proxy,
@@ -623,14 +637,18 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
                 az,
                 state: StateDir::new(state_dir.clone(), self.host.owner_only()),
                 network: network.clone(),
+                cloud,
             })
         };
-        if configured.state.path() == state_dir && configured.network == network {
+        if configured.state.path() == state_dir
+            && configured.network == network
+            && configured.cloud == cloud
+        {
             Ok(describe::configure_result(&configured.az))
         } else {
             Err(PluginError::new(
                 ErrorKind::InvalidParams,
-                "configure: this plugin is already configured with another stateDir or network: start a new process for another block",
+                "configure: this plugin is already configured with another stateDir, network or cloud: start a new process for another block",
             ))
         }
     }
@@ -722,6 +740,7 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
             extensions: None,
         };
         let session = async {
+            configured.enter_cloud(&dir).await?;
             login(&configured.az, how, &dir, tenant.as_ref(), &prompts).await?;
             establish(
                 &configured.az,

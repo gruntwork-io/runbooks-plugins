@@ -14,8 +14,8 @@ use crate::fake_az::{
     CONTOSO, Call, DEV, DEVICE_CODE, DEVICE_URL, FABRIKAM, FakeAz, PROD, SHARED, World,
 };
 use crate::support::{
-    App, TestResult, assert_valid, at, detect_params, env_value, error_kind, error_message, host,
-    now, runbooks_limits, sign_in_dirs, sign_in_params,
+    App, TestResult, assert_valid, at, configure_params, detect_params, env_value, error_kind,
+    error_message, host, now, runbooks_limits, sign_in_dirs, sign_in_params,
 };
 
 struct Fixture {
@@ -911,27 +911,39 @@ async fn configure_again_with_another_state_dir_is_refused() -> TestResult {
 }
 
 #[tokio::test]
-async fn configure_refuses_settings_since_azure_has_none() -> TestResult {
+async fn configure_takes_only_a_cloud_azure_names() -> TestResult {
     let state = tempfile::tempdir()?;
     let mut app = App::start(AzurePlugin::new(
         host([]),
         FakeAz::new(World::one_subscription()?),
         now,
     ))?;
-    let with_settings = json!({"protocolVersion": "1", "caller": "runbooks/0.31.0",
-        "stateDir": state.path().to_str().ok_or("not UTF-8")?,
-        "callTimeoutsMillis": {"configure": 30_000}, "settings": {"defaultRegion": "eastus"}});
-    let response = app.call("configure", with_settings.clone()).await?;
-    assert_eq!(error_kind(&response), Some("invalidParams"), "{response}");
-    assert!(
-        error_message(&response).is_some_and(|message| message.contains("settings")),
-        "{response}"
-    );
+    for settings in [
+        json!({"defaultRegion": "eastus"}),
+        json!({"cloud": "china"}),
+        json!({"cloud": "AzureUSGovernment"}),
+        json!({"cloud": ""}),
+    ] {
+        let response = app
+            .call("configure", configure_params(state.path(), &settings)?)
+            .await?;
+        assert_eq!(error_kind(&response), Some("invalidParams"), "{response}");
+        assert!(
+            error_message(&response).is_some_and(|message| message.contains("cloud")),
+            "{response}"
+        );
+    }
     let detect = app.call("detect", cli_detect()).await?;
     assert_eq!(error_kind(&detect), Some("notConfigured"), "{detect}");
 
-    app.configure(state.path()).await?;
-    let again = app.call("configure", with_settings).await?;
-    assert_eq!(error_kind(&again), Some("invalidParams"), "{again}");
+    let government = configure_params(state.path(), &json!({"cloud": "usgovernment"}))?;
+    app.result("configure", government.clone()).await?;
+    app.result("configure", government).await?;
+    for other in [json!({}), json!({"cloud": "public"})] {
+        let again = app
+            .call("configure", configure_params(state.path(), &other)?)
+            .await?;
+        assert_eq!(error_kind(&again), Some("invalidParams"), "{again}");
+    }
     Ok(())
 }

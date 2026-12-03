@@ -193,15 +193,8 @@ impl App {
     }
 
     pub(crate) async fn configure(&mut self, state_dir: &Path) -> Result<Value, Box<dyn Error>> {
-        let state_dir = state_dir
-            .to_str()
-            .ok_or("the state directory is not UTF-8")?;
-        let result = self
-            .result(
-                "configure",
-                json!({"protocolVersion": PROTOCOL_VERSION, "caller": "runbooks/0.31.0", "stateDir": state_dir, "callTimeoutsMillis": runbooks_limits()}),
-            )
-            .await?;
+        let params = configure_params(state_dir, &json!({}))?;
+        let result = self.result("configure", params).await?;
         assert_valid("configureResult", &result)?;
         Ok(result)
     }
@@ -215,6 +208,18 @@ impl App {
         }
         Ok(self.written)
     }
+}
+
+pub(crate) fn configure_params(
+    state_dir: &Path,
+    settings: &Value,
+) -> Result<Value, Box<dyn Error>> {
+    let state_dir = state_dir
+        .to_str()
+        .ok_or("the state directory is not UTF-8")?;
+    Ok(
+        json!({"protocolVersion": PROTOCOL_VERSION, "caller": "runbooks/0.31.0", "stateDir": state_dir, "callTimeoutsMillis": runbooks_limits(), "settings": settings}),
+    )
 }
 
 pub(crate) fn detect_params(sources: &Value, pins: &Value, requirements: &Value) -> Value {

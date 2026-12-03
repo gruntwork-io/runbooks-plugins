@@ -13,6 +13,7 @@ use runbooks_credential_azure::az::{
     Accounts, Az, AzDir, DeviceCode, Interactive, Listing, Subscription, Tenant, Token,
 };
 use runbooks_credential_azure::claims::{Principal, PrincipalKind};
+use runbooks_credential_azure::cloud::Cloud;
 use runbooks_credential_azure::ids::{ObjectId, SubscriptionId, TenantId, TenantRef};
 use runbooks_credential_azure::service_principal::{Credential, ServicePrincipal};
 use runbooks_credential_azure::{Connect, Network};
@@ -62,6 +63,10 @@ fn principal(
 /// What the fake was asked to do that changes something outside the plugin.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Call {
+    SetCloud {
+        config: PathBuf,
+        cloud: Cloud,
+    },
     Login {
         config: PathBuf,
         how: Interactive,
@@ -72,7 +77,9 @@ pub(crate) enum Call {
         subscription: String,
     },
     /// `az account list --refresh`, which rewrites the login's list.
-    RefreshAccounts { config: PathBuf },
+    RefreshAccounts {
+        config: PathBuf,
+    },
     LoginServicePrincipal {
         config: PathBuf,
         client_id: String,
@@ -295,6 +302,35 @@ fn signed_in(dir: &AzDir) -> Result<(), PluginError> {
 impl Az for FakeAz {
     fn installed(&self) -> Result<(), PluginError> {
         Ok(())
+    }
+
+    fn set_cloud(
+        &self,
+        dir: &AzDir,
+        cloud: Cloud,
+    ) -> impl Future<Output = Result<(), PluginError>> + Send {
+        self.world().calls.push(Call::SetCloud {
+            config: dir.config.clone(),
+            cloud,
+        });
+        future::ready(Ok(()))
+    }
+
+    /// The cloud last set in `dir`, or az's default.
+    fn cloud(
+        &self,
+        dir: &AzDir,
+    ) -> impl Future<Output = Result<Option<Cloud>, PluginError>> + Send {
+        let set = self.world().calls.iter().rev().find_map(|call| {
+            if let Call::SetCloud { config, cloud } = call
+                && *config == dir.config
+            {
+                Some(*cloud)
+            } else {
+                None
+            }
+        });
+        future::ready(Ok(Some(set.unwrap_or(Cloud::Public))))
     }
 
     fn login(

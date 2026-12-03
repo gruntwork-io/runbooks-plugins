@@ -23,8 +23,8 @@ use crate::fake_az::{CLIENT, CONTOSO, PROD};
 use crate::hanging_az::{self, HangingAz};
 use crate::scripted_az::{self, DEVICE_LINE, ScriptedAz, token};
 use crate::support::{
-    App, TestResult, WAIT, assert_valid, at, detect_params, env_value, error_kind, error_message,
-    host, now, runbooks_limits, sign_in_dirs, sign_in_params,
+    App, TestResult, WAIT, assert_valid, at, configure_params, detect_params, env_value,
+    error_kind, error_message, host, now, runbooks_limits, sign_in_dirs, sign_in_params,
 };
 
 fn installed(scripted: &ScriptedAz) -> InstalledAz {
@@ -476,6 +476,151 @@ async fn a_local_login_az_cannot_use_is_not_found() -> TestResult {
         assert_eq!(at(&detected, "/found"), false, "{error}: {detected}");
         assert_eq!(sign_in_dirs(state.path())?, Vec::<String>::new());
     }
+    Ok(())
+}
+
+/// Scripted answers for one sign-in as ana@contoso.com, in a cloud az
+/// names `cloud` (as `az cloud show` prints it).
+fn signs_in_to(cloud: &str) -> Result<ScriptedAz, Box<dyn Error>> {
+    let scripted = ScriptedAz::new()?;
+    scripted.respond("login.err", &format!("{DEVICE_LINE}\n"))?;
+    scripted.respond(
+        "account-get-access-token.out",
+        &json!({"accessToken": token()}).to_string(),
+    )?;
+    scripted.respond(
+        "account-list.out",
+        &json!([{"id": PROD, "name": "Prod", "tenantId": CONTOSO, "state": "Enabled"}]).to_string(),
+    )?;
+    scripted.respond("rest.out", &json!({"value": []}).to_string())?;
+    scripted.respond("cloud-show.out", cloud)?;
+    Ok(scripted)
+}
+
+fn sign_in_service_principal() -> Value {
+    let fields =
+        json!({"clientId": CLIENT, "tenantId": CONTOSO, "clientSecret": "Sp7SecretValue9"});
+    sign_in_params("service_principal", &fields, &json!({}))
+}
+
+/// Each new config dir is set to the block's cloud before az signs in
+/// there, and the tenant list's URL names no host.
+#[tokio::test]
+async fn a_block_with_a_cloud_signs_in_there() -> TestResult {
+    let (scripted, state) = (signs_in_to("AzureUSGovernment\n")?, tempfile::tempdir()?);
+    let mut app = App::start(AzurePlugin::new(host([]), installed(&scripted), now))?;
+    let government = json!({"cloud": "usgovernment"});
+    app.result("configure", configure_params(state.path(), &government)?)
+        .await?;
+
+    let device_code = sign_in_params("device_code", &json!({}), &json!({}));
+    app.request("signIn", device_code).await?;
+    app.receive().await?;
+    let response = app.receive().await?;
+    assert_eq!(
+        at(&response, "/result/principal"),
+        "ana@contoso.com",
+        "{response}"
+    );
+    app.result("signIn", sign_in_service_principal()).await?;
+    let env = app.result("env", json!({})).await?;
+    assert_eq!(env_value(&env, "ARM_ENVIRONMENT"), Some("usgovernment"));
+
+    let calls = scripted.calls()?;
+    let mut dirs: Vec<&str> = calls.iter().map(|call| call.config_dir.as_str()).collect();
+    dirs.dedup();
+    assert_eq!(dirs.len(), 2, "{calls:?}");
+    for dir in dirs {
+        let args: Vec<&str> = calls
+            .iter()
+            .filter(|call| call.config_dir == dir)
+            .map(|call| call.args.as_str())
+            .collect();
+        assert_eq!(
+            args.first(),
+            Some(&"cloud set --name AzureUSGovernment --only-show-errors"),
+            "{args:?}"
+        );
+        assert!(
+            args.get(1).is_some_and(|arg| arg.starts_with("login")),
+            "{args:?}"
+        );
+        assert!(
+            args.contains(
+                &"rest --method get --url /tenants?api-version=2022-12-01 -o json --only-show-errors"
+            ),
+            "{args:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Without a cloud, az signs in to its own, and `ARM_ENVIRONMENT` names the
+/// cloud az says it is in when a block could name it.
+#[tokio::test]
+async fn without_a_cloud_env_names_the_one_az_is_in() -> TestResult {
+    for (shown, environment) in [
+        ("AzureCloud\n", Some("public")),
+        ("AzureUSGovernment\r\n", Some("usgovernment")),
+        ("AzureChinaCloud\n", None),
+    ] {
+        let (scripted, state) = (signs_in_to(shown)?, tempfile::tempdir()?);
+        let mut app = start(installed(&scripted), state.path()).await?;
+        app.result("signIn", sign_in_service_principal()).await?;
+        let env = app.result("env", json!({})).await?;
+        assert_eq!(env_value(&env, "ARM_ENVIRONMENT"), environment, "{shown:?}");
+        let calls = scripted.calls()?;
+        assert!(
+            calls.iter().all(|call| !call.args.starts_with("cloud set")),
+            "{calls:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A block with a cloud sets its copy of the person's login to that cloud
+/// before reading it, so it finds only a login there. The person's own
+/// config dir is left alone.
+#[tokio::test]
+async fn detect_reads_the_persons_login_in_the_blocks_cloud() -> TestResult {
+    let (scripted, state, local) = (
+        signs_in_to("AzureUSGovernment\n")?,
+        tempfile::tempdir()?,
+        tempfile::tempdir()?,
+    );
+    fs::write(local.path().join("azureProfile.json"), "{}")?;
+    let host = host([(
+        "AZURE_CONFIG_DIR".into(),
+        local.path().as_os_str().to_owned(),
+    )]);
+    let mut app = App::start(AzurePlugin::new(host, installed(&scripted), now))?;
+    let government = json!({"cloud": "usgovernment"});
+    app.result("configure", configure_params(state.path(), &government)?)
+        .await?;
+    let cli = detect_params(
+        &json!([{"kind": "named", "name": "cli"}]),
+        &json!({}),
+        &json!([]),
+    );
+    let detected = app.result("detect", cli).await?;
+    assert_eq!(at(&detected, "/found"), true, "{detected}");
+
+    let calls = scripted.calls()?;
+    let first = calls.first().ok_or("az never ran")?;
+    assert_eq!(
+        first.args, "cloud set --name AzureUSGovernment --only-show-errors",
+        "{calls:?}"
+    );
+    assert!(
+        Path::new(&first.config_dir).starts_with(state.path()),
+        "{first:?}"
+    );
+    assert!(
+        calls.iter().all(|call| call.config_dir == first.config_dir),
+        "{calls:?}"
+    );
+    let env = app.result("env", json!({})).await?;
+    assert_eq!(env_value(&env, "ARM_ENVIRONMENT"), Some("usgovernment"));
     Ok(())
 }
 

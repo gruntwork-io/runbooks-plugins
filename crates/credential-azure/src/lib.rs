@@ -12,6 +12,7 @@ pub mod az;
 mod ca_bundle;
 mod choose;
 pub mod claims;
+pub mod cloud;
 mod describe;
 pub mod host;
 pub mod id_token;

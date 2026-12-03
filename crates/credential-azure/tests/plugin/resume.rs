@@ -122,7 +122,8 @@ async fn a_federated_sign_in_resumes_from_its_token_file() -> TestResult {
             .skip(signed_in)
             .filter_map(|call| match call {
                 Call::LoginServicePrincipal { credential, .. } => Some(credential.clone()),
-                Call::Login { .. }
+                Call::SetCloud { .. }
+                | Call::Login { .. }
                 | Call::SetSubscription { .. }
                 | Call::RefreshAccounts { .. } => None,
             })
@@ -178,7 +179,10 @@ async fn another_clouds_values_or_a_changed_secret_are_no_login() -> TestResult 
     assert_eq!(error_kind(&response), Some("accessDenied"), "{response}");
     let last_login = az.world().calls.iter().rev().find_map(|call| match call {
         Call::LoginServicePrincipal { credential, .. } => Some(credential.clone()),
-        Call::Login { .. } | Call::SetSubscription { .. } | Call::RefreshAccounts { .. } => None,
+        Call::SetCloud { .. }
+        | Call::Login { .. }
+        | Call::SetSubscription { .. }
+        | Call::RefreshAccounts { .. } => None,
     });
     assert_eq!(
         last_login,
