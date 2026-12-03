@@ -11,6 +11,7 @@ use time::{Duration, OffsetDateTime};
 use crate::az::{AzDir, Subscription, Tenant};
 use crate::choose::{Pins, subscription_target, tenant_target};
 use crate::claims::{Principal, PrincipalKind};
+use crate::cloud::Cloud;
 use crate::describe::{SUBSCRIPTION_LEVEL, TENANT_LEVEL};
 use crate::ids::TenantId;
 use crate::roles::RoleRequirement;
@@ -49,6 +50,8 @@ impl SignInMethod {
 pub(crate) struct Session {
     pub method: SignInMethod,
     pub dir: AzDir,
+    /// The cloud `az` signed in to, if a block can name it.
+    pub cloud: Option<Cloud>,
     /// Who signed in, in the tenant `az` signed in to.
     pub home: Principal,
     pub tenants: Vec<Tenant>,
@@ -157,6 +160,9 @@ impl Session {
             ),
         );
         values.both("AZURE_TENANT_ID", chosen.tenant.id.to_string());
+        if let Some(cloud) = self.cloud {
+            values.both("ARM_ENVIRONMENT", cloud.name().to_owned());
+        }
         if let Some(subscription) = &chosen.subscription {
             values.both("AZURE_SUBSCRIPTION_ID", subscription.id.to_string());
             values.both("ARM_SUBSCRIPTION_ID", subscription.id.to_string());

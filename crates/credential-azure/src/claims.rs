@@ -121,7 +121,8 @@ fn principal_of_claims(claims: Claims) -> Option<Principal> {
 fn tenant_of_issuer(issuer: &str) -> Option<TenantId> {
     let rest = issuer
         .strip_prefix("https://sts.windows.net/")
-        .or_else(|| issuer.strip_prefix("https://login.microsoftonline.com/"))?;
+        .or_else(|| issuer.strip_prefix("https://login.microsoftonline.com/"))
+        .or_else(|| issuer.strip_prefix("https://login.microsoftonline.us/"))?;
     TenantId::parse(rest.split('/').next()?)
 }
 
@@ -152,14 +153,24 @@ pub(crate) mod tests {
 
     #[test]
     fn a_member_is_a_user_named_by_upn() {
-        let principal = principal_of_token(&token(&json!({
-            "oid": OID, "tid": TENANT, "upn": "ana@contoso.com",
-            "idp": format!("https://sts.windows.net/{TENANT}/"), "acct": 0
-        })));
-        let principal = principal.as_ref();
-        assert_eq!(principal.map(|p| p.kind), Some(PrincipalKind::User));
-        assert_eq!(principal.map(|p| p.name.as_str()), Some("ana@contoso.com"));
-        assert_eq!(principal.map(|p| p.tenant_id.as_str()), Some(TENANT));
+        for issuer in [
+            "https://sts.windows.net",
+            "https://login.microsoftonline.com",
+            "https://login.microsoftonline.us",
+        ] {
+            let principal = principal_of_token(&token(&json!({
+                "oid": OID, "tid": TENANT, "upn": "ana@contoso.com",
+                "idp": format!("{issuer}/{TENANT}/"), "acct": 0
+            })));
+            let principal = principal.as_ref();
+            assert_eq!(
+                principal.map(|p| p.kind),
+                Some(PrincipalKind::User),
+                "{issuer}"
+            );
+            assert_eq!(principal.map(|p| p.name.as_str()), Some("ana@contoso.com"));
+            assert_eq!(principal.map(|p| p.tenant_id.as_str()), Some(TENANT));
+        }
     }
 
     #[test]

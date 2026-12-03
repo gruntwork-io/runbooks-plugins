@@ -21,6 +21,7 @@ use tokio::process::Command;
 use tokio::sync::oneshot;
 
 use crate::claims::{Principal, principal_of_token};
+use crate::cloud::Cloud;
 use crate::id_token::IdTokens;
 use crate::ids::{ObjectId, SubscriptionId, TenantId, TenantRef};
 use crate::process_tree::{Killer, ProcessTree, STOP_GRACE};
@@ -62,7 +63,7 @@ const QUIET: [(&str, &str); 5] = [
     ("AZURE_CORE_SURVEY_MESSAGE", "false"),
 ];
 
-const TENANTS_URL: &str = "https://management.azure.com/tenants?api-version=2022-12-01";
+const TENANTS_URL: &str = "/tenants?api-version=2022-12-01";
 
 /// `az`'s CA bundle in a sign-in's config directory.
 const CA_BUNDLE: &str = "ca-bundle.pem";
@@ -194,6 +195,17 @@ pub trait Az: Send + Sync + 'static {
     /// `toolMissing` when there is no `az` to run: the error every other
     /// call answers.
     fn installed(&self) -> Result<(), PluginError>;
+
+    /// Makes `cloud` the one `dir`'s `az` signs in to and calls.
+    fn set_cloud(
+        &self,
+        dir: &AzDir,
+        cloud: Cloud,
+    ) -> impl Future<Output = Result<(), PluginError>> + Send;
+
+    /// The cloud `dir`'s `az` is in, if a block can name it.
+    fn cloud(&self, dir: &AzDir)
+    -> impl Future<Output = Result<Option<Cloud>, PluginError>> + Send;
 
     /// Signs in to `dir`. A device code is sent on `device_code` as soon as
     /// `az` prints it.
@@ -424,6 +436,21 @@ impl AzCli {
 impl Az for AzCli {
     fn installed(&self) -> Result<(), PluginError> {
         self.program.as_ref().map(drop).ok_or_else(az_missing)
+    }
+
+    async fn set_cloud(&self, dir: &AzDir, cloud: Cloud) -> Result<(), PluginError> {
+        let args = ["cloud", "set", "--name", cloud.az_name()];
+        self.run(dir, "az cloud set", &args, AZ_TIMEOUT, None, |_| ())
+            .await
+            .map(drop)
+    }
+
+    async fn cloud(&self, dir: &AzDir) -> Result<Option<Cloud>, PluginError> {
+        let args = ["cloud", "show", "--query", "name", "-o", "tsv"];
+        let stdout = self
+            .run(dir, "az cloud show", &args, AZ_TIMEOUT, None, |_| ())
+            .await?;
+        Ok(Cloud::of_az_name(stdout.trim_ascii()))
     }
 
     async fn login(

@@ -64,7 +64,8 @@ impl Fixture {
                     tenant.clone(),
                     credential.clone(),
                 )),
-                Call::Login { .. }
+                Call::SetCloud { .. }
+                | Call::Login { .. }
                 | Call::SetSubscription { .. }
                 | Call::RefreshAccounts { .. } => None,
             })
