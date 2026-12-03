@@ -15,7 +15,7 @@ use runbooks_credential_azure::{AzurePlugin, InstalledAz};
 use runbooks_plugin_protocol::PROTOCOL_VERSION;
 use rustls_native_certs::CertificateResult;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdout, Command};
 use tokio::time::timeout;
 
@@ -89,7 +89,16 @@ async fn ask(
         .as_mut()
         .ok_or("the plugin's input is closed")?;
     input.write_all(format!("{request}\n").as_bytes()).await?;
-    answer(output, id).await
+    match answer(output, id).await.map_err(|error| error.to_string()) {
+        Ok(message) => Ok(message),
+        Err(error) => {
+            let mut log = String::new();
+            if let Some(mut stderr) = plugin.stderr.take() {
+                timeout(WAIT, stderr.read_to_string(&mut log)).await??;
+            }
+            Err(format!("{error}. The plugin logged: {log}").into())
+        }
+    }
 }
 
 #[tokio::test]
