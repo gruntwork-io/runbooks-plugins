@@ -92,6 +92,7 @@ async fn ask(
     match answer(output, id).await.map_err(|error| error.to_string()) {
         Ok(message) => Ok(message),
         Err(error) => {
+            plugin.start_kill()?;
             let mut log = String::new();
             if let Some(mut stderr) = plugin.stderr.take() {
                 timeout(WAIT, stderr.read_to_string(&mut log)).await??;
