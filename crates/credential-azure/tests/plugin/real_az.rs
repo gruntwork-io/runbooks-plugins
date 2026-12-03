@@ -512,8 +512,40 @@ fn sign_in_service_principal() -> Value {
     sign_in_params("service_principal", &fields, &json!({}))
 }
 
-/// Each new config dir is set to the block's cloud before az signs in
-/// there, and the tenant list's URL names no host.
+/// When az isn't in the block's cloud after `az cloud set`, the sign-in is
+/// refused before `az login`.
+#[tokio::test]
+async fn a_block_az_stays_out_of_the_cloud_of_is_refused_before_login() -> TestResult {
+    for (cloud, az_is_in, wanted) in [
+        ("usgovernment", "AzureCloud\n", "AzureUSGovernment"),
+        ("public", "AzureUSGovernment\n", "AzureCloud"),
+        ("public", "AzureChinaCloud\n", "AzureCloud"),
+    ] {
+        let (scripted, state) = (signs_in_to(az_is_in)?, tempfile::tempdir()?);
+        let mut app = App::start(AzurePlugin::new(host([]), installed(&scripted), now))?;
+        let settings = json!({ "cloud": cloud });
+        app.result("configure", configure_params(state.path(), &settings)?)
+            .await?;
+
+        let device_code = sign_in_params("device_code", &json!({}), &json!({}));
+        let response = app.call("signIn", device_code).await?;
+        assert_eq!(error_kind(&response), Some("internal"), "{response}");
+        let message = error_message(&response).unwrap_or_default();
+        assert!(
+            message.contains(wanted) && message.contains("AZURE_CLOUD_NAME"),
+            "{message}"
+        );
+        let calls = scripted.calls()?;
+        assert!(
+            !calls.iter().any(|call| call.args.starts_with("login")),
+            "{calls:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Each new config dir is set to the block's cloud, and checked, before az
+/// signs in there, and the tenant list's URL names no host.
 #[tokio::test]
 async fn a_block_with_a_cloud_signs_in_there() -> TestResult {
     let (scripted, state) = (signs_in_to("AzureUSGovernment\n")?, tempfile::tempdir()?);
@@ -550,8 +582,13 @@ async fn a_block_with_a_cloud_signs_in_there() -> TestResult {
             Some(&"cloud set --name AzureUSGovernment --only-show-errors"),
             "{args:?}"
         );
+        assert_eq!(
+            args.get(1),
+            Some(&"cloud show --query name -o tsv --only-show-errors"),
+            "{args:?}"
+        );
         assert!(
-            args.get(1).is_some_and(|arg| arg.starts_with("login")),
+            args.get(2).is_some_and(|arg| arg.starts_with("login")),
             "{args:?}"
         );
         assert!(

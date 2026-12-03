@@ -108,11 +108,23 @@ struct Configured<A> {
 }
 
 impl<A: Az> Configured<A> {
-    /// Sets `dir` to the block's cloud, if it names one.
+    /// Sets `dir` to the block's cloud, if it names one, and refuses when
+    /// az is in another cloud after.
     async fn enter_cloud(&self, dir: &AzDir) -> Result<(), PluginError> {
-        match self.cloud {
-            Some(cloud) => self.az.set_cloud(dir, cloud).await,
-            None => Ok(()),
+        let Some(cloud) = self.cloud else {
+            return Ok(());
+        };
+        self.az.set_cloud(dir, cloud).await?;
+        match self.az.cloud(dir).await? {
+            Some(entered) if entered == cloud => Ok(()),
+            entered => Err(PluginError::new(
+                ErrorKind::Internal,
+                format!(
+                    "az is in {}, not the block's {}, after az cloud set: unset AZURE_CLOUD_NAME if it names another cloud",
+                    entered.map_or("another cloud", Cloud::az_name),
+                    cloud.az_name()
+                ),
+            )),
         }
     }
 }
