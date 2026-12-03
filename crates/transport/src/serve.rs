@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::num::NonZeroU64;
+use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -228,7 +229,7 @@ async fn call<P: CredentialPlugin>(
     params: Map<String, Value>,
     prompts: Prompts,
 ) -> Outcome {
-    let answer = async {
+    let answer = Box::pin(async {
         match method {
             RpcMethod::Configure => {
                 let params: ConfigureParams = parse(method, params)?;
@@ -242,7 +243,8 @@ async fn call<P: CredentialPlugin>(
                     ));
                 }
                 let asked = Limits(params.call_timeouts_millis.clone());
-                let answer = within(Some(&asked), method, plugin.configure(params)).await?;
+                let answer =
+                    within(Some(&asked), method, Box::pin(plugin.configure(params))).await?;
                 let result = result(method, answer)?;
                 limits.get_or_init(|| asked);
                 Ok(result)
@@ -257,16 +259,20 @@ async fn call<P: CredentialPlugin>(
             RpcMethod::Env => result(method, plugin.env().await?),
             RpcMethod::SignOut => result(method, plugin.sign_out().await?),
         }
-    };
+    });
     within(limits.get(), method, answer).await
 }
+
+/// A method's answer, boxed so the futures and stack frames that wait on it
+/// hold a pointer rather than a copy.
+type Answer<'a, T> = Pin<Box<dyn Future<Output = Result<T, PluginError>> + Send + 'a>>;
 
 /// `answer`, or `timedOut` once it has run until a second before the app's
 /// limit on `method`. A method with no limit waits for its answer.
 async fn within<T>(
     limits: Option<&Limits>,
     method: RpcMethod,
-    answer: impl Future<Output = Result<T, PluginError>>,
+    answer: Answer<'_, T>,
 ) -> Result<T, PluginError> {
     let Some(limit) = limits.and_then(|limits| limits.0.get(method.name())) else {
         return answer.await;
