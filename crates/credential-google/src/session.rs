@@ -206,7 +206,7 @@ impl<A: GoogleApi> Prover<'_, A> {
                 .cloned()
                 .collect();
             if !missing.is_empty() {
-                return Err(scopes_not_met(&missing, &constraints.scopes));
+                return Err(scopes_not_met(&missing));
             }
         }
 
@@ -316,17 +316,43 @@ fn quoted(text: &str) -> String {
     format!("\"{head}{cut}\"")
 }
 
-fn scopes_not_met(missing: &[String], required: &[String]) -> PluginError {
+fn scopes_not_met(missing: &[String]) -> PluginError {
     PluginError::requirement_not_met(
         vec![Requirement::Scopes {
             scopes: missing.to_vec(),
         }],
         format!(
-            "These credentials are missing required OAuth scopes: {}. Sign in again with the required scopes, or run: gcloud auth application-default login --client-id-file=\"$GOOGLE_OAUTH_CLIENT_CREDENTIALS\" --scopes={}",
-            missing.join(", "),
-            required.join(",")
+            "These credentials are missing required OAuth scopes: {}.",
+            listed(missing)
         ),
     )
+}
+
+/// The most scopes a message names.
+const MAX_LISTED_SCOPES: usize = 20;
+/// The most characters a message shows of one scope.
+const MAX_SCOPE_CHARS: usize = 256;
+
+/// The first [`MAX_LISTED_SCOPES`] of `scopes`, each escaped to printable
+/// ASCII and cut to [`MAX_SCOPE_CHARS`], with a count of the rest.
+fn listed(scopes: &[String]) -> String {
+    let named: Vec<String> = scopes
+        .iter()
+        .take(MAX_LISTED_SCOPES)
+        .map(|scope| {
+            let mut chars = scope.escape_default();
+            let head: String = chars.by_ref().take(MAX_SCOPE_CHARS).collect();
+            if chars.next().is_some() {
+                format!("{head}…")
+            } else {
+                head
+            }
+        })
+        .collect();
+    match scopes.len().saturating_sub(MAX_LISTED_SCOPES) {
+        0 => named.join(", "),
+        rest => format!("{}, and {rest} more", named.join(", ")),
+    }
 }
 
 impl Session {
