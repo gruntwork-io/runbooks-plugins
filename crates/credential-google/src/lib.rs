@@ -21,6 +21,7 @@ mod secret;
 mod session;
 mod settings;
 mod sources;
+mod workforce;
 
 pub use api::{
     ApiError, FetchError, GoogleApi, HttpApi, MAX_RESPONSE_BYTES, MAX_SUBJECT_TOKEN_BYTES, Network,

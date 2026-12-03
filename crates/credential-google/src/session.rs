@@ -11,15 +11,15 @@ use runbooks_plugin_protocol::credential::{
 use runbooks_plugin_transport::PluginError;
 use time::OffsetDateTime;
 
-use crate::api::GoogleApi;
+use crate::api::{GoogleApi, TokenInfo};
 use crate::credential::{
     Credential, CredentialType, Origin, access_token, api_error, denies_project,
 };
 use crate::gcloud::{ADC_LOGIN, CONFIGURATION_VAR, ConfigurationName};
+use crate::workforce::POOL_LOGIN;
 
 /// The one target level: the project commands operate on.
 pub(crate) const PROJECT: &str = "project";
-const SERVICE_ACCOUNT_EMAIL_SUFFIX: &str = ".gserviceaccount.com";
 
 const CREDENTIAL_FILE_VARS: [&str; 2] = [
     "GOOGLE_APPLICATION_CREDENTIALS",
@@ -176,28 +176,23 @@ impl<A: GoogleApi> Prover<'_, A> {
         let credential = candidate.credential;
         let origin = Origin::of(&credential);
         let token = self.token(&credential).await?;
-        let info = self
-            .api
-            .token_info(&token)
-            .await
-            .map_err(|error| api_error(&error, origin))?;
-        let credential_type = credential.credential_type();
-        if credential_type == CredentialType::AuthorizedUser {
-            same_account(candidate.configuration.as_ref(), info.email.as_deref())?;
+        let info = match credential.workforce_login() {
+            Some(login) => {
+                self.api
+                    .introspect(&token, &login.client_id, &login.client_secret)
+                    .await
+            }
+            None => self.api.token_info(&token).await,
         }
+        .map_err(|error| api_error(&error, origin))?;
+        let credential_type = credential.credential_type();
+        same_account(candidate.configuration.as_ref(), credential_type, &info)?;
         let principal = info
             .email
             .or_else(|| credential.own_email())
             .or(info.subject)
             .unwrap_or_default();
-        let kind = if credential_type.is_service_account()
-            || principal.ends_with(SERVICE_ACCOUNT_EMAIL_SUFFIX)
-        {
-            IdentityKind::ServiceAccount
-        } else {
-            IdentityKind::User
-        };
-
+        let kind = credential_type.identity_kind(&principal);
         if kind == IdentityKind::User {
             let missing: Vec<String> = constraints
                 .scopes
@@ -226,7 +221,8 @@ impl<A: GoogleApi> Prover<'_, A> {
             CredentialType::ServiceAccount
             | CredentialType::AuthorizedUser
             | CredentialType::ExternalAccount
-            | CredentialType::ImpersonatedServiceAccount => None,
+            | CredentialType::ImpersonatedServiceAccount
+            | CredentialType::WorkforceUser => None,
         };
         Ok(Session {
             credential,
@@ -285,18 +281,27 @@ impl<A: GoogleApi> Prover<'_, A> {
 /// on either side, they aren't compared.
 fn same_account(
     configuration: Option<&ChosenConfiguration>,
-    email: Option<&str>,
+    credential_type: CredentialType,
+    info: &TokenInfo,
 ) -> Result<(), PluginError> {
-    let (Some(configuration), Some(email)) = (configuration, email) else {
+    let (user, login) = match credential_type {
+        CredentialType::AuthorizedUser => (info.email.as_deref(), ADC_LOGIN),
+        CredentialType::WorkforceUser => (info.subject.as_deref(), POOL_LOGIN),
+        CredentialType::ServiceAccount
+        | CredentialType::ExternalAccount
+        | CredentialType::ImpersonatedServiceAccount
+        | CredentialType::AccessToken => return Ok(()),
+    };
+    let (Some(configuration), Some(user)) = (configuration, user) else {
         return Ok(());
     };
     match &configuration.account {
-        Some(account) if account.to_lowercase() != email.to_lowercase() => {
-            let (account, email) = (quoted(account), quoted(email));
+        Some(account) if account.to_lowercase() != user.to_lowercase() => {
+            let (account, user) = (quoted(account), quoted(user));
             Err(PluginError::new(
                 ErrorKind::NotSignedIn,
                 format!(
-                    "gcloud configuration {} is set up for {account}, but the Application Default Credentials sign in as {email}. Choose a configuration set up for {email}, or sign in as {account} with: {ADC_LOGIN}",
+                    "gcloud configuration {} is set up for {account}, but the Application Default Credentials sign in as {user}. Choose a configuration set up for {user}, or sign in as {account} with: {login}",
                     configuration.name.as_str()
                 ),
             ))
@@ -411,5 +416,40 @@ impl Session {
             &[EnvValueToItem::Output],
         );
         values
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+
+    use super::{ChosenConfiguration, same_account};
+    use crate::api::TokenInfo;
+    use crate::credential::CredentialType;
+    use crate::gcloud::ConfigurationName;
+
+    #[test]
+    fn only_a_login_is_held_to_its_configurations_account() -> Result<(), Box<dyn Error>> {
+        let configuration = ChosenConfiguration {
+            name: ConfigurationName::parse("other".to_owned())?,
+            account: Some("someone@example.com".to_owned()),
+        };
+        let info = TokenInfo {
+            email: Some("ana@example.com".to_owned()),
+            subject: Some("ana@example.com".to_owned()),
+            ..TokenInfo::default()
+        };
+        for (credential, held) in [
+            (CredentialType::AuthorizedUser, true),
+            (CredentialType::WorkforceUser, true),
+            (CredentialType::ServiceAccount, false),
+            (CredentialType::ExternalAccount, false),
+            (CredentialType::ImpersonatedServiceAccount, false),
+            (CredentialType::AccessToken, false),
+        ] {
+            let refused = same_account(Some(&configuration), credential, &info).is_err();
+            assert_eq!(refused, held, "{credential:?}");
+        }
+        Ok(())
     }
 }

@@ -11,6 +11,7 @@ use crate::credential::{
     CLOUD_PLATFORM_SCOPE, DocumentError, Origin, ServiceAccountKey, UNIVERSE_DOMAIN, UserLogin,
     absent_or, absent_or_google_url, api_error, string, type_name,
 };
+use crate::workforce::WorkforceLogin;
 
 /// A service account that a source credential impersonates.
 #[derive(Clone, Debug)]
@@ -28,6 +29,7 @@ pub(crate) struct Impersonated {
 enum Source {
     ServiceAccount(ServiceAccountKey),
     AuthorizedUser(UserLogin),
+    Workforce(WorkforceLogin),
 }
 
 impl Impersonated {
@@ -43,6 +45,7 @@ impl Impersonated {
         match self.source {
             Source::ServiceAccount(_) => Origin::ServiceAccountKey,
             Source::AuthorizedUser(_) => Origin::Adc,
+            Source::Workforce(_) => Origin::WorkforcePool,
         }
     }
 }
@@ -71,8 +74,8 @@ pub(crate) fn parse(fields: &Map<String, Value>) -> Result<Impersonated, Documen
     })
 }
 
-/// A user login or a key, as google-auth accepts. A source that is itself
-/// federated or impersonated is refused.
+/// A user login, a key or a workforce pool sign-in, as google-auth accepts.
+/// A source that is itself federated or impersonated is refused.
 fn source_credentials(fields: &Map<String, Value>) -> Result<Source, DocumentError> {
     absent_or(fields, "universe_domain", UNIVERSE_DOMAIN)?;
     absent_or_google_url(fields, "token_uri")?;
@@ -80,6 +83,9 @@ fn source_credentials(fields: &Map<String, Value>) -> Result<Source, DocumentErr
     match string(fields, "type").as_deref() {
         Some("authorized_user") => Ok(Source::AuthorizedUser(UserLogin::parse(fields)?)),
         Some("service_account") => Ok(Source::ServiceAccount(ServiceAccountKey::parse(fields)?)),
+        Some("external_account_authorized_user") => {
+            Ok(Source::Workforce(WorkforceLogin::parse(fields)?))
+        }
         Some(other) => Err(DocumentError::NotImpersonationSource(type_name(other))),
         None => Err(DocumentError::NoType),
     }
@@ -107,6 +113,7 @@ pub(crate) async fn access_token<A: GoogleApi>(
     let request = match &impersonated.source {
         Source::ServiceAccount(key) => key.token_request(now_unix)?,
         Source::AuthorizedUser(login) => login.token_request(),
+        Source::Workforce(login) => login.token_request(),
     };
     let origin = impersonated.origin();
     let source = api
@@ -294,6 +301,16 @@ mod tests {
                 );
             }
         }
+        let listed = json!({"source_credentials": {"type": "service_account",
+            "client_email": ACCOUNT, "private_key": "k", "token_uri": ["https://evil.example/"]}});
+        let error = refused(&listed);
+        assert!(
+            in_source(error.as_ref(), |inner| matches!(
+                inner,
+                DocumentError::NotAString("token_uri")
+            )),
+            "{error:?}"
+        );
         let user = json!({"type": "authorized_user", "client_id": "c", "client_secret": "s",
             "refresh_token": "r", "token_uri": "https://evil.example/token"});
         let error = refused(&json!({"source_credentials": user}));

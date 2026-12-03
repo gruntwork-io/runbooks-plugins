@@ -9,15 +9,14 @@ use serde_json::{Map, Value};
 
 use crate::Secret;
 use crate::api::{
-    ApiError, FetchError, GoogleApi, IMPERSONATION_URL, MAX_SUBJECT_TOKEN_BYTES, STS_URL,
-    SubjectRequest, SubjectRequestError, TokenExchange, impersonated_account,
+    ApiError, FetchError, GoogleApi, IMPERSONATION_URL, INTROSPECT_URL, MAX_SUBJECT_TOKEN_BYTES,
+    STS_URL, SubjectRequest, SubjectRequestError, TokenExchange, impersonated_account,
 };
 use crate::credential::{
     CLOUD_PLATFORM_SCOPE, DocumentError, Origin, UNIVERSE_DOMAIN, absent_or, api_error, exactly,
     required, string,
 };
 use crate::files::{self, ReadError};
-const TOKEN_INFO_URL: &str = "https://sts.googleapis.com/v1/introspect";
 /// The keys that mark AIP-4117's other sources, in the order it tells them
 /// apart: an AWS source can hold `url` too.
 const OTHER_SOURCES: [&str; 2] = ["environment_id", "executable"];
@@ -80,7 +79,7 @@ impl ExternalAccount {
 /// send the subject token to them.
 pub(crate) fn parse(fields: &Map<String, Value>) -> Result<ExternalAccount, DocumentError> {
     exactly(fields, "token_url", STS_URL)?;
-    absent_or(fields, "token_info_url", TOKEN_INFO_URL)?;
+    absent_or(fields, "token_info_url", INTROSPECT_URL)?;
     absent_or(fields, "universe_domain", UNIVERSE_DOMAIN)?;
     Ok(ExternalAccount {
         audience: required(fields, "audience")?,

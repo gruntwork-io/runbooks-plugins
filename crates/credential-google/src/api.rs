@@ -16,14 +16,20 @@ use serde::de::DeserializeOwned;
 
 use crate::Secret;
 
-/// Where every token request goes. A credentials document's own `token_uri`
-/// is never used, so a pasted document cannot send a signed assertion or a
-/// refresh token anywhere else.
+/// Where a key's assertion and a user login's refresh token go. A
+/// credentials document's own `token_uri` is never used, so a pasted
+/// document cannot send either anywhere else.
 pub const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const TOKEN_INFO_URL: &str = "https://oauth2.googleapis.com/tokeninfo";
 /// Where every subject token is exchanged. An `external_account` document
 /// that names another `token_url` is refused.
 pub(crate) const STS_URL: &str = "https://sts.googleapis.com/v1/token";
+/// Where every workforce pool user's refresh token is refreshed. A document
+/// that names another `token_url` is refused.
+pub(crate) const STS_OAUTH_TOKEN_URL: &str = "https://sts.googleapis.com/v1/oauthtoken";
+/// STS's token introspection.
+pub(crate) const INTROSPECT_URL: &str = "https://sts.googleapis.com/v1/introspect";
+const ACCESS_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
 /// The service accounts a federated token impersonates are under here.
 pub(crate) const SERVICE_ACCOUNTS_URL: &str =
     "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/";
@@ -79,6 +85,16 @@ pub const MAX_SUBJECT_TOKEN_BYTES: usize = 64 * 1024;
 pub enum TokenRequest {
     /// An `authorized_user` credential's refresh token.
     Refresh {
+        /// The OAuth client's ID.
+        client_id: String,
+        /// The OAuth client's secret.
+        client_secret: Secret,
+        /// The refresh token.
+        refresh_token: Secret,
+    },
+    /// An `external_account_authorized_user` credential's refresh token,
+    /// refreshed at STS.
+    WorkforceRefresh {
         /// The OAuth client's ID.
         client_id: String,
         /// The OAuth client's secret.
@@ -247,7 +263,7 @@ pub struct Token {
 pub struct TokenInfo {
     /// Absent when the token was granted without the email scope.
     pub email: Option<String>,
-    /// The `sub` claim.
+    /// tokeninfo's `sub` claim, or STS introspection's `username`.
     pub subject: Option<String>,
     /// The scopes granted.
     pub scopes: Vec<String>,
@@ -307,6 +323,11 @@ pub enum ApiError {
     /// The answer is not the JSON expected.
     #[error("Google's answer is not the JSON expected")]
     Malformed,
+    /// STS introspection named no user, or one unfit to show.
+    #[error(
+        "STS named no user for this sign-in, or one holding a control, invisible or combining character"
+    )]
+    Unnamed,
 }
 
 /// The OAuth `error` codes the plugin acts on. Google can send others.
@@ -348,13 +369,22 @@ impl OAuthError {
 
 /// Google's APIs, as the plugin uses them.
 pub trait GoogleApi: Send + Sync + 'static {
-    /// Exchanges `request` at [`TOKEN_URL`] for an access token.
+    /// Exchanges `request` at its token endpoint for an access token.
     fn token(&self, request: TokenRequest) -> impl Future<Output = Result<Token, ApiError>> + Send;
 
     /// What tokeninfo says about `access_token`.
     fn token_info(
         &self,
         access_token: &Secret,
+    ) -> impl Future<Output = Result<TokenInfo, ApiError>> + Send;
+
+    /// What STS introspection says about `access_token`, asked as the OAuth
+    /// client that refreshed it. An inactive token is refused.
+    fn introspect(
+        &self,
+        access_token: &Secret,
+        client_id: &str,
+        client_secret: &Secret,
     ) -> impl Future<Output = Result<TokenInfo, ApiError>> + Send;
 
     /// The body `request` answers, up to [`MAX_SUBJECT_TOKEN_BYTES`].
@@ -455,41 +485,50 @@ impl HttpApi {
 
 impl GoogleApi for HttpApi {
     async fn token(&self, request: TokenRequest) -> Result<Token, ApiError> {
-        let body = match &request {
+        let post = match &request {
             TokenRequest::Refresh {
                 client_id,
                 client_secret,
                 refresh_token,
-            } => form(&[
+            } => self.client.post(TOKEN_URL).body(form(&[
                 ("grant_type", "refresh_token"),
                 ("client_id", client_id),
                 ("client_secret", client_secret.expose()),
                 ("refresh_token", refresh_token.expose()),
-            ]),
-            TokenRequest::JwtBearer { assertion } => form(&[
+            ])?),
+            TokenRequest::WorkforceRefresh {
+                client_id,
+                client_secret,
+                refresh_token,
+            } => self
+                .client
+                .post(STS_OAUTH_TOKEN_URL)
+                .basic_auth(client_id, Some(client_secret.expose()))
+                .body(form(&[
+                    ("grant_type", "refresh_token"),
+                    ("refresh_token", refresh_token.expose()),
+                ])?),
+            TokenRequest::JwtBearer { assertion } => self.client.post(TOKEN_URL).body(form(&[
                 ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
                 ("assertion", assertion.expose()),
-            ]),
+            ])?),
             TokenRequest::AuthorizationCode {
                 client_id,
                 client_secret,
                 code,
                 code_verifier,
                 redirect_uri,
-            } => form(&[
+            } => self.client.post(TOKEN_URL).body(form(&[
                 ("grant_type", "authorization_code"),
                 ("code", code.expose()),
                 ("client_id", client_id),
                 ("client_secret", client_secret.expose()),
                 ("redirect_uri", redirect_uri),
                 ("code_verifier", code_verifier.expose()),
-            ]),
-        }?;
-        let response = self
-            .client
-            .post(TOKEN_URL)
+            ])?),
+        };
+        let response = post
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(body)
             .send()
             .await
             .map_err(|error| classify(&error))?;
@@ -517,13 +556,43 @@ impl GoogleApi for HttpApi {
         Ok(TokenInfo {
             email: info.email,
             subject: info.sub,
-            scopes: info
-                .scope
-                .unwrap_or_default()
-                .split_whitespace()
-                .map(str::to_owned)
-                .collect(),
+            scopes: scopes(info.scope),
             expires_at: info.exp.and_then(Seconds::get),
+        })
+    }
+
+    async fn introspect(
+        &self,
+        access_token: &Secret,
+        client_id: &str,
+        client_secret: &Secret,
+    ) -> Result<TokenInfo, ApiError> {
+        let body = form(&[
+            ("token", access_token.expose()),
+            ("token_type_hint", ACCESS_TOKEN_TYPE),
+        ])?;
+        let response = self
+            .client
+            .post(INTROSPECT_URL)
+            .basic_auth(client_id, Some(client_secret.expose()))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(body)
+            .send()
+            .await
+            .map_err(|error| classify(&error))?;
+        let info: IntrospectionBody = parse(response).await?;
+        if !info.active {
+            return Err(ApiError::Refused(OAuthError::InvalidToken));
+        }
+        let username = info
+            .username
+            .filter(|name| plain(name))
+            .ok_or(ApiError::Unnamed)?;
+        Ok(TokenInfo {
+            email: None,
+            subject: Some(username),
+            scopes: scopes(info.scope),
+            expires_at: None,
         })
     }
 
@@ -752,6 +821,34 @@ struct ImpersonatedBody {
     access_token: Secret,
 }
 
+/// What STS introspection answers (RFC 7662).
+#[derive(Deserialize)]
+struct IntrospectionBody {
+    active: bool,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+/// Not blank, and shown as is: `escape_debug` leaves every character alone
+/// but a quote or backslash.
+fn plain(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name
+            .chars()
+            .all(|c| matches!(c, '\\' | '"' | '\'') || c.escape_debug().len() == 1)
+}
+
+/// A space-separated `scope`, as a list.
+fn scopes(scope: Option<String>) -> Vec<String> {
+    scope
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
+}
+
 #[derive(Deserialize)]
 struct TokenInfoBody {
     #[serde(default)]
@@ -851,7 +948,7 @@ mod tests {
 
     use super::{
         ApiError, GoogleApi, HeaderValue, HttpApi, Network, NetworkError, OAuthError, StatusCode,
-        SubjectRequest, error_from, form,
+        SubjectRequest, error_from, form, plain,
     };
     use crate::Secret;
 
@@ -944,6 +1041,40 @@ mod tests {
             "assertion=a.b%2Bc%2Fd%3D&grant_type=x+y"
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_name_is_plain_when_it_shows_as_is() {
+        let shown = [
+            "ana@example.com",
+            "Ana O'Brien \"x\" a\\b",
+            "jos\u{e9}",
+            "principal://iam.googleapis.com/locations/global/workforcePools/p/subject/x",
+        ];
+        for name in shown {
+            assert!(plain(name), "{name:?}");
+        }
+        let hidden = [
+            "",
+            " ",
+            "\u{a0}",
+            "\u{200b}",
+            "\u{feff}",
+            "\u{200b}\u{feff}\u{a0}",
+            "a\u{200b}b",
+            "a\u{200d}b",
+            "e\u{301}",
+            "a\u{1b}b",
+            "a\nb",
+            "a\u{7f}b",
+            "a\u{202e}b",
+            "a\u{2028}b",
+            "a\u{2066}b",
+            "a\u{e000}b",
+        ];
+        for name in hidden {
+            assert!(!plain(name), "{name:?}");
+        }
     }
 
     #[test]
