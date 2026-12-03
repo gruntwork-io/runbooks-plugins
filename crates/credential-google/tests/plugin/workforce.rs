@@ -75,8 +75,10 @@ async fn a_workforce_login_signs_in_as_its_pool_principal() -> TestResult {
     assert_eq!(
         google.federation(),
         [
-            "refresh at STS for client.apps.googleusercontent.com".to_owned(),
-            format!("introspect {WORKFORCE_TOKEN} for client.apps.googleusercontent.com"),
+            "refresh at sts.googleapis.com for client.apps.googleusercontent.com".to_owned(),
+            format!(
+                "introspect {WORKFORCE_TOKEN} at sts.googleapis.com for client.apps.googleusercontent.com"
+            ),
         ]
     );
 
@@ -97,6 +99,39 @@ async fn a_workforce_login_signs_in_as_its_pool_principal() -> TestResult {
             assert!(!line.contains(secret), "{method}: {line}");
         }
     }
+    Ok(())
+}
+
+/// A login config may name a regional STS host. Refresh and introspection
+/// both go there.
+#[tokio::test]
+async fn a_regional_workforce_login_is_refreshed_and_introspected_there() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let document = workforce_adc().replace(
+        "https://sts.googleapis.com/",
+        "https://sts.us-east1.rep.googleapis.com/",
+    );
+    let root = gcloud_root(dir.path(), Some(&document))?;
+    let google = pool();
+    let mut app = App::start(&[("CLOUDSDK_CONFIG", &root)], &google)?;
+    app.configure(&dir.path().join("state")).await?;
+    let adc = detect(&json!([{"kind": "named", "name": "adc"}]));
+    let found = app.ok("detect", "detectResult", adc).await?;
+    assert_eq!(
+        at(&found, "/identity/principal"),
+        json!(PRINCIPAL),
+        "{found}"
+    );
+    assert_eq!(
+        google.federation(),
+        [
+            "refresh at sts.us-east1.rep.googleapis.com for client.apps.googleusercontent.com"
+                .to_owned(),
+            format!(
+                "introspect {WORKFORCE_TOKEN} at sts.us-east1.rep.googleapis.com for client.apps.googleusercontent.com"
+            ),
+        ]
+    );
     Ok(())
 }
 
