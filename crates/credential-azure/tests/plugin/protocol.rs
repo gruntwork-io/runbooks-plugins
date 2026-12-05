@@ -806,6 +806,25 @@ async fn reach_asks_for_four_tokens_at_once() -> TestResult {
     Ok(())
 }
 
+/// reach answers each id exactly as asked, and an id that isn't a tenant's
+/// in its own row, by its index.
+#[tokio::test]
+async fn reach_answers_each_id_as_asked() -> TestResult {
+    let mut fixture = Fixture::new(World::two_tenants()?).await?;
+    sign_in(&mut fixture, &json!({})).await?;
+    let upper = CONTOSO.to_uppercase();
+    let ids = json!([upper, "contoso.onmicrosoft.com", FABRIKAM]);
+    assert_eq!(
+        at(&reach(&mut fixture, ids).await?, "/targets"),
+        json!([
+            {"id": upper, "status": "reachable", "name": "Contoso"},
+            {"id": "contoso.onmicrosoft.com", "status": "unknown", "message": "ids[1] is not a tenant id"},
+            {"id": FABRIKAM, "status": "reachable", "name": "Fabrikam"},
+        ])
+    );
+    Ok(())
+}
+
 /// A tenant with no answer by reach's deadline is unknown, and the rest are
 /// answered.
 #[tokio::test]
@@ -1046,7 +1065,6 @@ async fn reach_refuses_what_it_cannot_check() -> TestResult {
     // The schema's reachParams allow at most 100 ids.
     for params in [
         json!({"level": "subscription", "ids": [PROD]}),
-        json!({"level": "tenant", "ids": ["contoso.onmicrosoft.com"]}),
         json!({"level": "tenant", "ids": vec![CONTOSO; 101]}),
     ] {
         let response = fixture.app.call("reach", params.clone()).await?;

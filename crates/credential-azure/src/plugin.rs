@@ -669,10 +669,10 @@ fn cut(text: &str) -> String {
     }
 }
 
-/// What `reach` says of `tenant`, from its token request's answer, or from
-/// none `within`.
+/// What `reach` says of the tenant asked as `id`, from its token request's
+/// answer, or from none `within`.
 fn reach_target(
-    tenant: &TenantId,
+    id: &str,
     name: Option<String>,
     answer: Option<Result<Token, TokenError>>,
     within: Duration,
@@ -694,7 +694,7 @@ fn reach_target(
         }
     };
     ReachTarget {
-        id: tenant.as_str().to_owned(),
+        id: id.to_owned(),
         message,
         name,
         status,
@@ -1048,24 +1048,36 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
 
     async fn reach(&self, params: ReachParams) -> Result<ReachResult, PluginError> {
         let configured = self.configured()?;
-        let tenants = params::reach_ids(&params)?;
+        let asked = params::reach_ids(&params)?;
         let held = self.session.lock().await;
         let session = held.as_ref().ok_or_else(not_signed_in)?;
+        let tenants: Vec<TenantId> = asked.iter().flatten().cloned().collect();
         let within = self.reach_within;
-        let answers = tokens(
+        let mut answers = tokens(
             &configured.az,
             &session.dir,
             &tenants,
             within,
             Wanted::Every,
         )
-        .await?;
-        let targets = tenants
+        .await?
+        .into_iter();
+        let targets = params
+            .ids
             .iter()
-            .zip(answers)
-            .map(|(tenant, answer)| {
+            .zip(&asked)
+            .enumerate()
+            .map(|(n, (id, tenant))| {
+                let Some(tenant) = tenant else {
+                    return ReachTarget {
+                        id: id.clone(),
+                        message: Some(format!("ids[{n}] is not a tenant id")),
+                        name: None,
+                        status: ReachStatus::Unknown,
+                    };
+                };
                 let name = session.tenant(tenant).and_then(|t| t.name.clone());
-                reach_target(tenant, name, answer, within)
+                reach_target(id, name, answers.next().flatten(), within)
             })
             .collect();
         drop(held);

@@ -252,19 +252,17 @@ pub(crate) fn service_principal(
     })
 }
 
-/// A `select` call's choice: a tenant, and a subscription or, from a null,
-/// none: a tenant-level sign-in.
-///
 /// Most ids one `reach` takes.
 pub const MAX_REACH_IDS: usize = 100;
 
-/// The tenants a `reach` asks about.
+/// The tenant each of a `reach`'s ids names, in order: `None` for an id
+/// that is not a GUID.
 ///
 /// # Errors
 ///
-/// `invalidParams` for a level other than the tenant level, more than
-/// [`MAX_REACH_IDS`] ids, or an id that is not a GUID.
-pub(crate) fn reach_ids(params: &ReachParams) -> Result<Vec<TenantId>, PluginError> {
+/// `invalidParams` for a level other than the tenant level, or more than
+/// [`MAX_REACH_IDS`] ids.
+pub(crate) fn reach_ids(params: &ReachParams) -> Result<Vec<Option<TenantId>>, PluginError> {
     const CALL: &str = "reach";
     reach_level(CALL, &params.level)?;
     if params.ids.len() > MAX_REACH_IDS {
@@ -276,11 +274,7 @@ pub(crate) fn reach_ids(params: &ReachParams) -> Result<Vec<TenantId>, PluginErr
             ),
         ));
     }
-    params
-        .ids
-        .iter()
-        .map(|id| reach_tenant(CALL, "ids holds", id))
-        .collect()
+    Ok(params.ids.iter().map(|id| TenantId::parse(id)).collect())
 }
 
 /// The tenant a `signInTo` signs in to.
@@ -321,6 +315,9 @@ fn invalid(call: &str, problem: &str) -> PluginError {
     PluginError::new(ErrorKind::InvalidParams, format!("{call}: {problem}"))
 }
 
+/// A `select` call's choice: a tenant, and a subscription or, from a null,
+/// none: a tenant-level sign-in.
+///
 /// # Errors
 ///
 /// `invalidParams` for a level the plugin does not declare, a missing
