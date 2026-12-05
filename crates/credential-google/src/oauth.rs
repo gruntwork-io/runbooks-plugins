@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use reqwest::Url;
-use runbooks_plugin_protocol::credential::ErrorKind;
+use runbooks_plugin_protocol::credential::{ErrorKind, MethodUnavailable};
 use runbooks_plugin_transport::{PluginError, Prompts};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -47,7 +47,7 @@ pub(crate) const DEFAULT_SCOPES: [&str; 3] = [
 const CLIENT_FILE_VAR: &str = "GOOGLE_OAUTH_CLIENT_CREDENTIALS";
 const CLIENT_ID_VAR: &str = "GOOGLE_OAUTH_CLIENT_ID";
 const CLIENT_SECRET_VAR: &str = "GOOGLE_OAUTH_CLIENT_SECRET";
-const NO_CLIENT: &str = "Google sign-in needs a Desktop app OAuth client, and this build has none. Give the block's clientId and clientSecret, or clientFile, or set GOOGLE_OAUTH_CLIENT_CREDENTIALS to the client's JSON file.";
+const NO_CLIENT: &str = "Google sign-in is not set up: it needs a Desktop app OAuth client. The block can give one, or set GOOGLE_OAUTH_CLIENT_CREDENTIALS to the client's JSON file, or GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET.";
 const MISSING_SECRET: &str = "Google issues a client secret with every Desktop app client, and a credential signed in without it can't be refreshed.";
 
 /// A Desktop app OAuth client.
@@ -77,11 +77,7 @@ pub(crate) async fn resolve_client(
     fields: ClientFields,
     env: &HashMap<String, String>,
 ) -> Result<Client, PluginError> {
-    let var = |name: &str| {
-        env.get(name)
-            .map(|value| value.trim())
-            .filter(|value| !value.is_empty())
-    };
+    let var = |name: &str| var(env, name);
     match fields {
         ClientFields {
             file: Some(_),
@@ -132,6 +128,23 @@ pub(crate) async fn resolve_client(
     }
 }
 
+/// Why the `oauth` method can't sign in without a client in the block: the
+/// environment names none, which [`resolve_client`] refuses the same way.
+pub(crate) fn unavailable(env: &HashMap<String, String>) -> Option<MethodUnavailable> {
+    (var(env, CLIENT_FILE_VAR).is_none() && var(env, CLIENT_ID_VAR).is_none()).then(|| {
+        MethodUnavailable {
+            kind: ErrorKind::NotConfigured,
+            message: NO_CLIENT.to_owned(),
+        }
+    })
+}
+
+fn var<'a>(env: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
+    env.get(name)
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+}
+
 /// Reads a client JSON file as Google Cloud Console downloads it. A leading
 /// `~` is the home directory in `env`.
 async fn read_client_file(
@@ -163,7 +176,9 @@ async fn read_client_file(
     })
 }
 
-fn expand_home(path: &str, env: &HashMap<String, String>) -> Option<PathBuf> {
+/// `path` with a leading `~` as the home directory in `env`; none when it
+/// has one and `env` names no home.
+pub(crate) fn expand_home(path: &str, env: &HashMap<String, String>) -> Option<PathBuf> {
     let rest = match path {
         "~" => "",
         _ => match path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
@@ -250,6 +265,7 @@ pub(crate) async fn sign_in<A: GoogleApi>(
     let deadline = Instant::now() + SIGN_IN_WINDOW;
     let mut callbacks = Callbacks::listen(listener, host);
     prompts.open_url(url.as_str(), None).await?;
+    prompts.waiting().await?;
     loop {
         let Some(callback) = callbacks.next(deadline).await else {
             return Err(PluginError::new(

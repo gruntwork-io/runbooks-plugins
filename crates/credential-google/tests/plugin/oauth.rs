@@ -125,6 +125,16 @@ async fn a_browser_sign_in_ends_in_a_credential_that_refreshes_itself() -> TestR
     Ok(())
 }
 
+/// The `oauth` method's `unavailable`, in what `configure` offered.
+fn oauth_unavailable(offered: &Value) -> Option<&Value> {
+    offered
+        .get("methods")?
+        .as_array()?
+        .iter()
+        .find(|method| method.get("name") == Some(&json!("oauth")))?
+        .get("unavailable")
+}
+
 /// Starts a sign-in, checks the client it uses, and declines it.
 async fn client_used(app: &mut App, fields: Value) -> TestResult<Option<String>> {
     let (id, url) = start_oauth(app, sign_in("oauth", &fields)).await?;
@@ -151,7 +161,12 @@ async fn the_client_comes_from_the_fields_a_file_or_the_environment() -> TestRes
         ("GOOGLE_OAUTH_CLIENT_SECRET", "s"),
     ];
     let mut app = App::start(&env, &google())?;
-    app.configure(&dir.path().join("state")).await?;
+    let offered = app.configure(&dir.path().join("state")).await?;
+    assert_eq!(oauth_unavailable(&offered), None);
+    let only_file = App::start(&env[..2], &google())?
+        .configure(&dir.path().join("state"))
+        .await?;
+    assert_eq!(oauth_unavailable(&only_file), None);
 
     let fields = json!({"clientId": "from-fields", "clientSecret": "s"});
     assert_eq!(
@@ -173,7 +188,8 @@ async fn the_client_comes_from_the_fields_a_file_or_the_environment() -> TestRes
         ("GOOGLE_OAUTH_CLIENT_SECRET", "s"),
     ];
     let mut app = App::start(&env, &google())?;
-    app.configure(&dir.path().join("state")).await?;
+    let offered = app.configure(&dir.path().join("state")).await?;
+    assert_eq!(oauth_unavailable(&offered), None);
     assert_eq!(
         client_used(&mut app, json!({})).await?.as_deref(),
         Some("from-env-id")
@@ -187,10 +203,24 @@ async fn without_a_whole_client_sign_in_says_how_to_give_one() -> TestResult {
     let web = dir.path().join("web.json");
     std::fs::write(&web, r#"{"web": {"client_id": "a", "client_secret": "b"}}"#)?;
     let web = web.to_str().ok_or("utf-8")?;
-    let mut app = App::start(&[], &google())?;
-    app.configure(&dir.path().join("state")).await?;
+    // Only the secret names no client.
+    let mut app = App::start(&[("GOOGLE_OAUTH_CLIENT_SECRET", "b")], &google())?;
+    let offered = app.configure(&dir.path().join("state")).await?;
+    let unavailable = oauth_unavailable(&offered).ok_or("oauth is available")?;
+    assert_eq!(at(unavailable, "/kind"), "notConfigured");
+    let no_client = at(unavailable, "/message");
+    for name in [
+        "GOOGLE_OAUTH_CLIENT_CREDENTIALS",
+        "GOOGLE_OAUTH_CLIENT_ID",
+        "GOOGLE_OAUTH_CLIENT_SECRET",
+    ] {
+        assert!(
+            no_client.as_str().is_some_and(|m| m.contains(name)),
+            "{name}"
+        );
+    }
     for (fields, expect) in [
-        (json!({}), "GOOGLE_OAUTH_CLIENT_CREDENTIALS"),
+        (json!({}), no_client.as_str().ok_or("no message")?),
         (json!({"clientId": "a"}), "without clientSecret"),
         (json!({"clientSecret": "b"}), "without clientId"),
         (json!({"clientId": "a", "clientFile": web}), "not both"),
