@@ -915,6 +915,11 @@ fn failure(command: &str, stderr: &[String]) -> PluginError {
             ErrorKind::Expired,
             " The service principal's client secret has expired: create a new one.",
         )
+    } else if has(&["aadsts65001"]) {
+        (
+            ErrorKind::Expired,
+            " Azure CLI has no consent in this tenant: sign in again to consent, or ask an administrator if only they can.",
+        )
     } else if let Some(refusal) = Refusal::of(&text) {
         match refusal {
             Refusal::NeedsSignIn => (
@@ -1214,6 +1219,24 @@ mod tests {
                 error.message()
             );
         }
+    }
+
+    #[test]
+    fn a_missing_consent_says_how_to_give_it() {
+        let error = failure(
+            "az account get-access-token",
+            &stderr(&[
+                "ERROR: AADSTS65001: The user or administrator has not consented to use the application with ID '04b07795-8ddb-461a-bbee-02f9e1bf7b46' named 'Microsoft Azure CLI'. Send an interactive authorization request for this user and resource.",
+            ]),
+        );
+        assert_eq!(error.kind(), ErrorKind::Expired);
+        assert!(
+            error.message().ends_with(
+                ". Azure CLI has no consent in this tenant: sign in again to consent, or ask an administrator if only they can."
+            ),
+            "{}",
+            error.message()
+        );
     }
 
     #[test]
