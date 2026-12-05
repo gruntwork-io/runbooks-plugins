@@ -279,6 +279,27 @@ async fn a_sign_in_with_the_blocks_own_region_forgets_an_earlier_pick() -> TestR
 }
 
 #[tokio::test]
+async fn a_choice_of_no_region_outlives_a_block_that_names_one() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let root = gcloud_root(dir.path(), Some(USER_ADC))?;
+    let env = [("CLOUDSDK_CONFIG", root.as_str())];
+    let state = dir.path().join("state");
+    let google = google();
+    let mut app = App::start(&env, &google)?;
+    app.configure_with(&state, &json!({})).await?;
+    let fields = json!({"defaultRegion": ""});
+    app.ok("signIn", "signInResult", sign_in("gcloud", &fields))
+        .await?;
+    app.close().await?;
+
+    let mut app = App::start(&env, &google)?;
+    app.configure_with(&state, &json!({"defaultRegion": "us-west1"}))
+        .await?;
+    assert_eq!(detected_region(&mut app).await?, "europe-west1");
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_region_choice_that_cannot_be_saved_or_deleted_names_its_path() -> TestResult {
     let dir = tempfile::tempdir()?;
     let root = gcloud_root(dir.path(), Some(USER_ADC))?;
