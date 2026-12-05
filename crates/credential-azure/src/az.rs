@@ -153,7 +153,7 @@ pub struct DeviceCode {
 pub struct Subscription {
     /// Its id.
     pub id: SubscriptionId,
-    /// Its name, or its id when `az` gives none.
+    /// Its name as a [`DisplayName`], or its id when `az` gives none.
     pub name: String,
     /// The tenant it belongs to.
     pub tenant_id: TenantId,
@@ -171,6 +171,8 @@ pub struct Accounts {
     pub defaults: BTreeMap<TenantId, SubscriptionId>,
     /// The account a bare `az` uses: az's default.
     pub in_use: Option<SubscriptionId>,
+    /// Names the login gives the tenants it holds.
+    pub named: Vec<Tenant>,
 }
 
 /// A tenant the login can see.
@@ -178,8 +180,18 @@ pub struct Accounts {
 pub struct Tenant {
     /// Its id.
     pub id: TenantId,
+    /// The name its administrator gave it.
+    pub display_name: Option<DisplayName>,
+    /// Its default domain.
+    pub domain: Option<DisplayName>,
+}
+
+impl Tenant {
     /// Its display name, or else its default domain.
-    pub name: Option<DisplayName>,
+    #[must_use]
+    pub fn name(&self) -> Option<&DisplayName> {
+        self.display_name.as_ref().or(self.domain.as_ref())
+    }
 }
 
 /// Most characters in a [`DisplayName`].
@@ -741,11 +753,8 @@ impl Az for AzCli {
             .filter_map(|raw| {
                 Some(Tenant {
                     id: TenantId::parse(raw.tenant_id.as_deref()?)?,
-                    name: raw
-                        .display_name
-                        .as_deref()
-                        .and_then(DisplayName::new)
-                        .or_else(|| raw.default_domain.as_deref().and_then(DisplayName::new)),
+                    display_name: raw.display_name.as_deref().and_then(DisplayName::new),
+                    domain: raw.default_domain.as_deref().and_then(DisplayName::new),
                 })
             })
             .collect())
@@ -822,6 +831,10 @@ struct RawAccount {
     state: Option<String>,
     #[serde(rename = "isDefault")]
     is_default: Option<bool>,
+    #[serde(rename = "tenantDisplayName")]
+    tenant_display_name: Option<String>,
+    #[serde(rename = "tenantDefaultDomain")]
+    tenant_default_domain: Option<String>,
 }
 
 /// `az login --allow-no-subscriptions` lists a tenant with no subscription
@@ -840,6 +853,7 @@ fn accounts_of(raw: Vec<RawAccount>) -> Accounts {
     let mut subscriptions = Vec::new();
     let mut defaults: BTreeMap<TenantId, (Rank, SubscriptionId)> = BTreeMap::new();
     let mut in_use = None;
+    let mut named: Vec<Tenant> = Vec::new();
     for account in raw {
         let Some(tenant_id) = account.tenant_id.as_deref().and_then(TenantId::parse) else {
             continue;
@@ -849,6 +863,19 @@ fn accounts_of(raw: Vec<RawAccount>) -> Accounts {
         };
         if account.is_default == Some(true) {
             in_use = Some(id.clone());
+        }
+        if !named.iter().any(|tenant| tenant.id == tenant_id) {
+            named.push(Tenant {
+                id: tenant_id.clone(),
+                display_name: account
+                    .tenant_display_name
+                    .as_deref()
+                    .and_then(DisplayName::new),
+                domain: account
+                    .tenant_default_domain
+                    .as_deref()
+                    .and_then(DisplayName::new),
+            });
         }
         let rank = if id.as_str() == tenant_id.as_str() {
             Rank::TenantLevel
@@ -867,7 +894,11 @@ fn accounts_of(raw: Vec<RawAccount>) -> Accounts {
             continue;
         }
         subscriptions.push(Subscription {
-            name: account.name.unwrap_or_else(|| id.to_string()),
+            name: account
+                .name
+                .as_deref()
+                .and_then(DisplayName::new)
+                .map_or_else(|| id.to_string(), |name| name.to_string()),
             id,
             tenant_id,
         });
@@ -879,6 +910,7 @@ fn accounts_of(raw: Vec<RawAccount>) -> Accounts {
             .map(|(tenant, (_, account))| (tenant, account))
             .collect(),
         in_use,
+        named,
     }
 }
 

@@ -155,10 +155,12 @@ impl World {
                 subscriptions: vec![subscription(PROD, "Prod", CONTOSO)?],
                 defaults: BTreeMap::from([(tenant_id(CONTOSO)?, subscription_id(PROD)?)]),
                 in_use: None,
+                named: Vec::new(),
             },
             listed: vec![Tenant {
                 id: tenant_id(CONTOSO)?,
-                name: DisplayName::new("Contoso"),
+                display_name: DisplayName::new("Contoso"),
+                domain: None,
             }],
             roles: HashMap::new(),
             login_error: None,
@@ -193,7 +195,8 @@ impl World {
             .insert(tenant_id(FABRIKAM)?, subscription_id(SHARED)?);
         world.listed.push(Tenant {
             id: tenant_id(FABRIKAM)?,
-            name: DisplayName::new("Fabrikam"),
+            display_name: DisplayName::new("Fabrikam"),
+            domain: None,
         });
         Ok(world)
     }

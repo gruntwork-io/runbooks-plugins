@@ -171,7 +171,8 @@ async fn a_resumed_choice_that_cannot_be_made_gives_way() -> TestResult {
     let mut world = World::one_subscription()?;
     world.listed.push(Tenant {
         id: tenant_id(FABRIKAM)?,
-        name: DisplayName::new("Fabrikam"),
+        display_name: DisplayName::new("Fabrikam"),
+        domain: None,
     });
     let az = FakeAz::new(world);
     let values = chose(
