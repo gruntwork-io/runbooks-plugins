@@ -21,6 +21,10 @@ async fn configure_offers_the_methods_project_level_scopes_and_every_name() -> T
         (json!("key"), json!(true))
     );
     assert_eq!(
+        at(&offered, "/methods/0/oneOf"),
+        json!([["key", "keyFile"]])
+    );
+    assert_eq!(
         at(&offered, "/levels"),
         json!([{"name": "project", "label": "Project", "chosen": "afterSignIn"}])
     );

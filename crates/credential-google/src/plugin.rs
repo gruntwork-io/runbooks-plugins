@@ -652,7 +652,7 @@ fn methods() -> Vec<Method> {
             ],
             label: "Service Account Key".to_owned(),
             name: SERVICE_ACCOUNT.to_owned(),
-            one_of: Vec::new(),
+            one_of: vec![vec!["key".to_owned(), "keyFile".to_owned()]],
             unavailable: None,
         },
         Method {
