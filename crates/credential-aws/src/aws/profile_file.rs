@@ -240,15 +240,30 @@ mod tests {
         );
     }
 
-    /// A FIFO, whose open would wait for a writer, is read as empty.
+    #[test]
+    fn without_a_home_directory_tilde_stays_as_written() {
+        assert_eq!(
+            paths(&Env::from_slice(&[])),
+            [
+                Path::new("~").join(".aws").join("config"),
+                Path::new("~").join(".aws").join("credentials")
+            ]
+        );
+    }
+
+    /// A FIFO, whose open would wait for a writer, is read as empty. A link
+    /// to a regular file is read.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_profile_file_that_is_a_fifo_is_empty() -> Result<(), Box<dyn std::error::Error>> {
+    async fn a_fifo_profile_file_is_empty_and_a_linked_one_is_read()
+    -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let fifo = dir.path().join("config");
         crate::fifo::make(&fifo)?;
+        let file = dir.path().join("dotfiles-credentials");
+        std::fs::write(&file, "[dev]\nregion = us-west-2\n")?;
         let credentials = dir.path().join("credentials");
-        std::fs::write(&credentials, "[dev]\nregion = us-west-2\n")?;
+        std::os::unix::fs::symlink(&file, &credentials)?;
         let env = HashMap::from([
             ("AWS_CONFIG_FILE".to_owned(), fifo.display().to_string()),
             (

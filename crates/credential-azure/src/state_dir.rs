@@ -454,7 +454,8 @@ mod tests {
     /// file or a certificate.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_fifo_is_neither_a_login_file_nor_a_certificate() -> TestResult {
+    async fn a_fifo_is_neither_a_login_file_nor_a_certificate_and_a_link_to_a_file_is() -> TestResult
+    {
         let (home, state) = (tempfile::tempdir()?, tempfile::tempdir()?);
         fs::write(home.path().join("azureProfile.json"), "{}")?;
         let fifo = home.path().join("msal_token_cache.json");
@@ -474,6 +475,18 @@ mod tests {
             matches!(&copied, Some(Err(e)) if e.kind() == ErrorKind::InvalidParams && e.message().contains("FIFO")),
             "{copied:?}"
         );
+
+        fs::remove_file(&fifo)?;
+        let file = home.path().join("dotfiles-cache");
+        fs::write(&file, "tokens")?;
+        std::os::unix::fs::symlink(&file, &fifo)?;
+        let login = state.copy_login(home.path()).await?.ok_or("no login")?;
+        assert_eq!(
+            fs::read_to_string(login.join("msal_token_cache.json"))?,
+            "tokens"
+        );
+        let certificate = state.copy_certificate(&fifo, &dir).await?;
+        assert_eq!(fs::read_to_string(certificate)?, "tokens");
         Ok(())
     }
 

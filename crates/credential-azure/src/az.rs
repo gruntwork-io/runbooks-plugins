@@ -1419,7 +1419,8 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_federated_token_file_that_is_a_fifo_is_refused() -> Result<(), Box<dyn Error>> {
+    async fn a_federated_token_file_must_be_or_link_to_a_regular_file() -> Result<(), Box<dyn Error>>
+    {
         let dir = tempfile::tempdir()?;
         let fifo = dir.path().join("token");
         crate::fifo::make(&fifo)?;
@@ -1429,6 +1430,12 @@ mod tests {
             matches!(&read, Some(Err(e)) if e.kind() == ErrorKind::InvalidParams && e.message().contains("FIFO")),
             "{read:?}"
         );
+
+        let file = dir.path().join("projected");
+        std::fs::write(&file, "jwt")?;
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&file, &link)?;
+        read_federated_token(&link).await?;
         Ok(())
     }
 }

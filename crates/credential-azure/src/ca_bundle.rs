@@ -88,7 +88,7 @@ mod tests {
     use super::CaBundle;
 
     #[tokio::test]
-    async fn a_ca_bundle_that_is_a_fifo_is_refused() -> Result<(), Box<dyn Error>> {
+    async fn a_ca_bundle_must_be_or_link_to_a_regular_file() -> Result<(), Box<dyn Error>> {
         let dir = tempfile::tempdir()?;
         let fifo = dir.path().join("ca.pem");
         crate::fifo::make(&fifo)?;
@@ -97,6 +97,14 @@ mod tests {
         assert!(
             matches!(&read, Some(Err(e)) if e.kind() == ErrorKind::InvalidParams && e.message().contains("FIFO"))
         );
+
+        // Read through the link, the file holds no certificate.
+        let file = dir.path().join("bundle");
+        std::fs::write(&file, "pem")?;
+        let link = dir.path().join("link.pem");
+        std::os::unix::fs::symlink(&file, &link)?;
+        let read = CaBundle::read(&link).await;
+        assert!(matches!(&read, Err(e) if e.message().ends_with("holds no PEM certificate")));
         Ok(())
     }
 }
