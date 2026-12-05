@@ -30,9 +30,9 @@ use time::OffsetDateTime;
 use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinSet;
 
-use crate::az::{Az, AzDir, Interactive, Listing, Refusal, Token, TokenError};
+use crate::az::{Az, AzDir, Interactive, Listing, Refusal, Tenant, Token, TokenError};
 use crate::choose::{self, Choice, Pins, Resolution, TenantPin};
-use crate::claims::Principal;
+use crate::claims::{Principal, PrincipalKind};
 use crate::cloud::Cloud;
 use crate::describe::{self, CLI_SOURCE, SUBSCRIPTION_LEVEL, TENANT_LEVEL};
 use crate::host::Host;
@@ -465,10 +465,13 @@ async fn establish<A: Az>(
     constraints: &Constraints,
     service_principal: Option<ServicePrincipal>,
 ) -> Result<Session, PluginError> {
-    let Token {
-        principal: home,
-        expires_at,
-    } = first_token(az, &dir).await?;
+    let (
+        Token {
+            principal: mut home,
+            expires_at,
+        },
+        from,
+    ) = first_token(az, &dir).await?;
     let tenant = match &constraints.tenant {
         None => None,
         Some(TenantRef::Id(id)) => Some(TenantPin {
@@ -491,6 +494,7 @@ async fn establish<A: Az>(
         Vec::new()
     });
     let tenants = choose::visible_tenants(listed, &accounts, &home.tenant_id);
+    let home_warning = (from == TokenFrom::Another).then(|| read_elsewhere(&mut home, &tenants));
     let pins = Pins {
         tenant,
         subscription: constraints.subscription.clone(),
@@ -500,6 +504,7 @@ async fn establish<A: Az>(
         dir,
         cloud,
         home,
+        home_warning,
         tenants,
         subscriptions: accounts.subscriptions,
         defaults: accounts.defaults,
@@ -542,16 +547,23 @@ async fn establish<A: Az>(
     Ok(session)
 }
 
+/// Which tenant gave a sign-in's token.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TokenFrom {
+    Default,
+    Another,
+}
+
 /// The sign-in's token in az's default tenant or, where that tenant wants
 /// MFA, in another tenant the login holds.
 ///
 /// # Errors
 ///
 /// The default tenant's error when no tenant gives a token.
-async fn first_token<A: Az>(az: &A, dir: &AzDir) -> Result<Token, PluginError> {
+async fn first_token<A: Az>(az: &A, dir: &AzDir) -> Result<(Token, TokenFrom), PluginError> {
     let refused = match az.token(dir, None).await {
         Err(failed) if failed.refusal == Some(Refusal::NeedsMfa) => failed,
-        token => return Ok(token?),
+        token => return Ok((token?, TokenFrom::Default)),
     };
     let accounts = match az.accounts(dir, Listing::Saved).await {
         Ok(accounts) => accounts,
@@ -567,7 +579,46 @@ async fn first_token<A: Az>(az: &A, dir: &AzDir) -> Result<Token, PluginError> {
         .await?
         .into_iter()
         .find_map(|answer| answer?.ok())
+        .map(|token| (token, TokenFrom::Another))
         .ok_or_else(|| refused.into())
+}
+
+/// Read in another tenant, a person's kind in their default tenant is
+/// unknown: they are a user, and the warning says so.
+fn read_elsewhere(home: &mut Principal, tenants: &[Tenant]) -> String {
+    if home.kind == PrincipalKind::Guest {
+        home.kind = PrincipalKind::User;
+    }
+    let tenant = tenants
+        .iter()
+        .find(|tenant| tenant.id == home.tenant_id)
+        .and_then(|tenant| tenant.name.as_ref())
+        .map_or_else(|| home.tenant_id.to_string(), ToString::to_string);
+    format!(
+        "Who you are was read in {tenant}: your default tenant wants multi-factor authentication, so whether you are a guest there is unknown."
+    )
+}
+
+/// Whether az's default is `found` after a failed login, put back if the
+/// login moved it. Errors are logged: the login's is the one returned.
+async fn default_kept<A: Az>(az: &A, dir: &AzDir, found: Option<&SubscriptionId>) -> bool {
+    let now = match az.accounts(dir, Listing::Saved).await {
+        Ok(accounts) => accounts.in_use,
+        Err(error) => {
+            log(format_args!("az's default after a failed login: {error}"));
+            return false;
+        }
+    };
+    if now.as_ref() == found {
+        return true;
+    }
+    let Some(account) = found else {
+        return false;
+    };
+    az.set_subscription(dir, account)
+        .await
+        .map_err(|error| log(format_args!("putting az's default back: {error}")))
+        .is_ok()
 }
 
 /// Signs `principal` in to `dir` again, so its token file is read, or its
@@ -733,13 +784,10 @@ async fn commit<A: Az>(
         az.set_subscription(&session.dir, account).await?;
     }
     check_roles(az, &session.dir, &principal, &session.roles, subscription).await?;
-    let tenant = session
-        .tenant(tenant)
-        .cloned()
-        .unwrap_or_else(|| crate::az::Tenant {
-            id: tenant.clone(),
-            name: None,
-        });
+    let tenant = session.tenant(tenant).cloned().unwrap_or_else(|| Tenant {
+        id: tenant.clone(),
+        name: None,
+    });
     let subscription = subscription.and_then(|id| {
         session
             .subscriptions
@@ -1077,7 +1125,10 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
                         status: ReachStatus::Unknown,
                     };
                 };
-                let name = session.tenant(tenant).and_then(|t| t.name.clone());
+                let name = session
+                    .tenant(tenant)
+                    .and_then(|t| t.name.as_ref())
+                    .map(ToString::to_string);
                 reach_target(id, name, answers.next().flatten(), within)
             })
             .collect();
@@ -1108,7 +1159,9 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
         let found = az.accounts(&session.dir, Listing::Saved).await?.in_use;
         let stage = mem::replace(&mut session.stage, Stage::Choosing { tenant: None });
         if let Err(error) = login(az, how, &session.dir, Some(&tenant), &prompts).await {
-            session.stage = stage;
+            if default_kept(az, &session.dir, found.as_ref()).await {
+                session.stage = stage;
+            }
             return Err(error);
         }
         if let Some(account) = &found {

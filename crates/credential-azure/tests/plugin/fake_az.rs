@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use runbooks_credential_azure::az::{
-    Accounts, Az, AzDir, DeviceCode, Interactive, Listing, Refusal, Subscription, Tenant, Token,
-    TokenError,
+    Accounts, Az, AzDir, DeviceCode, DisplayName, Interactive, Listing, Refusal, Subscription,
+    Tenant, Token, TokenError,
 };
 use runbooks_credential_azure::claims::{Principal, PrincipalKind};
 use runbooks_credential_azure::cloud::Cloud;
@@ -93,6 +93,14 @@ pub(crate) enum Call {
     },
 }
 
+/// What a failed login leaves.
+pub(crate) enum Left {
+    /// This subscription as az's default.
+    Default(String),
+    /// No profile, so az's accounts can't be listed.
+    NoProfile,
+}
+
 pub(crate) struct World {
     /// The tenant a login lands in.
     pub home: TenantId,
@@ -111,6 +119,8 @@ pub(crate) struct World {
     /// Roles the login holds, by ARM scope.
     pub roles: HashMap<String, BTreeSet<String>>,
     pub login_error: Option<PluginError>,
+    /// What a failed login leaves, as an `az` killed mid-write might.
+    pub failed_login_leaves: Option<Left>,
     /// Why `az account set` fails, if it does.
     pub set_error: Option<PluginError>,
     /// Why Azure's tenant list fails, if it does.
@@ -148,10 +158,11 @@ impl World {
             },
             listed: vec![Tenant {
                 id: tenant_id(CONTOSO)?,
-                name: Some("Contoso".to_owned()),
+                name: DisplayName::new("Contoso"),
             }],
             roles: HashMap::new(),
             login_error: None,
+            failed_login_leaves: None,
             set_error: None,
             listing_error: None,
             calls: Vec::new(),
@@ -182,7 +193,7 @@ impl World {
             .insert(tenant_id(FABRIKAM)?, subscription_id(SHARED)?);
         world.listed.push(Tenant {
             id: tenant_id(FABRIKAM)?,
-            name: Some("Fabrikam".to_owned()),
+            name: DisplayName::new("Fabrikam"),
         });
         Ok(world)
     }
@@ -245,7 +256,17 @@ impl FakeAz {
                 how,
                 tenant: tenant.map(|t| t.as_str().to_owned()),
             });
-            world.login_error.clone()
+            let error = world.login_error.clone();
+            match error
+                .as_ref()
+                .and_then(|_| world.failed_login_leaves.take())
+            {
+                Some(Left::Default(default)) => world.default = Some(default),
+                Some(Left::NoProfile) => fs::remove_file(dir.config.join("azureProfile.json"))
+                    .map_err(|e| PluginError::new(ErrorKind::Internal, e.to_string()))?,
+                None => {}
+            }
+            error
         };
         if how == Interactive::DeviceCode {
             let _unread = device_code.send(DeviceCode {
