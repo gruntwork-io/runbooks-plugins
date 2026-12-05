@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use runbooks_credential_azure::az::{
-    Accounts, Az, AzDir, DeviceCode, Interactive, Listing, Refusal, Subscription, Tenant, Token,
-    TokenError,
+    Accounts, Az, AzDir, DeviceCode, DisplayName, Interactive, Listing, Refusal, Subscription,
+    Tenant, Token, TokenError,
 };
 use runbooks_credential_azure::claims::{Principal, PrincipalKind};
 use runbooks_credential_azure::cloud::Cloud;
@@ -158,7 +158,7 @@ impl World {
             },
             listed: vec![Tenant {
                 id: tenant_id(CONTOSO)?,
-                name: Some("Contoso".to_owned()),
+                name: DisplayName::new("Contoso"),
             }],
             roles: HashMap::new(),
             login_error: None,
@@ -193,7 +193,7 @@ impl World {
             .insert(tenant_id(FABRIKAM)?, subscription_id(SHARED)?);
         world.listed.push(Tenant {
             id: tenant_id(FABRIKAM)?,
-            name: Some("Fabrikam".to_owned()),
+            name: DisplayName::new("Fabrikam"),
         });
         Ok(world)
     }

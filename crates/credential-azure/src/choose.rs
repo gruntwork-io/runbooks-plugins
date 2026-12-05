@@ -151,7 +151,10 @@ pub(crate) fn resolve(
 pub(crate) fn tenant_target(tenant: &Tenant) -> Target {
     Target {
         id: tenant.id.to_string(),
-        name: tenant.name.clone().unwrap_or_else(|| tenant.id.to_string()),
+        name: tenant
+            .name
+            .as_ref()
+            .map_or_else(|| tenant.id.to_string(), ToString::to_string),
     }
 }
 
@@ -259,7 +262,7 @@ mod tests {
         Pins, Resolution, TenantPin, check_choice, resolve, subscription_targets, tenant_targets,
         visible_tenants,
     };
-    use crate::az::{Accounts, Subscription, Tenant};
+    use crate::az::{Accounts, DisplayName, Subscription, Tenant};
     use crate::ids::{SubscriptionId, TenantId};
 
     type TestResult = Result<(), Box<dyn Error>>;
@@ -411,15 +414,15 @@ mod tests {
         };
         let listed = vec![Tenant {
             id: tenant(T1)?,
-            name: Some("Contoso".to_owned()),
+            name: DisplayName::new("Contoso"),
         }];
         let third = tenant("33333333-0000-0000-0000-000000000000")?;
         let merged = visible_tenants(listed, &accounts, &third);
         let ids: Vec<&str> = merged.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, [T1, T2, third.as_str()]);
         assert_eq!(
-            merged.first().and_then(|t| t.name.as_deref()),
-            Some("Contoso")
+            merged.first().and_then(|t| t.name.clone()),
+            DisplayName::new("Contoso")
         );
         Ok(())
     }

@@ -592,8 +592,8 @@ fn read_elsewhere(home: &mut Principal, tenants: &[Tenant]) -> String {
     let tenant = tenants
         .iter()
         .find(|tenant| tenant.id == home.tenant_id)
-        .and_then(|tenant| tenant.name.clone())
-        .unwrap_or_else(|| home.tenant_id.to_string());
+        .and_then(|tenant| tenant.name.as_ref())
+        .map_or_else(|| home.tenant_id.to_string(), ToString::to_string);
     format!(
         "Who you are was read in {tenant}: your default tenant wants multi-factor authentication, so whether you are a guest there is unknown."
     )
@@ -1125,7 +1125,10 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
                         status: ReachStatus::Unknown,
                     };
                 };
-                let name = session.tenant(tenant).and_then(|t| t.name.clone());
+                let name = session
+                    .tenant(tenant)
+                    .and_then(|t| t.name.as_ref())
+                    .map(ToString::to_string);
                 reach_target(id, name, answers.next().flatten(), within)
             })
             .collect();

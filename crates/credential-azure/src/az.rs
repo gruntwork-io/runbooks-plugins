@@ -179,7 +179,37 @@ pub struct Tenant {
     /// Its id.
     pub id: TenantId,
     /// Its display name, or else its default domain.
-    pub name: Option<String>,
+    pub name: Option<DisplayName>,
+}
+
+/// Most characters in a [`DisplayName`].
+pub const MAX_NAME_CHARS: usize = 256;
+
+/// A name a tenant's administrator chose, fit to show: no control
+/// characters, and at most [`MAX_NAME_CHARS`] characters, ending in `…` when
+/// cut.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisplayName(String);
+
+impl DisplayName {
+    /// `raw` fit to show, or `None` when it holds nothing but control
+    /// characters.
+    #[must_use]
+    pub fn new(raw: &str) -> Option<Self> {
+        let mut shown = raw.chars().filter(|c| !c.is_control());
+        let mut name: String = shown.by_ref().take(MAX_NAME_CHARS).collect();
+        if shown.next().is_some() {
+            name.pop();
+            name.push('…');
+        }
+        (!name.is_empty()).then_some(Self(name))
+    }
+}
+
+impl fmt::Display for DisplayName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 /// What an access token from `az account get-access-token` says.
@@ -697,8 +727,9 @@ impl Az for AzCli {
                     id: TenantId::parse(raw.tenant_id.as_deref()?)?,
                     name: raw
                         .display_name
-                        .filter(|name| !name.is_empty())
-                        .or(raw.default_domain),
+                        .as_deref()
+                        .and_then(DisplayName::new)
+                        .or_else(|| raw.default_domain.as_deref().and_then(DisplayName::new)),
                 })
             })
             .collect())
@@ -1072,9 +1103,21 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        DeviceCode, RawAccount, Refusal, SubscriptionId, Tail, TenantId, accounts_of, failure,
-        parse_device_code, read_capped, read_stderr,
+        DeviceCode, DisplayName, MAX_NAME_CHARS, RawAccount, Refusal, SubscriptionId, Tail,
+        TenantId, accounts_of, failure, parse_device_code, read_capped, read_stderr,
     };
+
+    #[test]
+    fn a_display_name_drops_control_characters_and_is_cut_to_fit() {
+        let shown = |raw: &str| DisplayName::new(raw).map(|name| name.to_string());
+        let fits = "é".repeat(MAX_NAME_CHARS);
+        let cut = format!("{}…", "é".repeat(MAX_NAME_CHARS - 1));
+        assert_eq!(shown("Con\u{1b}[31mtoso\n").as_deref(), Some("Con[31mtoso"));
+        assert_eq!(shown(&fits), Some(fits.clone()));
+        assert_eq!(shown(&format!("{fits}é")), Some(cut));
+        assert_eq!(shown("\u{1b}\n"), None);
+        assert_eq!(shown(""), None);
+    }
 
     #[test]
     fn a_refusal_is_named_by_its_aadsts_code_or_its_words() {

@@ -188,7 +188,11 @@ async fn each_call_runs_az_quietly_in_the_sign_ins_config_dir() -> TestResult {
     );
     let tenants = bounded(Box::pin(az.tenants(&dir))).await??;
     assert_eq!(
-        tenants.first().and_then(|t| t.name.as_deref()),
+        tenants
+            .first()
+            .and_then(|t| t.name.as_ref())
+            .map(ToString::to_string)
+            .as_deref(),
         Some("Contoso")
     );
     bounded(Box::pin(az.set_subscription(&dir, &subscription))).await??;
