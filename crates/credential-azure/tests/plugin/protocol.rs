@@ -3,9 +3,10 @@
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use runbooks_credential_azure::az::{Interactive, Refusal};
-use runbooks_credential_azure::{AzurePlugin, MAX_REACH_IDS, REACH_AT_ONCE};
+use runbooks_credential_azure::{AzurePlugin, REACH_WITHIN};
 use runbooks_plugin_protocol::credential::{ConfigureResult, ErrorKind};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -29,12 +30,17 @@ struct Fixture {
 
 impl Fixture {
     async fn new(world: World) -> Result<Self, Box<dyn Error>> {
-        Self::with_env(world, &[]).await
+        Self::with_env(world, &[], REACH_WITHIN).await
     }
 
     /// The plugin started with `vars` in its environment, beside the
-    /// person's own `az` config directory.
-    async fn with_env(world: World, vars: &[(&str, &str)]) -> Result<Self, Box<dyn Error>> {
+    /// person's own `az` config directory, and `reach_within` as `reach`'s
+    /// deadline.
+    async fn with_env(
+        world: World,
+        vars: &[(&str, &str)],
+        reach_within: Duration,
+    ) -> Result<Self, Box<dyn Error>> {
         let (state, home) = (tempfile::tempdir()?, tempfile::tempdir()?);
         let mut env = vec![(
             "AZURE_CONFIG_DIR".into(),
@@ -46,7 +52,8 @@ impl Fixture {
         );
         let az = FakeAz::new(world);
         let host = host(env);
-        let mut app = App::start(AzurePlugin::new(host, az.clone(), now))?;
+        let mut app =
+            App::start(AzurePlugin::new(host, az.clone(), now).reach_within(reach_within))?;
         app.configure(state.path()).await?;
         Ok(Self {
             app,
@@ -787,15 +794,37 @@ async fn reach_says_whether_each_tenant_gives_a_token() -> TestResult {
 }
 
 #[tokio::test]
-async fn reach_asks_for_a_bounded_number_of_tokens_at_once() -> TestResult {
+async fn reach_asks_for_four_tokens_at_once() -> TestResult {
     let mut fixture = Fixture::new(World::two_tenants()?).await?;
     sign_in(&mut fixture, &json!({})).await?;
     fixture.az.world().most_tokens_running = 0;
-    let ids: Vec<String> = (0..=2 * REACH_AT_ONCE)
+    let ids: Vec<String> = (0..9)
         .map(|n| format!("00000000-0000-4000-8000-{n:012}"))
         .collect();
     reach(&mut fixture, json!(ids)).await?;
-    assert_eq!(fixture.az.world().most_tokens_running, REACH_AT_ONCE);
+    assert_eq!(fixture.az.world().most_tokens_running, 4);
+    Ok(())
+}
+
+/// A tenant with no answer by reach's deadline is unknown, and the rest are
+/// answered.
+#[tokio::test]
+async fn reach_answers_what_it_has_by_its_deadline() -> TestResult {
+    let mut world = World::two_tenants()?;
+    world.hung.insert(tenant_id(FABRIKAM)?);
+    let within = Duration::from_millis(200);
+    let mut fixture = Fixture::with_env(world, &[], within).await?;
+    sign_in(&mut fixture, &json!({})).await?;
+    assert_eq!(
+        at(
+            &reach(&mut fixture, json!([FABRIKAM, CONTOSO])).await?,
+            "/targets"
+        ),
+        json!([
+            {"id": FABRIKAM, "status": "unknown", "name": "Fabrikam", "message": "no answer within 200ms"},
+            {"id": CONTOSO, "status": "reachable", "name": "Contoso"},
+        ])
+    );
     Ok(())
 }
 
@@ -831,6 +860,25 @@ async fn a_sign_in_whose_default_tenant_wants_mfa_uses_another() -> TestResult {
             assert_eq!(error_kind(&response), Some("accessDenied"), "{response}");
         }
     }
+    Ok(())
+}
+
+/// Looking for another tenant, a sign-in takes the first token it gets and
+/// waits for no other tenant.
+#[tokio::test]
+async fn a_sign_in_whose_default_tenant_wants_mfa_stops_at_the_first_token() -> TestResult {
+    const SLOW: &str = "99999999-9999-4999-8999-999999999999";
+    let mut world = World::two_tenants()?;
+    world
+        .refusals
+        .insert(tenant_id(CONTOSO)?, Refusal::NeedsMfa);
+    world
+        .accounts
+        .defaults
+        .insert(tenant_id(SLOW)?, subscription_id(SLOW)?);
+    world.hung.insert(tenant_id(SLOW)?);
+    let mut fixture = Fixture::new(world).await?;
+    sign_in(&mut fixture, &json!({})).await?;
     Ok(())
 }
 
@@ -995,16 +1043,16 @@ async fn reach_refuses_what_it_cannot_check() -> TestResult {
     let response = fixture.app.call("reach", tenant.clone()).await?;
     assert_eq!(error_kind(&response), Some("notSignedIn"), "{response}");
     sign_in(&mut fixture, &json!({})).await?;
-    let too_many = vec![CONTOSO; MAX_REACH_IDS + 1];
+    // The schema's reachParams allow at most 100 ids.
     for params in [
         json!({"level": "subscription", "ids": [PROD]}),
         json!({"level": "tenant", "ids": ["contoso.onmicrosoft.com"]}),
-        json!({"level": "tenant", "ids": too_many}),
+        json!({"level": "tenant", "ids": vec![CONTOSO; 101]}),
     ] {
         let response = fixture.app.call("reach", params.clone()).await?;
         assert_eq!(error_kind(&response), Some("invalidParams"), "{params}");
     }
-    reach(&mut fixture, json!(vec![CONTOSO; MAX_REACH_IDS])).await?;
+    reach(&mut fixture, json!(vec![CONTOSO; 100])).await?;
     Ok(())
 }
 

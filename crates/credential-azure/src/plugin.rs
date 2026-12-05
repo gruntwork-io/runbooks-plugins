@@ -16,6 +16,7 @@ use std::future::Future;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use runbooks_plugin_protocol::credential::{
     ConfigureParams, ConfigureResult, DetectParams, DetectResult, EnvResult, ErrorKind,
@@ -37,7 +38,7 @@ use crate::describe::{self, CLI_SOURCE, SUBSCRIPTION_LEVEL, TENANT_LEVEL};
 use crate::host::Host;
 use crate::ids::{SubscriptionId, TenantId, TenantRef};
 use crate::log;
-use crate::params::{self, Constraints, MAX_REACH_IDS};
+use crate::params::{self, Constraints};
 use crate::roles::{self, MissingRole, RoleRequirement};
 use crate::service_principal::{self, Credential, Found, ServicePrincipal};
 use crate::session::{Chosen, Session, SignInMethod, Stage};
@@ -87,6 +88,8 @@ pub struct AzurePlugin<C: Connect> {
     connect: C,
     /// The clock, for a federated sign-in's expiry.
     now: fn() -> OffsetDateTime,
+    /// How long `reach` waits for its answers.
+    reach_within: Duration,
     configured: OnceLock<Configured<C::Az>>,
     /// The block's sign-in. Every call but the interactive part of `signIn`
     /// holds it, so calls change it one at a time.
@@ -141,9 +144,17 @@ impl<C: Connect> AzurePlugin<C> {
             host,
             connect,
             now,
+            reach_within: REACH_WITHIN,
             configured: OnceLock::new(),
             session: Mutex::new(None),
         }
+    }
+
+    /// How long `reach` waits for its answers: [`REACH_WITHIN`] unless set.
+    #[must_use]
+    pub const fn reach_within(mut self, limit: Duration) -> Self {
+        self.reach_within = limit;
+        self
     }
 
     fn configured(&self) -> Result<&Configured<C::Az>, PluginError> {
@@ -551,11 +562,11 @@ async fn first_token<A: Az>(az: &A, dir: &AzDir) -> Result<Token, PluginError> {
             return Err(refused.into());
         }
     };
-    let held: Vec<TenantId> = accounts.defaults.into_keys().take(MAX_REACH_IDS).collect();
-    tokens(az, dir, &held)
+    let held: Vec<TenantId> = accounts.defaults.into_keys().collect();
+    tokens(az, dir, &held, REACH_WITHIN, Wanted::FirstToken)
         .await?
         .into_iter()
-        .find_map(Result::ok)
+        .find_map(|answer| answer?.ok())
         .ok_or_else(|| refused.into())
 }
 
@@ -573,7 +584,20 @@ async fn renew<A: Az>(
 /// Most token requests one `reach` runs at once.
 pub const REACH_AT_ONCE: usize = 4;
 
-/// A token request in `dir` for each of `tenants`, answered in their order.
+/// How long `reach`, and a sign-in looking for a tenant that gives a token,
+/// wait for token requests.
+pub const REACH_WITHIN: Duration = Duration::from_secs(30);
+
+/// Which answers [`tokens`] waits for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wanted {
+    Every,
+    FirstToken,
+}
+
+/// A token request in `dir` for each of `tenants`, answered in their order:
+/// `None` for one with no answer `within`, or still running once `wanted`
+/// is met.
 ///
 /// # Errors
 ///
@@ -582,10 +606,32 @@ async fn tokens<A: Az>(
     az: &A,
     dir: &AzDir,
     tenants: &[TenantId],
-) -> Result<Vec<Result<Token, TokenError>>, PluginError> {
+    within: Duration,
+    wanted: Wanted,
+) -> Result<Vec<Option<Result<Token, TokenError>>>, PluginError> {
+    let mut answers: Vec<_> = tenants.iter().map(|_| None).collect();
+    let answering = answer_tokens(az, dir, tenants, wanted, &mut answers);
+    if let Ok(answered) = tokio::time::timeout(within, answering).await {
+        answered?;
+    }
+    Ok(answers)
+}
+
+/// Puts each of `tenants`' token answers in `answers`, at its index, until
+/// all are in or `wanted` is met.
+///
+/// # Errors
+///
+/// `internal` if a request's task panicked.
+async fn answer_tokens<A: Az>(
+    az: &A,
+    dir: &AzDir,
+    tenants: &[TenantId],
+    wanted: Wanted,
+    answers: &mut [Option<Result<Token, TokenError>>],
+) -> Result<(), PluginError> {
     let mut waiting = tenants.iter().enumerate();
     let mut running = JoinSet::new();
-    let mut answers = Vec::with_capacity(tenants.len());
     loop {
         while running.len() < REACH_AT_ONCE
             && let Some((n, tenant)) = waiting.next()
@@ -594,35 +640,57 @@ async fn tokens<A: Az>(
             running.spawn(async move { (n, az.token(&dir, Some(&tenant)).await) });
         }
         let Some(answer) = running.join_next().await else {
-            break;
+            return Ok(());
         };
-        answers.push(answer.map_err(|error| {
+        let (n, answer) = answer.map_err(|error| {
             PluginError::new(
                 ErrorKind::Internal,
                 format!("a token request stopped: {error}"),
             )
-        })?);
+        })?;
+        let got_token = answer.is_ok();
+        if let Some(slot) = answers.get_mut(n) {
+            *slot = Some(answer);
+        }
+        if got_token && wanted == Wanted::FirstToken {
+            return Ok(());
+        }
     }
-    answers.sort_by_key(|(n, _)| *n);
-    Ok(answers.into_iter().map(|(_, answer)| answer).collect())
 }
 
-/// What `reach` says of `tenant`, from its token request.
+/// Most characters of one tenant's message in a `reach` answer.
+const MAX_REACH_MESSAGE: usize = 1024;
+
+/// `text`, cut to [`MAX_REACH_MESSAGE`] characters.
+fn cut(text: &str) -> String {
+    match text.char_indices().nth(MAX_REACH_MESSAGE) {
+        Some((end, _)) => format!("{}…", text.get(..end).unwrap_or(text)),
+        None => text.to_owned(),
+    }
+}
+
+/// What `reach` says of `tenant`, from its token request's answer, or from
+/// none `within`.
 fn reach_target(
     tenant: &TenantId,
     name: Option<String>,
-    token: Result<Token, TokenError>,
+    answer: Option<Result<Token, TokenError>>,
+    within: Duration,
 ) -> ReachTarget {
-    let (status, message) = match token {
-        Ok(_) => (ReachStatus::Reachable, None),
-        Err(failed) => {
+    let (status, message) = match answer {
+        None => (
+            ReachStatus::Unknown,
+            Some(format!("no answer within {within:?}")),
+        ),
+        Some(Ok(_)) => (ReachStatus::Reachable, None),
+        Some(Err(failed)) => {
             let status = match failed.refusal {
                 Some(Refusal::NeedsMfa) => ReachStatus::NeedsMfa,
                 Some(Refusal::NeedsSignIn) => ReachStatus::NeedsSignIn,
                 Some(Refusal::NoAccess) => ReachStatus::NoAccess,
                 None => ReachStatus::Unknown,
             };
-            (status, Some(failed.error.message().to_owned()))
+            (status, Some(cut(failed.error.message())))
         }
     };
     ReachTarget {
@@ -983,13 +1051,21 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
         let tenants = params::reach_ids(&params)?;
         let held = self.session.lock().await;
         let session = held.as_ref().ok_or_else(not_signed_in)?;
-        let tokens = tokens(&configured.az, &session.dir, &tenants).await?;
+        let within = self.reach_within;
+        let answers = tokens(
+            &configured.az,
+            &session.dir,
+            &tenants,
+            within,
+            Wanted::Every,
+        )
+        .await?;
         let targets = tenants
             .iter()
-            .zip(tokens)
-            .map(|(tenant, token)| {
+            .zip(answers)
+            .map(|(tenant, answer)| {
                 let name = session.tenant(tenant).and_then(|t| t.name.clone());
-                reach_target(tenant, name, token)
+                reach_target(tenant, name, answer, within)
             })
             .collect();
         drop(held);
@@ -1047,5 +1123,18 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
         configured.state.remove_all().await?;
         drop(session);
         Ok(SignOutResult(Map::new()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cut;
+
+    #[test]
+    fn cut_keeps_at_most_1024_characters() {
+        let fits = "é".repeat(1024);
+        assert_eq!(cut(""), "");
+        assert_eq!(cut(&fits), fits);
+        assert_eq!(cut(&format!("{fits}é")), format!("{fits}…"));
     }
 }

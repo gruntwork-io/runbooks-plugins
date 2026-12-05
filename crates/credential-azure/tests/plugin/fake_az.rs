@@ -100,6 +100,8 @@ pub(crate) struct World {
     pub principals: HashMap<TenantId, Principal>,
     /// The tenants that refuse a token, and why.
     pub refusals: HashMap<TenantId, Refusal>,
+    /// The tenants whose token request never answers.
+    pub hung: BTreeSet<TenantId>,
     pub tokens_running: usize,
     /// The most token requests that were running at once.
     pub most_tokens_running: usize,
@@ -133,6 +135,7 @@ impl World {
                 )?,
             )]),
             refusals: HashMap::new(),
+            hung: BTreeSet::new(),
             tokens_running: 0,
             most_tokens_running: 0,
             domains: HashMap::from([("contoso.onmicrosoft.com".to_owned(), tenant_id(CONTOSO)?)]),
@@ -405,6 +408,10 @@ impl Az for FakeAz {
             world.most_tokens_running = world.most_tokens_running.max(world.tokens_running);
         }
         tokio::task::yield_now().await;
+        let hung = matches!(tenant, Some(TenantRef::Id(id)) if self.world().hung.contains(id));
+        if hung {
+            future::pending::<()>().await;
+        }
         self.world().tokens_running -= 1;
         signed_in(dir)
             .map_err(TokenError::from)
