@@ -29,8 +29,8 @@ use crate::files::{self, CREDENTIALS_FILE, REGION_FILE, ReadError};
 use crate::gcloud::{ADC_LOGIN, Configuration, ConfigurationName, Root};
 use crate::oauth::{self, ClientFields, DEFAULT_SCOPES, expand_home};
 use crate::session::{
-    self, Candidate, ChosenConfiguration, Constraints, MAX_QUOTED_CHARS, PROJECT, Prover, Session,
-    invalid_params, quoted,
+    self, Candidate, ChosenConfiguration, ChosenProject, Constraints, MAX_QUOTED_CHARS, PROJECT,
+    Prover, Session, invalid_params, quoted,
 };
 use crate::settings::{
     DEFAULT_REGION, MAX_NAME_BYTES, NotARegion, RegionChoice, Settings, region_field,
@@ -136,9 +136,12 @@ impl<A> State<A> {
                 format!("The block pins project {pinned}, so {project} can't be selected."),
             ));
         }
-        session.project = Some(Target {
-            name: names.unwrap_or_else(|| project.clone()),
-            id: project,
+        session.project = Some(ChosenProject {
+            target: Target {
+                name: names.unwrap_or_else(|| project.clone()),
+                id: project,
+            },
+            warning: None,
         });
         Ok(SelectResult(session.identity()))
     }
