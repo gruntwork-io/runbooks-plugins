@@ -169,6 +169,8 @@ pub struct Accounts {
     /// tenant-level entry, else its first enabled subscription, else its
     /// first.
     pub defaults: BTreeMap<TenantId, SubscriptionId>,
+    /// The account a bare `az` uses: az's default.
+    pub in_use: Option<SubscriptionId>,
 }
 
 /// A tenant the login can see.
@@ -771,6 +773,8 @@ struct RawAccount {
     #[serde(rename = "tenantId")]
     tenant_id: Option<String>,
     state: Option<String>,
+    #[serde(rename = "isDefault")]
+    is_default: Option<bool>,
 }
 
 /// `az login --allow-no-subscriptions` lists a tenant with no subscription
@@ -788,6 +792,7 @@ enum Rank {
 fn accounts_of(raw: Vec<RawAccount>) -> Accounts {
     let mut subscriptions = Vec::new();
     let mut defaults: BTreeMap<TenantId, (Rank, SubscriptionId)> = BTreeMap::new();
+    let mut in_use = None;
     for account in raw {
         let Some(tenant_id) = account.tenant_id.as_deref().and_then(TenantId::parse) else {
             continue;
@@ -795,6 +800,9 @@ fn accounts_of(raw: Vec<RawAccount>) -> Accounts {
         let Some(id) = account.id.as_deref().and_then(SubscriptionId::parse) else {
             continue;
         };
+        if account.is_default == Some(true) {
+            in_use = Some(id.clone());
+        }
         let rank = if id.as_str() == tenant_id.as_str() {
             Rank::TenantLevel
         } else if account.state.as_deref() == Some("Disabled") {
@@ -823,6 +831,7 @@ fn accounts_of(raw: Vec<RawAccount>) -> Accounts {
             .into_iter()
             .map(|(tenant, (_, account))| (tenant, account))
             .collect(),
+        in_use,
     }
 }
 
@@ -1058,8 +1067,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        DeviceCode, RawAccount, Refusal, Tail, TenantId, accounts_of, failure, parse_device_code,
-        read_capped, read_stderr,
+        DeviceCode, RawAccount, Refusal, SubscriptionId, Tail, TenantId, accounts_of, failure,
+        parse_device_code, read_capped, read_stderr,
     };
 
     #[test]
@@ -1295,7 +1304,7 @@ mod tests {
         let named = "5e1f0a2b-3c4d-4e5f-8a9b-0c1d2e3f4a5b";
         let raw: Vec<RawAccount> = serde_json::from_value(json!([
             {"id": "22222222-2222-2222-2222-222222222222", "name": "Old", "tenantId": home, "state": "Disabled"},
-            {"id": "11111111-1111-1111-1111-111111111111", "name": "Prod", "tenantId": home, "state": "Enabled"},
+            {"id": "11111111-1111-1111-1111-111111111111", "name": "Prod", "tenantId": home, "state": "Enabled", "isDefault": true},
             {"id": "55555555-5555-5555-5555-555555555555", "name": "Dev", "tenantId": home, "state": "Enabled"},
             {"id": "33333333-3333-3333-3333-333333333333", "name": "Shared", "tenantId": guest, "state": "Enabled"},
             {"id": guest.to_uppercase(), "name": "N/A(tenant level account)", "tenantId": guest},
@@ -1318,6 +1327,10 @@ mod tests {
                 (home, "11111111-1111-1111-1111-111111111111"),
                 (guest, guest),
             ]
+        );
+        assert_eq!(
+            accounts.in_use.as_ref().map(SubscriptionId::as_str),
+            Some("11111111-1111-1111-1111-111111111111")
         );
         Ok(())
     }

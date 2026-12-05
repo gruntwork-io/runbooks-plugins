@@ -83,9 +83,6 @@ pub(crate) enum Stage {
 pub(crate) struct Chosen {
     pub tenant: Tenant,
     pub subscription: Option<Subscription>,
-    /// The account the choice made a bare `az`'s default in the sign-in's
-    /// folder, if it set one.
-    pub account: Option<SubscriptionId>,
     /// Who the sign-in is in the chosen tenant: a guest has an object id there.
     pub principal: Principal,
 }

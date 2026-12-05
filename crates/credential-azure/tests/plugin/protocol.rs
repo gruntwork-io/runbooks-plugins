@@ -869,6 +869,7 @@ async fn sign_in_to_signs_in_to_a_tenant_and_keeps_the_choice() -> TestResult {
         let response = fixture.app.receive().await?;
         assert_eq!(at(&response, "/id"), id);
         assert_eq!(fixture.az.world().default.as_deref(), Some(DEV));
+        fixture.env().await?;
         let status = at(
             &reach(&mut fixture, json!([FABRIKAM])).await?,
             "/targets/0/status",
@@ -889,6 +890,77 @@ async fn sign_in_to_signs_in_to_a_tenant_and_keeps_the_choice() -> TestResult {
             "{calls:?}"
         );
     }
+    Ok(())
+}
+
+/// A signInTo that can't put az's default back, because setting it fails
+/// or az had none, leaves the block to be chosen again, so no run uses the
+/// other tenant's account.
+#[tokio::test]
+async fn a_sign_in_to_that_cannot_put_azs_default_back_needs_a_choice_again() -> TestResult {
+    for set_fails in [true, false] {
+        let mut fixture = Fixture::new(World::two_tenants()?).await?;
+        sign_in(&mut fixture, &json!({})).await?;
+        let chosen = json!({"targets": {"tenant": CONTOSO, "subscription": DEV}});
+        fixture.app.result("select", chosen.clone()).await?;
+        if set_fails {
+            fixture.az.world().set_error = Some(runbooks_plugin_transport::PluginError::new(
+                ErrorKind::Internal,
+                "az account set failed",
+            ));
+        } else {
+            fixture.az.world().default = None;
+        }
+
+        let id = fixture
+            .app
+            .request("signInTo", json!({"level": "tenant", "id": FABRIKAM}))
+            .await?;
+        fixture.app.receive().await?;
+        let response = fixture.app.receive().await?;
+        assert_eq!(at(&response, "/id"), id);
+        if set_fails {
+            assert_eq!(error_kind(&response), Some("internal"), "{response}");
+        } else {
+            assert_eq!(at(&response, "/result"), json!({}), "{response}");
+        }
+        let env = fixture.app.call("env", json!({})).await?;
+        assert_eq!(error_kind(&env), Some("notSignedIn"), "{env}");
+
+        fixture.az.world().set_error = None;
+        fixture.app.result("select", chosen).await?;
+        fixture.env().await?;
+        assert_eq!(fixture.az.world().default.as_deref(), Some(DEV));
+    }
+    Ok(())
+}
+
+/// A browser sign-in signs in to another tenant through the browser too.
+#[tokio::test]
+async fn sign_in_to_follows_the_sign_ins_method() -> TestResult {
+    let mut fixture = Fixture::new(World::two_tenants()?).await?;
+    fixture
+        .app
+        .request("signIn", sign_in_params("cli", &json!({}), &json!({})))
+        .await?;
+    fixture.app.receive().await?;
+    fixture.app.receive().await?;
+    let id = fixture
+        .app
+        .request("signInTo", json!({"level": "tenant", "id": FABRIKAM}))
+        .await?;
+    fixture.app.receive().await?;
+    let response = fixture.app.receive().await?;
+    assert_eq!(at(&response, "/result"), json!({}), "{response}");
+    assert_eq!(at(&response, "/id"), id);
+    let calls = fixture.az.world().calls.clone();
+    assert!(
+        calls.iter().any(|call| matches!(
+            call,
+            Call::Login { how: Interactive::Browser, tenant: Some(t), .. } if t == FABRIKAM
+        )),
+        "{calls:?}"
+    );
     Ok(())
 }
 

@@ -407,6 +407,7 @@ mod tests {
         let accounts = Accounts {
             subscriptions: Vec::new(),
             defaults: BTreeMap::from([(tenant(T2)?, account(S2)?), (tenant(T1)?, account(S1)?)]),
+            in_use: None,
         };
         let listed = vec![Tenant {
             id: tenant(T1)?,

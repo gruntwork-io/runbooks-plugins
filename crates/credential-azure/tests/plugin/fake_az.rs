@@ -109,6 +109,8 @@ pub(crate) struct World {
     /// Roles the login holds, by ARM scope.
     pub roles: HashMap<String, BTreeSet<String>>,
     pub login_error: Option<PluginError>,
+    /// Why `az account set` fails, if it does.
+    pub set_error: Option<PluginError>,
     pub calls: Vec<Call>,
     /// The account a bare `az` uses, as `az account set` leaves it.
     pub default: Option<String>,
@@ -137,6 +139,7 @@ impl World {
             accounts: Accounts {
                 subscriptions: vec![subscription(PROD, "Prod", CONTOSO)?],
                 defaults: BTreeMap::from([(tenant_id(CONTOSO)?, subscription_id(PROD)?)]),
+                in_use: None,
             },
             listed: vec![Tenant {
                 id: tenant_id(CONTOSO)?,
@@ -144,6 +147,7 @@ impl World {
             }],
             roles: HashMap::new(),
             login_error: None,
+            set_error: None,
             calls: Vec::new(),
             default: None,
             expires_at: Some(now().saturating_add(Duration::HOUR)),
@@ -417,7 +421,13 @@ impl Az for FakeAz {
                 config: dir.config.clone(),
             });
         }
-        future::ready(signed_in(dir).map(|()| self.world().accounts.clone()))
+        future::ready(signed_in(dir).map(|()| {
+            let world = self.world();
+            Accounts {
+                in_use: world.default.as_deref().and_then(SubscriptionId::parse),
+                ..world.accounts.clone()
+            }
+        }))
     }
 
     fn tenants(
@@ -432,13 +442,18 @@ impl Az for FakeAz {
         dir: &AzDir,
         subscription: &SubscriptionId,
     ) -> impl Future<Output = Result<(), PluginError>> + Send {
-        future::ready(signed_in(dir).map(|()| {
+        future::ready(signed_in(dir).and_then(|()| {
             let mut world = self.world();
             world.calls.push(Call::SetSubscription {
                 config: dir.config.clone(),
                 subscription: subscription.to_string(),
             });
+            if let Some(error) = world.set_error.clone() {
+                return Err(error);
+            }
             world.default = Some(subscription.to_string());
+            drop(world);
+            Ok(())
         }))
     }
 

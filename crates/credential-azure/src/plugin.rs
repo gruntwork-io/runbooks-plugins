@@ -13,6 +13,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::future::Future;
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -680,7 +681,6 @@ async fn commit<A: Az>(
     Ok(Chosen {
         tenant,
         subscription,
-        account: account.cloned(),
         principal,
     })
 }
@@ -1016,16 +1016,16 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
             }
         };
         let az = &configured.az;
-        let signed_in = login(az, how, &session.dir, Some(&tenant), &prompts).await;
-        let restored = match &session.stage {
-            Stage::Ready(Chosen {
-                account: Some(account),
-                ..
-            }) => az.set_subscription(&session.dir, account).await,
-            Stage::Ready(_) | Stage::Choosing { .. } => Ok(()),
-        };
-        signed_in?;
-        restored?;
+        let found = az.accounts(&session.dir, Listing::Saved).await?.in_use;
+        let stage = mem::replace(&mut session.stage, Stage::Choosing { tenant: None });
+        if let Err(error) = login(az, how, &session.dir, Some(&tenant), &prompts).await {
+            session.stage = stage;
+            return Err(error);
+        }
+        if let Some(account) = &found {
+            az.set_subscription(&session.dir, account).await?;
+            session.stage = stage;
+        }
         let accounts = az.accounts(&session.dir, Listing::Saved).await?;
         let listed = az.tenants(&session.dir).await.unwrap_or_else(|error| {
             log(format_args!(
