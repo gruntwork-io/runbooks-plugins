@@ -256,13 +256,13 @@ pub(crate) fn service_principal(
 pub const MAX_REACH_IDS: usize = 100;
 
 /// The tenant each of a `reach`'s ids names, in order: `None` for an id
-/// that is not a GUID.
+/// that is neither a GUID nor a domain.
 ///
 /// # Errors
 ///
 /// `invalidParams` for a level other than the tenant level, or more than
 /// [`MAX_REACH_IDS`] ids.
-pub(crate) fn reach_ids(params: &ReachParams) -> Result<Vec<Option<TenantId>>, PluginError> {
+pub(crate) fn reach_ids(params: &ReachParams) -> Result<Vec<Option<TenantRef>>, PluginError> {
     const CALL: &str = "reach";
     reach_level(CALL, &params.level)?;
     if params.ids.len() > MAX_REACH_IDS {
@@ -277,7 +277,7 @@ pub(crate) fn reach_ids(params: &ReachParams) -> Result<Vec<Option<TenantId>>, P
     Ok(params
         .ids
         .iter()
-        .map(|id| TenantId::parse(id.as_str()))
+        .map(|id| TenantRef::parse(id.as_str()))
         .collect())
 }
 
@@ -286,11 +286,16 @@ pub(crate) fn reach_ids(params: &ReachParams) -> Result<Vec<Option<TenantId>>, P
 /// # Errors
 ///
 /// `invalidParams` for a level other than the tenant level, or an id that
-/// is not a GUID.
-pub(crate) fn sign_in_to_tenant(params: &SignInToParams) -> Result<TenantId, PluginError> {
+/// is neither a GUID nor a domain.
+pub(crate) fn sign_in_to_tenant(params: &SignInToParams) -> Result<TenantRef, PluginError> {
     const CALL: &str = "signInTo";
     reach_level(CALL, &params.level)?;
-    reach_tenant(CALL, "id is", &params.id)
+    TenantRef::parse(&params.id).ok_or_else(|| {
+        invalid(
+            CALL,
+            &format!("id is {}, not {TENANT_EXPECTED}", shown_name(&params.id)),
+        )
+    })
 }
 
 fn reach_level(call: &str, level: &str) -> Result<(), PluginError> {
@@ -304,15 +309,6 @@ fn reach_level(call: &str, level: &str) -> Result<(), PluginError> {
             shown_name(level)
         ),
     ))
-}
-
-fn reach_tenant(call: &str, holds: &str, id: &str) -> Result<TenantId, PluginError> {
-    TenantId::parse(id).ok_or_else(|| {
-        invalid(
-            call,
-            &format!("{holds} {}, not a tenant id", shown_name(id)),
-        )
-    })
 }
 
 fn invalid(call: &str, problem: &str) -> PluginError {
