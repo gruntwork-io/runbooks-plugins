@@ -90,14 +90,46 @@ async fn configure_offers_the_gcloud_method_and_named_sources() -> TestResult {
             "label": "gcloud Config",
             "fields": [
                 {"name": "configuration", "label": "gcloud configuration", "required": false, "secret": false, "choices": [
+                    {"value": "dev", "label": "dev (active)"},
                     {"value": "", "label": "No configuration"},
                     {"value": "default", "label": "default"},
-                    {"value": "dev", "label": "dev"},
                 ]},
                 {"name": "defaultRegion", "label": "Default Region", "required": false, "secret": false},
             ],
         })
     );
+    Ok(())
+}
+
+/// The first choice is what an untouched field signs in with: the active
+/// configuration, else `default`, else none.
+#[tokio::test]
+async fn the_first_configuration_choice_is_what_an_untouched_field_uses() -> TestResult {
+    let active = |name: &str| json!({"value": name, "label": format!("{name} (active)")});
+    let none = json!({"value": "", "label": "No configuration"});
+    for (variable, active_config, removed, first) in [
+        (Some("default"), "dev\n", None, active("default")),
+        (None, "", None, active("default")),
+        (None, "", Some("config_default"), none.clone()),
+        (None, "gone\n", None, none.clone()),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let root = gcloud_root(dir.path(), None)?;
+        let path = std::path::Path::new(&root);
+        std::fs::write(path.join("active_config"), active_config)?;
+        if let Some(file) = removed {
+            std::fs::remove_file(path.join("configurations").join(file))?;
+        }
+        let mut env = vec![("CLOUDSDK_CONFIG", root.as_str())];
+        env.extend(variable.map(|name| ("CLOUDSDK_ACTIVE_CONFIG_NAME", name)));
+        let mut app = App::start(&env, &google())?;
+        let offered = app.configure(&dir.path().join("state")).await?;
+        assert_eq!(
+            at(&offered, "/methods/2/fields/0/choices/0"),
+            first,
+            "{variable:?} {active_config:?} {removed:?}"
+        );
+    }
     Ok(())
 }
 

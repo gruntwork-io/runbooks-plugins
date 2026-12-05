@@ -730,23 +730,33 @@ async fn save_choice(
     })
 }
 
-/// The `configuration` field's choices: [`NO_CONFIGURATION`], then each of
-/// gcloud's configurations. With more than it can list, none, so the field
-/// takes any name instead of hiding some.
+/// The `configuration` field's choices: the configuration an absent field
+/// uses, then [`NO_CONFIGURATION`], then the rest of gcloud's
+/// configurations, so the first is what an untouched field signs in with.
+/// With more than it can list, none, so the field takes any name instead of
+/// hiding some.
 async fn configuration_choices(env: &HashMap<String, String>) -> Vec<FieldChoicesItem> {
-    let names = match Root::resolve(env) {
-        Some(root) => root.all_configuration_names().await,
-        None => Some(Vec::new()),
-    };
-    let choice = |value: &str, label: &str| FieldChoicesItem {
-        label: label.to_owned(),
+    let choice = |value: &str, label: String| FieldChoicesItem {
+        label,
         value: value.to_owned(),
     };
-    names.map_or_else(Vec::new, |names| {
-        iter::once(choice(NO_CONFIGURATION, "No configuration"))
-            .chain(names.iter().map(|name| choice(name, name)))
-            .collect()
-    })
+    let no_configuration = || choice(NO_CONFIGURATION, "No configuration".to_owned());
+    let Some(root) = Root::resolve(env) else {
+        return vec![no_configuration()];
+    };
+    let Some(names) = root.all_configuration_names().await else {
+        return Vec::new();
+    };
+    let used = root
+        .active_name(env)
+        .await
+        .unwrap_or_else(|| ConfigurationName::gcloud_default().as_str().to_owned());
+    let (used, rest): (Vec<&String>, Vec<&String>) = names.iter().partition(|name| **name == used);
+    used.into_iter()
+        .map(|name| choice(name, format!("{name} (active)")))
+        .chain(iter::once(no_configuration()))
+        .chain(rest.into_iter().map(|name| choice(name, name.clone())))
+        .collect()
 }
 
 fn methods(configurations: Vec<FieldChoicesItem>) -> Vec<Method> {
