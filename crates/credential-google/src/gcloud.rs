@@ -25,7 +25,7 @@ const MAX_LISTED: usize = 50;
 const MAX_CHOICES: usize = 999;
 /// The longest configuration name: `config_<name>` must fit a 255-byte file
 /// name.
-const MAX_NAME_BYTES: usize = 248;
+const MAX_CONFIGURATION_NAME_BYTES: usize = 248;
 
 /// gcloud's configuration directory.
 #[derive(Clone, Debug)]
@@ -154,7 +154,7 @@ fn names_of(files: Vec<String>) -> Vec<String> {
 
 /// A configuration's name, checked before it becomes part of a path: gcloud
 /// allows lower case letters, digits and hyphens, starting with a letter, and
-/// a longer name than [`MAX_NAME_BYTES`] can't be a file.
+/// a longer name than [`MAX_CONFIGURATION_NAME_BYTES`] can't be a file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ConfigurationName(String);
 
@@ -164,7 +164,7 @@ impl ConfigurationName {
     /// The name back, if gcloud wouldn't accept it.
     pub(crate) fn parse(name: String) -> Result<Self, String> {
         let bytes = name.as_bytes();
-        let valid = bytes.len() <= MAX_NAME_BYTES
+        let valid = bytes.len() <= MAX_CONFIGURATION_NAME_BYTES
             && bytes.first().is_some_and(u8::is_ascii_lowercase)
             && bytes
                 .iter()
@@ -175,6 +175,13 @@ impl ConfigurationName {
     /// The configuration gcloud uses when nothing names one.
     pub(crate) fn gcloud_default() -> Self {
         Self("default".to_owned())
+    }
+
+    /// What [`parse`](Self::parse) accepts, for a person.
+    pub(crate) fn rule() -> String {
+        format!(
+            "a gcloud configuration name: up to {MAX_CONFIGURATION_NAME_BYTES} lower case letters, digits and hyphens, starting with a letter"
+        )
     }
 
     pub(crate) fn as_str(&self) -> &str {
@@ -239,7 +246,7 @@ mod tests {
     use std::collections::HashMap;
     use std::path::PathBuf;
 
-    use super::{Configuration, ConfigurationName, MAX_NAME_BYTES, Root};
+    use super::{Configuration, ConfigurationName, Root};
 
     fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs
@@ -299,12 +306,13 @@ mod tests {
 
     #[test]
     fn a_configuration_name_cannot_leave_the_directory() -> Result<(), String> {
-        let too_long = "a".repeat(MAX_NAME_BYTES + 1);
+        let too_long = "a".repeat(249);
         for bad in ["../x", "Dev", "a/b", "", "-x", "1x", "a b", &too_long] {
             assert!(ConfigurationName::parse(bad.to_owned()).is_err(), "{bad}");
         }
         ConfigurationName::parse("prod-2".to_owned())?;
-        ConfigurationName::parse("a".repeat(MAX_NAME_BYTES))?;
+        ConfigurationName::parse("a".repeat(248))?;
+        assert!(ConfigurationName::rule().contains("up to 248 "));
         Ok(())
     }
 }

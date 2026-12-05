@@ -47,7 +47,6 @@ const SERVICE_ACCOUNT: &str = "service_account";
 const GCLOUD: &str = "gcloud";
 const OAUTH: &str = "oauth";
 const ADC: &str = "adc";
-const CONFIGURATION_NAME_RULE: &str = "a gcloud configuration name: up to 248 lower case letters, digits and hyphens, starting with a letter";
 /// The `configuration` field's value for signing in with the Application
 /// Default Credentials alone.
 const NO_CONFIGURATION: &str = "";
@@ -344,7 +343,8 @@ impl<A: GoogleApi> GooglePlugin<A> {
             Some(name) => {
                 let name = ConfigurationName::parse(name.to_owned()).map_err(|_name| {
                     invalid_params(format!(
-                        "The configuration field must be {CONFIGURATION_NAME_RULE}."
+                        "The configuration field must be {}.",
+                        ConfigurationName::rule()
                     ))
                 })?;
                 Some(named_configuration(&root, &name, NamedBy::Field).await?)
@@ -388,7 +388,8 @@ impl<A: GoogleApi> GooglePlugin<A> {
                     candidates
                 }
                 Err(var) => vec![Err(invalid_params(format!(
-                    "{var} must be {CONFIGURATION_NAME_RULE}."
+                    "{var} must be {}.",
+                    ConfigurationName::rule()
                 )))],
             },
             Lookup::Adc => unnamed(self.find_adc().await),
@@ -448,8 +449,9 @@ async fn active_configuration_name(
         .transpose()
         .map_err(|_name| {
             invalid_params(format!(
-                "gcloud's active configuration, from CLOUDSDK_ACTIVE_CONFIG_NAME or {}, must be {CONFIGURATION_NAME_RULE}.",
-                root.path().join("active_config").display()
+                "gcloud's active configuration, from CLOUDSDK_ACTIVE_CONFIG_NAME or {}, must be {}.",
+                root.path().join("active_config").display(),
+                ConfigurationName::rule()
             ))
         })
 }
