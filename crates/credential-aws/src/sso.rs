@@ -102,6 +102,7 @@ pub(crate) async fn device_sign_in<A: Aws>(
             Some(device.user_code.clone()),
         )
         .await?;
+    prompts.waiting().await?;
     let deadline = Instant::now() + device.expires_in;
     let mut interval = device.interval;
     loop {
