@@ -65,6 +65,19 @@ impl Settings {
             ..candidate
         }
     }
+
+    /// `choice`, unless it picks the block's own region: the engine fills
+    /// the field with it, so that is no pick.
+    pub(crate) fn kept(&self, choice: RegionChoice) -> RegionChoice {
+        match choice {
+            RegionChoice::Picked(region) if self.region.as_ref() == Some(&region) => {
+                RegionChoice::Unset
+            }
+            choice @ (RegionChoice::Unset | RegionChoice::Cleared | RegionChoice::Picked(_)) => {
+                choice
+            }
+        }
+    }
 }
 
 /// What a sign-in's `defaultRegion` field says about the run's region.

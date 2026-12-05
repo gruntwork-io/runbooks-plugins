@@ -159,6 +159,36 @@ async fn sign_out_forgets_the_sign_ins_region_choice() -> TestResult {
     Ok(())
 }
 
+/// The engine fills the field with the block's own region. That is no pick,
+/// so a resumed sign-in follows the block's region once it changes.
+#[tokio::test]
+async fn a_sign_in_with_the_blocks_own_region_follows_the_block() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let root = gcloud_root(dir.path(), Some(USER_ADC))?;
+    let env = [("CLOUDSDK_CONFIG", root.as_str())];
+    let state = dir.path().join("state");
+    let google = google();
+    let mut app = App::start(&env, &google)?;
+    app.configure_with(&state, &json!({"defaultRegion": "us-east1"}))
+        .await?;
+    let prefilled = sign_in("gcloud", &json!({"defaultRegion": "us-east1"}));
+    app.ok("signIn", "signInResult", prefilled).await?;
+    let given = app.ok("env", "envResult", json!({})).await?;
+    app.close().await?;
+
+    let mut resumed = App::start(&env, &google)?;
+    resumed
+        .configure_with(&state, &json!({"defaultRegion": "us-west1"}))
+        .await?;
+    resumed
+        .ok("detect", "detectResult", own_values(&saved(&given)?))
+        .await?;
+    let env = resumed.ok("env", "envResult", json!({})).await?;
+    let (region, _, _) = env_value(&env, "CLOUDSDK_COMPUTE_REGION").ok_or("no region")?;
+    assert_eq!(region, "us-west1");
+    Ok(())
+}
+
 /// The region `env` gives after detecting gcloud's login.
 async fn detected_region(app: &mut App) -> TestResult<String> {
     let gcloud = detect(&json!([{"kind": "named", "name": "gcloud"}]));

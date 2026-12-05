@@ -218,6 +218,7 @@ impl<A: GoogleApi> GooglePlugin<A> {
             settings,
             state_dir,
         } = self.configured()?;
+        let choice = settings.kept(choice);
         let session = self
             .prover(&api)
             .prove(settings.apply(candidate, &choice), constraints)
