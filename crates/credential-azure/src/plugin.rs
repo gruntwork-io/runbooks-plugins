@@ -757,8 +757,9 @@ fn reach_target(
     }
 }
 
-/// Signs `session` in to `tenant`, makes `subscription`, or with none the
-/// tenant, the default for a bare `az`, and checks the required roles there.
+/// Signs `session` in to `tenant`, checks the required roles there, and only
+/// then makes `subscription`, or with none the tenant, the default for a bare
+/// `az`.
 ///
 /// # Errors
 ///
@@ -784,10 +785,18 @@ async fn commit<A: Az>(
             Some(Refusal::NoAccess) | None => *failed.error,
         })?
         .principal;
+    check_roles(
+        az,
+        &session.dir,
+        &principal,
+        &session.roles,
+        subscription,
+        account,
+    )
+    .await?;
     if let Some(account) = account {
         az.set_subscription(&session.dir, account).await?;
     }
-    check_roles(az, &session.dir, &principal, &session.roles, subscription).await?;
     let tenant = session.tenant(tenant).cloned().unwrap_or_else(|| Tenant {
         id: tenant.clone(),
         display_name: None,
@@ -813,6 +822,7 @@ async fn check_roles<A: Az>(
     principal: &Principal,
     required: &[RoleRequirement],
     subscription: Option<&SubscriptionId>,
+    account: Option<&SubscriptionId>,
 ) -> Result<(), PluginError> {
     let mut missing = Vec::new();
     let mut held: HashMap<String, BTreeSet<String>> = HashMap::new();
@@ -825,7 +835,9 @@ async fn check_roles<A: Az>(
             continue;
         };
         if !held.contains_key(&scope) {
-            let names = az.role_names(dir, &scope, &principal.object_id).await?;
+            let names = az
+                .role_names(dir, &scope, &principal.object_id, account)
+                .await?;
             held.insert(scope.clone(), names);
         }
         if !held

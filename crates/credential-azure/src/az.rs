@@ -372,12 +372,14 @@ pub trait Az: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), PluginError>> + Send;
 
     /// The names, in lower case, of the roles `principal` holds at `scope`:
-    /// assigned there or above it, to it or to one of its groups.
+    /// assigned there or above it, to it or to one of its groups. `az` asks
+    /// through `account`, else through its default.
     fn role_names(
         &self,
         dir: &AzDir,
         scope: &str,
         principal: &ObjectId,
+        account: Option<&SubscriptionId>,
     ) -> impl Future<Output = Result<BTreeSet<String>, PluginError>> + Send;
 }
 
@@ -783,13 +785,14 @@ impl Az for AzCli {
         dir: &AzDir,
         scope: &str,
         principal: &ObjectId,
+        account: Option<&SubscriptionId>,
     ) -> Result<BTreeSet<String>, PluginError> {
         #[derive(Deserialize)]
         struct Assignment {
             #[serde(rename = "roleDefinitionName")]
             role_definition_name: Option<String>,
         }
-        let args = [
+        let mut args = vec![
             "role",
             "assignment",
             "list",
@@ -802,6 +805,9 @@ impl Az for AzCli {
             "--fill-principal-name",
             "false",
         ];
+        if let Some(account) = account {
+            args.extend(["--subscription", account.as_str()]);
+        }
         let assignments: Vec<Assignment> =
             self.run_json(dir, "az role assignment list", &args).await?;
         Ok(assignments
