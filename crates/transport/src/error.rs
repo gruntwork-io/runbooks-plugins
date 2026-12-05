@@ -21,7 +21,7 @@ pub struct PluginError {
 enum Detail {
     None,
     RequirementNotMet(RequirementNotMetData),
-    InteractionRequired(InteractionRequiredData),
+    InteractionRequired(Box<InteractionRequiredData>),
     ToolMissing(ToolMissingData),
 }
 
@@ -59,11 +59,12 @@ impl PluginError {
         Self {
             kind,
             message: message.into(),
-            detail: Detail::InteractionRequired(InteractionRequiredData {
+            detail: Detail::InteractionRequired(Box::new(InteractionRequiredData {
                 id: id.into(),
                 kind: kind.to_string().into(),
                 level: level.into(),
-            }),
+                name: None,
+            })),
         }
     }
 

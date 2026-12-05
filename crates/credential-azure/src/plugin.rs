@@ -1119,7 +1119,7 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
             .map(|(n, (id, tenant))| {
                 let Some(tenant) = tenant else {
                     return ReachTarget {
-                        id: id.clone(),
+                        id: id.as_str().to_owned(),
                         message: Some(format!("ids[{n}] is not a tenant id")),
                         name: None,
                         status: ReachStatus::Unknown,
@@ -1129,7 +1129,7 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
                     .tenant(tenant)
                     .and_then(|t| t.name.as_ref())
                     .map(ToString::to_string);
-                reach_target(id, name, answers.next().flatten(), within)
+                reach_target(id.as_str(), name, answers.next().flatten(), within)
             })
             .collect();
         drop(held);

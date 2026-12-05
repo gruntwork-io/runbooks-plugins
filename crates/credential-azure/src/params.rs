@@ -255,16 +255,13 @@ pub(crate) fn service_principal(
 /// Most ids one `reach` takes.
 pub const MAX_REACH_IDS: usize = 100;
 
-/// Most characters in one `reach` id: room for a domain name.
-const MAX_REACH_ID_CHARS: usize = 256;
-
 /// The tenant each of a `reach`'s ids names, in order: `None` for an id
 /// that is not a GUID.
 ///
 /// # Errors
 ///
-/// `invalidParams` for a level other than the tenant level, more than
-/// [`MAX_REACH_IDS`] ids, or an id longer than 256 characters.
+/// `invalidParams` for a level other than the tenant level, or more than
+/// [`MAX_REACH_IDS`] ids.
 pub(crate) fn reach_ids(params: &ReachParams) -> Result<Vec<Option<TenantId>>, PluginError> {
     const CALL: &str = "reach";
     reach_level(CALL, &params.level)?;
@@ -277,17 +274,11 @@ pub(crate) fn reach_ids(params: &ReachParams) -> Result<Vec<Option<TenantId>>, P
             ),
         ));
     }
-    if let Some(n) = params
+    Ok(params
         .ids
         .iter()
-        .position(|id| id.chars().count() > MAX_REACH_ID_CHARS)
-    {
-        return Err(invalid(
-            CALL,
-            &format!("ids[{n}] is longer than {MAX_REACH_ID_CHARS} characters"),
-        ));
-    }
-    Ok(params.ids.iter().map(|id| TenantId::parse(id)).collect())
+        .map(|id| TenantId::parse(id.as_str()))
+        .collect())
 }
 
 /// The tenant a `signInTo` signs in to.
