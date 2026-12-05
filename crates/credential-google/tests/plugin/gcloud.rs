@@ -112,6 +112,7 @@ async fn the_first_configuration_choice_is_what_an_untouched_field_uses() -> Tes
         (None, "", None, active("default")),
         (None, "", Some("config_default"), none.clone()),
         (None, "gone\n", None, none.clone()),
+        (None, "dev\nfoo\n", None, none.clone()),
     ] {
         let dir = tempfile::tempdir()?;
         let root = gcloud_root(dir.path(), None)?;
@@ -130,6 +131,19 @@ async fn the_first_configuration_choice_is_what_an_untouched_field_uses() -> Tes
             "{variable:?} {active_config:?} {removed:?}"
         );
     }
+    Ok(())
+}
+
+/// With no gcloud directory, the field offers only no configuration.
+#[tokio::test]
+async fn with_no_gcloud_directory_the_field_offers_only_no_configuration() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut app = App::start(&[("CLOUDSDK_CONFIG", " ")], &google())?;
+    let offered = app.configure(&dir.path().join("state")).await?;
+    assert_eq!(
+        at(&offered, "/methods/2/fields/0/choices"),
+        json!([{"value": "", "label": "No configuration"}])
+    );
     Ok(())
 }
 
