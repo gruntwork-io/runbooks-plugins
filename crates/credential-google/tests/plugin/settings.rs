@@ -219,20 +219,26 @@ async fn a_sign_ins_region_wins_over_the_blocks_and_the_credentials() -> TestRes
         (
             "gcloud",
             json!({"defaultRegion": "asia-south1"}),
-            "asia-south1",
+            Some("asia-south1"),
             Some("europe-west1-b"),
         ),
         (
             "service_account",
             json!({"key": key, "defaultRegion": " asia-south1 "}),
-            "asia-south1",
+            Some("asia-south1"),
             None,
         ),
         (
             "gcloud",
             json!({"defaultRegion": ""}),
-            "europe-west1",
+            Some("europe-west1"),
             Some("europe-west1-b"),
+        ),
+        (
+            "service_account",
+            json!({"key": key, "defaultRegion": ""}),
+            None,
+            None,
         ),
     ]
     .into_iter()
@@ -247,7 +253,7 @@ async fn a_sign_ins_region_wins_over_the_blocks_and_the_credentials() -> TestRes
         let env = app.ok("env", "envResult", json!({})).await?;
         assert_eq!(
             region_and_zone(&env),
-            expected(Some(region), zone),
+            expected(region, zone),
             "{method} {fields}"
         );
     }
@@ -259,17 +265,22 @@ async fn a_browser_sign_in_takes_a_region() -> TestResult {
     let dir = tempfile::tempdir()?;
     let google = google();
     google.code("4/0-code", Ok(Some(USER_REFRESH_TOKEN)));
-    let mut app = App::start(&[], &google)?;
-    app.configure_with(dir.path(), &json!({"defaultRegion": "us-east1"}))
+    for (n, region) in [Some("asia-south1"), None].into_iter().enumerate() {
+        let mut app = App::start(&[], &google)?;
+        app.configure_with(
+            &dir.path().join(n.to_string()),
+            &json!({"defaultRegion": "us-east1"}),
+        )
         .await?;
-    let fields = json!({"clientId": OAUTH_CLIENT_ID, "clientSecret": USER_CLIENT_SECRET, "defaultRegion": "asia-south1"});
-    let (id, url) = start_oauth(&mut app, sign_in("oauth", &fields)).await?;
-    let state = query(&url, "state").ok_or("no state")?;
-    redirect(&url, &format!("state={state}&code=4%2F0-code&scope=openid")).await?;
-    let response = app.response("signIn", id, WAIT).await?;
-    assert!(response.get("result").is_some(), "{response}");
-    let env = app.ok("env", "envResult", json!({})).await?;
-    assert_eq!(region_and_zone(&env), expected(Some("asia-south1"), None));
+        let fields = json!({"clientId": OAUTH_CLIENT_ID, "clientSecret": USER_CLIENT_SECRET, "defaultRegion": region.unwrap_or_default()});
+        let (id, url) = start_oauth(&mut app, sign_in("oauth", &fields)).await?;
+        let state = query(&url, "state").ok_or("no state")?;
+        redirect(&url, &format!("state={state}&code=4%2F0-code&scope=openid")).await?;
+        let response = app.response("signIn", id, WAIT).await?;
+        assert!(response.get("result").is_some(), "{response}");
+        let env = app.ok("env", "envResult", json!({})).await?;
+        assert_eq!(region_and_zone(&env), expected(region, None), "{region:?}");
+    }
     Ok(())
 }
 

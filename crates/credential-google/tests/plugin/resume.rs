@@ -112,7 +112,8 @@ async fn a_new_process_keeps_the_sign_ins_region_choice() -> TestResult {
     let env = [("CLOUDSDK_CONFIG", root.as_str())];
     let settings = json!({"defaultRegion": "us-east1"});
     let google = google();
-    for (n, region) in ["asia-south1", ""].into_iter().enumerate() {
+    let longest = format!("a{}", "-0".repeat(31));
+    for (n, region) in ["asia-south1", "", &longest].into_iter().enumerate() {
         let state = dir.path().join(n.to_string());
         let mut app = App::start(&env, &google)?;
         app.configure_with(&state, &settings).await?;
@@ -156,6 +157,38 @@ async fn sign_out_forgets_the_sign_ins_region_choice() -> TestResult {
     app.ok("signIn", "signInResult", picked).await?;
     app.ok("signOut", "signOutResult", json!({})).await?;
     assert_eq!(detected_region(&mut app).await?, "us-east1", "same process");
+    Ok(())
+}
+
+/// A sign-in takes effect at once, and one that fails leaves the last
+/// choice in this process and the next.
+#[tokio::test]
+async fn a_failed_sign_in_keeps_the_last_region_choice() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let root = gcloud_root(dir.path(), Some(USER_ADC))?;
+    std::fs::write(
+        std::path::Path::new(&root).join("configurations/config_other"),
+        "[core]\naccount = ana@example.org\n",
+    )?;
+    let env = [("CLOUDSDK_CONFIG", root.as_str())];
+    let state = dir.path().join("state");
+    let settings = json!({"defaultRegion": "us-east1"});
+    let google = google();
+    let mut app = App::start(&env, &google)?;
+    app.configure_with(&state, &settings).await?;
+    let picked = sign_in("gcloud", &json!({"defaultRegion": "asia-south1"}));
+    app.ok("signIn", "signInResult", picked).await?;
+    assert_eq!(detected_region(&mut app).await?, "asia-south1", "signed in");
+    let refused = sign_in(
+        "gcloud",
+        &json!({"configuration": "other", "defaultRegion": "europe-west2"}),
+    );
+    app.error("signIn", refused, "notSignedIn").await?;
+    app.close().await?;
+
+    let mut app = App::start(&env, &google)?;
+    app.configure_with(&state, &settings).await?;
+    assert_eq!(detected_region(&mut app).await?, "asia-south1", "restarted");
     Ok(())
 }
 
