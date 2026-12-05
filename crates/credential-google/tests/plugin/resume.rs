@@ -192,8 +192,8 @@ async fn a_failed_sign_in_keeps_the_last_region_choice() -> TestResult {
     Ok(())
 }
 
-/// The engine fills the field with the block's own region. That is no pick,
-/// so a resumed sign-in follows the block's region once it changes.
+/// A field equal to the block's region is no pick, so a resumed sign-in
+/// follows the block's region once it changes.
 #[tokio::test]
 async fn a_sign_in_with_the_blocks_own_region_follows_the_block() -> TestResult {
     let dir = tempfile::tempdir()?;
@@ -251,6 +251,54 @@ async fn sign_out_forgets_the_region_choice_when_a_delete_fails() -> TestResult 
     let mut app = App::start(&env, &google)?;
     app.configure_with(&state, &settings).await?;
     assert_eq!(detected_region(&mut app).await?, "us-east1");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_sign_in_with_the_blocks_own_region_forgets_an_earlier_pick() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let root = gcloud_root(dir.path(), Some(USER_ADC))?;
+    let env = [("CLOUDSDK_CONFIG", root.as_str())];
+    let state = dir.path().join("state");
+    let google = google();
+    let mut app = App::start(&env, &google)?;
+    app.configure_with(&state, &json!({"defaultRegion": "us-east1"}))
+        .await?;
+    for region in ["asia-south1", "us-east1"] {
+        let fields = json!({"defaultRegion": region});
+        app.ok("signIn", "signInResult", sign_in("gcloud", &fields))
+            .await?;
+    }
+    app.close().await?;
+
+    let mut app = App::start(&env, &google)?;
+    app.configure_with(&state, &json!({"defaultRegion": "us-west1"}))
+        .await?;
+    assert_eq!(detected_region(&mut app).await?, "us-west1");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_region_choice_that_cannot_be_saved_or_deleted_names_its_path() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let root = gcloud_root(dir.path(), Some(USER_ADC))?;
+    let env = [("CLOUDSDK_CONFIG", root.as_str())];
+    let state = dir.path().join("state");
+    let mut app = App::start(&env, &google())?;
+    app.configure_with(&state, &json!({"defaultRegion": "us-east1"}))
+        .await?;
+    let blocked = state.join("default-region");
+    std::fs::create_dir_all(blocked.join("inside"))?;
+    for (region, failed) in [("us-east1", "deleted"), ("asia-south1", "saved")] {
+        let fields = json!({"defaultRegion": region});
+        let error = app
+            .error("signIn", sign_in("gcloud", &fields), "internal")
+            .await?;
+        let message = at(&error, "/message");
+        let message = message.as_str().unwrap_or_default();
+        let expected = format!("{} could not be {failed}: ", blocked.display());
+        assert!(message.contains(&expected), "{message}");
+    }
     Ok(())
 }
 
