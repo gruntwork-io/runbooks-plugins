@@ -79,8 +79,9 @@ async fn a_refusal_shows_each_account_escaped_and_bounded() -> TestResult {
 #[tokio::test]
 async fn configure_offers_the_gcloud_method_and_named_sources() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let mut app = App::start(&[], &google())?;
-    let offered = app.configure(dir.path()).await?;
+    let root = gcloud_root(dir.path(), None)?;
+    let mut app = App::start(&[("CLOUDSDK_CONFIG", &root)], &google())?;
+    let offered = app.configure(&dir.path().join("state")).await?;
     assert_eq!(at(&offered, "/sources"), json!(["adc", "gcloud"]));
     assert_eq!(
         at(&offered, "/methods/2"),
@@ -88,11 +89,81 @@ async fn configure_offers_the_gcloud_method_and_named_sources() -> TestResult {
             "name": "gcloud",
             "label": "gcloud Config",
             "fields": [
-                {"name": "configuration", "label": "gcloud configuration", "required": false, "secret": false},
+                {"name": "configuration", "label": "gcloud configuration", "required": false, "secret": false, "choices": [
+                    {"value": "dev", "label": "dev (active)"},
+                    {"value": "", "label": "No configuration"},
+                    {"value": "default", "label": "default"},
+                ]},
                 {"name": "defaultRegion", "label": "Default Region", "required": false, "secret": false},
             ],
         })
     );
+    Ok(())
+}
+
+/// The first choice is what an untouched field signs in with: the active
+/// configuration, else `default`, else none.
+#[tokio::test]
+async fn the_first_configuration_choice_is_what_an_untouched_field_uses() -> TestResult {
+    let active = |name: &str| json!({"value": name, "label": format!("{name} (active)")});
+    let none = json!({"value": "", "label": "No configuration"});
+    for (variable, active_config, removed, first) in [
+        (Some("default"), "dev\n", None, active("default")),
+        (None, "", None, active("default")),
+        (None, "", Some("config_default"), none.clone()),
+        (None, "gone\n", None, none.clone()),
+        (None, "dev\nfoo\n", None, none.clone()),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let root = gcloud_root(dir.path(), None)?;
+        let path = std::path::Path::new(&root);
+        std::fs::write(path.join("active_config"), active_config)?;
+        if let Some(file) = removed {
+            std::fs::remove_file(path.join("configurations").join(file))?;
+        }
+        let mut env = vec![("CLOUDSDK_CONFIG", root.as_str())];
+        env.extend(variable.map(|name| ("CLOUDSDK_ACTIVE_CONFIG_NAME", name)));
+        let mut app = App::start(&env, &google())?;
+        let offered = app.configure(&dir.path().join("state")).await?;
+        assert_eq!(
+            at(&offered, "/methods/2/fields/0/choices/0"),
+            first,
+            "{variable:?} {active_config:?} {removed:?}"
+        );
+    }
+    Ok(())
+}
+
+/// With no gcloud directory, the field offers only no configuration.
+#[tokio::test]
+async fn with_no_gcloud_directory_the_field_offers_only_no_configuration() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut app = App::start(&[("CLOUDSDK_CONFIG", " ")], &google())?;
+    let offered = app.configure(&dir.path().join("state")).await?;
+    assert_eq!(
+        at(&offered, "/methods/2/fields/0/choices"),
+        json!([{"value": "", "label": "No configuration"}])
+    );
+    Ok(())
+}
+
+/// The protocol allows 1000 choices. With more configurations, the field
+/// lists none rather than hide some, and takes any name.
+#[tokio::test]
+async fn with_more_configurations_than_choices_allow_the_field_lists_none() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let root = gcloud_root(dir.path(), None)?;
+    let configurations = std::path::Path::new(&root).join("configurations");
+    let choices = "/methods/2/fields/0/choices";
+    for (more, listed) in [(997, 1000), (998, 0)] {
+        for n in 0..more {
+            std::fs::write(configurations.join(format!("config_c{n}")), "")?;
+        }
+        let mut app = App::start(&[("CLOUDSDK_CONFIG", &root)], &google())?;
+        let offered = app.configure(&dir.path().join("state")).await?;
+        let offered = offered.pointer(choices).and_then(Value::as_array);
+        assert_eq!(offered.map_or(0, Vec::len), listed, "{more}");
+    }
     Ok(())
 }
 
@@ -356,7 +427,7 @@ async fn the_gcloud_method_signs_in_with_the_active_or_a_named_configuration() -
 }
 
 #[tokio::test]
-async fn a_configuration_set_up_for_another_user_is_refused() -> TestResult {
+async fn a_configuration_set_up_for_another_user_is_refused_but_none_signs_in() -> TestResult {
     let dir = tempfile::tempdir()?;
     let root = gcloud_root(dir.path(), Some(USER_ADC))?;
     let configurations = std::path::Path::new(&root).join("configurations");
@@ -381,7 +452,9 @@ async fn a_configuration_set_up_for_another_user_is_refused() -> TestResult {
         assert!(
             message.contains("ana@example.org")
                 && message.contains(USER_EMAIL)
-                && message.ends_with("with: gcloud auth application-default login"),
+                && message.ends_with(&format!(
+                    "Choose a configuration set up for \"{USER_EMAIL}\", or sign in without one."
+                )),
             "{error}"
         );
     };
@@ -389,6 +462,21 @@ async fn a_configuration_set_up_for_another_user_is_refused() -> TestResult {
     refused(&app.error("signIn", named, "notSignedIn").await?);
     let gcloud = detect(&json!([{"kind": "named", "name": "gcloud"}]));
     refused(&app.error("detect", gcloud, "notSignedIn").await?);
+    refused(
+        &app.error("signIn", sign_in("gcloud", &json!({})), "notSignedIn")
+            .await?,
+    );
+
+    let without = sign_in("gcloud", &json!({"configuration": ""}));
+    let identity = app.ok("signIn", "signInResult", without).await?;
+    assert_eq!(at(&identity, "/principal"), USER_EMAIL);
+    assert_eq!(
+        at(&identity, "/targets/project/id"),
+        "quota-5678",
+        "the credentials' own project, not the configuration's"
+    );
+    let values = app.ok("env", "envResult", json!({})).await?;
+    assert!(env_value(&values, "CLOUDSDK_ACTIVE_CONFIG_NAME").is_none());
 
     let cased = sign_in("gcloud", &json!({"configuration": "cased"}));
     let identity = app.ok("signIn", "signInResult", cased).await?;

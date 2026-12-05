@@ -20,6 +20,12 @@ pub(crate) const CONFIGURATION_VAR: &str = "CLOUDSDK_ACTIVE_CONFIG_NAME";
 const MAX_CONFIGURATION_BYTES: usize = 64 * 1024;
 /// The most configuration names listed in an error.
 const MAX_LISTED: usize = 50;
+/// The most configurations a field lists. The protocol allows 1000 choices,
+/// one of them no configuration.
+const MAX_CHOICES: usize = 999;
+/// The longest configuration name: `config_<name>` must fit a 255-byte file
+/// name.
+const MAX_CONFIGURATION_NAME_BYTES: usize = 248;
 
 /// gcloud's configuration directory.
 #[derive(Clone, Debug)]
@@ -99,14 +105,14 @@ impl Root {
     /// The names of the configurations that exist and could be named, sorted,
     /// for an error.
     pub(crate) async fn configuration_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = files::list_dir(&self.configurations(), MAX_LISTED)
-            .await
-            .into_iter()
-            .filter_map(|file| file.strip_prefix("config_").map(str::to_owned))
-            .filter(|name| ConfigurationName::parse(name.clone()).is_ok())
-            .collect();
-        names.sort_unstable();
-        names
+        names_of(files::list_dir(&self.configurations(), MAX_LISTED).await)
+    }
+
+    /// Every configuration that could be named, sorted, or `None` when the
+    /// directory holds more than [`MAX_CHOICES`] files.
+    pub(crate) async fn all_configuration_names(&self) -> Option<Vec<String>> {
+        let files = files::list_dir(&self.configurations(), MAX_CHOICES + 1).await;
+        (files.len() <= MAX_CHOICES).then(|| names_of(files))
     }
 
     /// The Application Default Credentials, or `None` if the file doesn't exist.
@@ -135,8 +141,20 @@ impl Root {
     }
 }
 
+/// The configurations `files` hold that could be named, sorted.
+fn names_of(files: Vec<String>) -> Vec<String> {
+    let mut names: Vec<String> = files
+        .into_iter()
+        .filter_map(|file| file.strip_prefix("config_").map(str::to_owned))
+        .filter(|name| ConfigurationName::parse(name.clone()).is_ok())
+        .collect();
+    names.sort_unstable();
+    names
+}
+
 /// A configuration's name, checked before it becomes part of a path: gcloud
-/// allows lower case letters, digits and hyphens, starting with a letter.
+/// allows lower case letters, digits and hyphens, starting with a letter, and
+/// a longer name than [`MAX_CONFIGURATION_NAME_BYTES`] can't be a file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ConfigurationName(String);
 
@@ -146,7 +164,8 @@ impl ConfigurationName {
     /// The name back, if gcloud wouldn't accept it.
     pub(crate) fn parse(name: String) -> Result<Self, String> {
         let bytes = name.as_bytes();
-        let valid = bytes.first().is_some_and(u8::is_ascii_lowercase)
+        let valid = bytes.len() <= MAX_CONFIGURATION_NAME_BYTES
+            && bytes.first().is_some_and(u8::is_ascii_lowercase)
             && bytes
                 .iter()
                 .all(|&byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
@@ -156,6 +175,13 @@ impl ConfigurationName {
     /// The configuration gcloud uses when nothing names one.
     pub(crate) fn gcloud_default() -> Self {
         Self("default".to_owned())
+    }
+
+    /// What [`parse`](Self::parse) accepts, for a person.
+    pub(crate) fn rule() -> String {
+        format!(
+            "a gcloud configuration name: up to {MAX_CONFIGURATION_NAME_BYTES} lower case letters, digits and hyphens, starting with a letter"
+        )
     }
 
     pub(crate) fn as_str(&self) -> &str {
@@ -280,10 +306,13 @@ mod tests {
 
     #[test]
     fn a_configuration_name_cannot_leave_the_directory() -> Result<(), String> {
-        for bad in ["../x", "Dev", "a/b", "", "-x", "a b"] {
+        let too_long = "a".repeat(249);
+        for bad in ["../x", "Dev", "a/b", "", "-x", "1x", "a b", &too_long] {
             assert!(ConfigurationName::parse(bad.to_owned()).is_err(), "{bad}");
         }
         ConfigurationName::parse("prod-2".to_owned())?;
+        ConfigurationName::parse("a".repeat(248))?;
+        assert!(ConfigurationName::rule().contains("up to 248 "));
         Ok(())
     }
 }
