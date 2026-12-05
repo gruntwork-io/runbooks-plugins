@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use runbooks_plugin_protocol::credential::{
     EnvValue, EnvValueKind, EnvValueToItem, Identity, IdentityKind,
 };
+use runbooks_plugin_transport::PluginError;
 use time::{Duration, OffsetDateTime};
 
 use crate::az::{AzDir, Subscription, Tenant};
@@ -121,6 +122,32 @@ impl Session {
 
     pub(crate) fn tenant(&self, id: &TenantId) -> Option<&Tenant> {
         self.tenants.iter().find(|tenant| &tenant.id == id)
+    }
+
+    /// The account that makes a choice a bare `az`'s default: the chosen
+    /// subscription, else the tenant's default account, else none in the
+    /// signed-in tenant.
+    ///
+    /// # Errors
+    ///
+    /// `interactionRequired` for another tenant the login holds no account
+    /// in.
+    pub(crate) fn default_account<'a>(
+        &'a self,
+        tenant: &TenantId,
+        subscription: Option<&'a SubscriptionId>,
+    ) -> Result<Option<&'a SubscriptionId>, PluginError> {
+        match (subscription, self.defaults.get(tenant)) {
+            (Some(account), _) | (None, Some(account)) => Ok(Some(account)),
+            (None, None) if *tenant == self.home.tenant_id => Ok(None),
+            (None, None) => Err(PluginError::interaction_required(
+                TENANT_LEVEL,
+                tenant.as_str(),
+                format!(
+                    "Sign in to tenant {tenant} to use it: this sign-in holds no account there."
+                ),
+            )),
+        }
     }
 
     /// When a federated sign-in lapses: with its access token, since `az`

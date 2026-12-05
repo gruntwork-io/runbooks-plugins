@@ -751,6 +751,49 @@ async fn a_tenant_with_no_subscription_signs_in_with_none() -> TestResult {
     Ok(())
 }
 
+/// The tenant the sign-in's token is for needs no account in the profile.
+#[tokio::test]
+async fn the_signed_in_tenant_needs_no_account_in_the_profile() -> TestResult {
+    let mut world = World::one_subscription()?;
+    world.accounts.subscriptions.clear();
+    world.accounts.defaults.clear();
+    let mut fixture = Fixture::new(world).await?;
+    let identity = sign_in(&mut fixture, &json!({})).await?;
+    assert_eq!(
+        at(&identity, "/targets"),
+        json!({"tenant": {"id": CONTOSO, "name": "Contoso"}, "subscription": null})
+    );
+    assert_eq!(fixture.az.world().default, None);
+    Ok(())
+}
+
+/// A subscription-scope role holds nowhere when no subscription is chosen,
+/// whichever account az defaults to.
+#[tokio::test]
+async fn a_tenant_level_choice_holds_no_subscription_role() -> TestResult {
+    let mut world = World::one_subscription()?;
+    world.grant(&format!("/subscriptions/{PROD}"), "Reader");
+    let mut fixture = Fixture::new(world).await?;
+    let params = json!({"method": "device_code", "fields": {}, "pins": {},
+                        "requirements": [{"kind": "roles", "roles": [{"role": "reader"}]}]});
+    fixture.app.request("signIn", params).await?;
+    fixture.app.receive().await?;
+    fixture.app.receive().await?;
+    let response = fixture
+        .app
+        .call(
+            "select",
+            json!({"targets": {"tenant": CONTOSO, "subscription": null}}),
+        )
+        .await?;
+    assert_eq!(
+        error_kind(&response),
+        Some("requirementNotMet"),
+        "{response}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn select_and_targets_refuse_what_the_sign_in_cannot_see() -> TestResult {
     let mut fixture = Fixture::new(World::two_tenants()?).await?;

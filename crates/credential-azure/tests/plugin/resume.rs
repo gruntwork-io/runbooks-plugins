@@ -6,12 +6,15 @@ use std::error::Error;
 use std::path::Path;
 
 use runbooks_credential_azure::AzurePlugin;
+use runbooks_credential_azure::az::Tenant;
 use runbooks_credential_azure::service_principal::{Credential, FederatedToken, Secret};
 use runbooks_plugin_protocol::credential::ErrorKind;
 use runbooks_plugin_transport::PluginError;
 use serde_json::{Map, Value, json};
 
-use crate::fake_az::{CLIENT, CONTOSO, Call, DEV, FABRIKAM, FakeAz, PROD, SHARED, World};
+use crate::fake_az::{
+    CLIENT, CONTOSO, Call, DEV, FABRIKAM, FakeAz, PROD, SHARED, World, tenant_id,
+};
 use crate::service_principal::{FEDERATED_TOKEN, OIDC_FILE};
 use crate::support::{App, TestResult, at, detect_params, error_kind, host, now, sign_in_params};
 
@@ -111,6 +114,45 @@ async fn a_resumed_tenant_level_choice_keeps_no_subscription() -> TestResult {
         at(&found, "/identity/targets"),
         json!({"tenant": {"id": CONTOSO, "name": "Contoso"}, "subscription": null})
     );
+    Ok(())
+}
+
+/// A saved choice that can't be made again, a tenant the profile holds no
+/// account in or a subscription that isn't an id, leaves the choice open.
+#[tokio::test]
+async fn a_resumed_choice_that_cannot_be_made_gives_way() -> TestResult {
+    let state = tempfile::tempdir()?;
+    let mut world = World::one_subscription()?;
+    world.listed.push(Tenant {
+        id: tenant_id(FABRIKAM)?,
+        name: Some("Fabrikam".to_owned()),
+    });
+    let az = FakeAz::new(world);
+    let values = chose(
+        &az,
+        state.path(),
+        json!({"tenant": CONTOSO, "subscription": PROD}),
+    )
+    .await?;
+
+    for (tenant, subscription) in [(FABRIKAM, None), (CONTOSO, Some("not-an-id"))] {
+        let mut changed = values.clone();
+        changed.insert("AZURE_TENANT_ID".to_owned(), json!(tenant));
+        changed.remove("AZURE_SUBSCRIPTION_ID");
+        if let Some(id) = subscription {
+            changed.insert("AZURE_SUBSCRIPTION_ID".to_owned(), json!(id));
+        }
+        let mut resumed = start(&az, state.path()).await?;
+        let found = resumed
+            .call("detect", own_values(&changed, &json!({})))
+            .await?;
+        assert_eq!(
+            at(&found, "/result/identity/targets"),
+            json!({}),
+            "{tenant} {subscription:?}: {found}"
+        );
+        resumed.close().await?;
+    }
     Ok(())
 }
 

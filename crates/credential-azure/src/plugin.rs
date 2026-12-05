@@ -481,26 +481,6 @@ async fn establish<A: Az>(
         tenant,
         subscription: constraints.subscription.clone(),
     };
-    let resolution = match &constraints.resumed {
-        Some(Choice {
-            tenant,
-            subscription,
-        }) if choose::check_choice(
-            &tenants,
-            &accounts.subscriptions,
-            &pins,
-            tenant,
-            subscription.as_ref(),
-        )
-        .is_ok() =>
-        {
-            Resolution::Chosen {
-                tenant: tenant.clone(),
-                subscription: subscription.clone(),
-            }
-        }
-        Some(_) | None => choose::resolve(&tenants, &accounts.subscriptions, &pins)?,
-    };
     let mut session = Session {
         method,
         dir,
@@ -514,6 +494,29 @@ async fn establish<A: Az>(
         stage: Stage::Choosing { tenant: None },
         service_principal,
         token_expires_at: expires_at,
+    };
+    let resolution = match &constraints.resumed {
+        Some(Choice {
+            tenant,
+            subscription,
+        }) if choose::check_choice(
+            &session.tenants,
+            &session.subscriptions,
+            &session.pins,
+            tenant,
+            subscription.as_ref(),
+        )
+        .is_ok()
+            && session
+                .default_account(tenant, subscription.as_ref())
+                .is_ok() =>
+        {
+            Resolution::Chosen {
+                tenant: tenant.clone(),
+                subscription: subscription.clone(),
+            }
+        }
+        Some(_) | None => choose::resolve(&session.tenants, &session.subscriptions, &session.pins)?,
     };
     session.stage = match resolution {
         Resolution::Chosen {
@@ -541,31 +544,22 @@ async fn renew<A: Az>(
 ///
 /// # Errors
 ///
-/// `interactionRequired` with no subscription in a tenant the login holds
-/// no account in.
+/// `interactionRequired` with no subscription in a tenant other than the
+/// signed-in one that the login holds no account in.
 async fn commit<A: Az>(
     az: &A,
     session: &Session,
     tenant: &TenantId,
     subscription: Option<&SubscriptionId>,
 ) -> Result<Chosen, PluginError> {
-    let account = match subscription {
-        Some(subscription) => subscription,
-        None => session.defaults.get(tenant).ok_or_else(|| {
-            PluginError::interaction_required(
-                TENANT_LEVEL,
-                tenant.as_str(),
-                format!(
-                    "Sign in to tenant {tenant} to use it: this sign-in holds no account there."
-                ),
-            )
-        })?,
-    };
+    let account = session.default_account(tenant, subscription)?;
     let principal = az
         .token(&session.dir, Some(&TenantRef::Id(tenant.clone())))
         .await?
         .principal;
-    az.set_subscription(&session.dir, account).await?;
+    if let Some(account) = account {
+        az.set_subscription(&session.dir, account).await?;
+    }
     check_roles(az, &session.dir, &principal, &session.roles, subscription).await?;
     let tenant = session
         .tenant(tenant)
