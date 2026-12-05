@@ -14,6 +14,8 @@ mod choose;
 pub mod claims;
 pub mod cloud;
 mod describe;
+#[cfg(all(test, unix))]
+mod fifo;
 pub mod host;
 pub mod id_token;
 pub mod ids;
@@ -39,6 +41,10 @@ use process_tree::Killer;
 use runbooks_plugin_protocol::credential::ErrorKind;
 use runbooks_plugin_transport::PluginError;
 use rustls_native_certs::CertificateResult;
+
+/// Why a path the plugin reads is refused before it is opened: opening a
+/// FIFO would wait for a writer.
+const NOT_A_FILE: &str = "is a directory, FIFO, socket or device, not a regular file";
 
 /// Writes `message` to standard error, the protocol's log.
 fn log(message: fmt::Arguments<'_>) {

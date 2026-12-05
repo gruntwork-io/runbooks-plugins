@@ -900,6 +900,13 @@ async fn read_federated_token(path: &Path) -> Result<Secret, PluginError> {
         )
     };
     let unreadable = |error: std::io::Error| unusable(&format!("could not be read ({error})"));
+    if !tokio::fs::metadata(path)
+        .await
+        .map_err(unreadable)?
+        .is_file()
+    {
+        return Err(unusable(crate::NOT_A_FILE));
+    }
     let file = tokio::fs::File::open(path).await.map_err(unreadable)?;
     let mut bytes = Vec::new();
     let read = tokio::io::copy(&mut file.take(MAX_FEDERATED_TOKEN_BYTES + 1), &mut bytes)
@@ -1102,6 +1109,10 @@ mod tests {
     use runbooks_plugin_protocol::credential::ErrorKind;
     use serde_json::json;
 
+    use std::error::Error;
+
+    #[cfg(unix)]
+    use super::read_federated_token;
     use super::{
         DeviceCode, DisplayName, RawAccount, Refusal, SubscriptionId, Tail, TenantId, accounts_of,
         failure, parse_device_code, read_capped, read_stderr,
@@ -1372,7 +1383,7 @@ mod tests {
     /// the list.
     #[test]
     fn a_tenants_default_account_is_its_tenant_level_entry_then_an_enabled_subscription()
-    -> Result<(), Box<dyn std::error::Error>> {
+    -> Result<(), Box<dyn Error>> {
         let home = "72f988bf-86f1-41af-91ab-2d7cd011db47";
         let guest = "f8cdef31-a31e-4b4a-93e4-5f571e91255a";
         let lapsed = "0d3f9c2a-5b1e-4c7d-8e6f-9a0b1c2d3e4f";
@@ -1473,5 +1484,27 @@ mod tests {
         assert_eq!(kept(&tail), "bc");
         push(&mut tail, b'd', half);
         assert_eq!(kept(&tail), "cd");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_federated_token_file_must_be_or_link_to_a_regular_file() -> Result<(), Box<dyn Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let fifo = dir.path().join("token");
+        crate::fifo::make(&fifo)?;
+        let within = std::time::Duration::from_secs(5);
+        let read = crate::fifo::answer(&fifo, within, read_federated_token(&fifo)).await?;
+        assert!(
+            matches!(&read, Some(Err(e)) if e.kind() == ErrorKind::InvalidParams && e.message().contains("FIFO")),
+            "{read:?}"
+        );
+
+        let file = dir.path().join("projected");
+        std::fs::write(&file, "jwt")?;
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&file, &link)?;
+        read_federated_token(&link).await?;
+        Ok(())
     }
 }
