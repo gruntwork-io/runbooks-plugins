@@ -703,6 +703,52 @@ async fn a_null_subscription_is_a_tenant_level_choice_that_can_be_changed() -> T
     Ok(())
 }
 
+/// A pinned tenant the login holds no account in needs a sign-in to it:
+/// detect says so, and signIn signs in to it.
+#[tokio::test]
+async fn a_pinned_tenant_missing_from_the_profile_needs_a_sign_in_to_it() -> TestResult {
+    let mut world = World::two_tenants()?;
+    let fabrikam = tenant_id(FABRIKAM)?;
+    world.accounts.defaults.remove(&fabrikam);
+    world
+        .accounts
+        .subscriptions
+        .retain(|subscription| subscription.tenant_id != fabrikam);
+    let mut fixture = Fixture::new(world).await?;
+    fixture.log_in_locally()?;
+    let pins = json!({"tenant": FABRIKAM});
+    let cli = json!([{"kind": "named", "name": "cli"}]);
+    let detected = fixture
+        .app
+        .call("detect", detect_params(&cli, &pins, &json!([])))
+        .await?;
+    assert_eq!(
+        error_kind(&detected),
+        Some("interactionRequired"),
+        "{detected}"
+    );
+    fixture
+        .app
+        .request("signIn", sign_in_params("device_code", &json!({}), &pins))
+        .await?;
+    fixture.app.receive().await?;
+    let signed_in = fixture.app.receive().await?;
+    assert_eq!(
+        at(&signed_in, "/result/targets/tenant/id"),
+        FABRIKAM,
+        "{signed_in}"
+    );
+    let calls = fixture.az.world().calls.clone();
+    assert!(
+        calls.iter().any(|call| matches!(
+            call,
+            Call::Login { tenant: Some(t), .. } if t == FABRIKAM
+        )),
+        "{calls:?}"
+    );
+    Ok(())
+}
+
 /// A tenant the login lists but holds no account in can't be az's default
 /// until the person signs in to it with signInTo.
 #[tokio::test]

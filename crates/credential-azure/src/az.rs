@@ -1328,6 +1328,12 @@ mod tests {
                 (guest, guest),
             ]
         );
+        let listed: Vec<&str> = accounts
+            .subscriptions
+            .iter()
+            .map(|sub| sub.name.as_str())
+            .collect();
+        assert_eq!(listed, ["Prod", "Dev", "Shared", "Ops"]);
         assert_eq!(
             accounts.in_use.as_ref().map(SubscriptionId::as_str),
             Some("11111111-1111-1111-1111-111111111111")
