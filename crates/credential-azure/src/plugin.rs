@@ -26,7 +26,7 @@ use serde_json::Map;
 use time::OffsetDateTime;
 use tokio::sync::{Mutex, oneshot};
 
-use crate::az::{Az, AzDir, Interactive, Listing, Token};
+use crate::az::{Az, AzDir, Interactive, Listing, Refusal, Token};
 use crate::choose::{self, Choice, Pins, Resolution, TenantPin};
 use crate::claims::Principal;
 use crate::cloud::Cloud;
@@ -544,8 +544,9 @@ async fn renew<A: Az>(
 ///
 /// # Errors
 ///
-/// `interactionRequired` with no subscription in a tenant other than the
-/// signed-in one that the login holds no account in.
+/// `interactionRequired` in a tenant that wants MFA or a new sign-in, and
+/// with no subscription in a tenant other than the signed-in one that the
+/// login holds no account in.
 async fn commit<A: Az>(
     az: &A,
     session: &Session,
@@ -555,7 +556,15 @@ async fn commit<A: Az>(
     let account = session.default_account(tenant, subscription)?;
     let principal = az
         .token(&session.dir, Some(&TenantRef::Id(tenant.clone())))
-        .await?
+        .await
+        .map_err(|failed| match failed.refusal {
+            Some(Refusal::NeedsMfa | Refusal::NeedsSignIn) => PluginError::interaction_required(
+                TENANT_LEVEL,
+                tenant.as_str(),
+                failed.error.message(),
+            ),
+            Some(Refusal::NoAccess) | None => *failed.error,
+        })?
         .principal;
     if let Some(account) = account {
         az.set_subscription(&session.dir, account).await?;

@@ -10,7 +10,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use runbooks_credential_azure::az::{
-    Accounts, Az, AzDir, DeviceCode, Interactive, Listing, Subscription, Tenant, Token,
+    Accounts, Az, AzDir, DeviceCode, Interactive, Listing, Refusal, Subscription, Tenant, Token,
+    TokenError,
 };
 use runbooks_credential_azure::claims::{Principal, PrincipalKind};
 use runbooks_credential_azure::cloud::Cloud;
@@ -97,6 +98,8 @@ pub(crate) struct World {
     pub home: TenantId,
     /// Who the login is in each tenant it can get a token for.
     pub principals: HashMap<TenantId, Principal>,
+    /// The tenants that refuse a token, and why.
+    pub refusals: HashMap<TenantId, Refusal>,
     pub domains: HashMap<String, TenantId>,
     pub accounts: Accounts,
     pub listed: Vec<Tenant>,
@@ -124,6 +127,7 @@ impl World {
                     CONTOSO,
                 )?,
             )]),
+            refusals: HashMap::new(),
             domains: HashMap::from([("contoso.onmicrosoft.com".to_owned(), tenant_id(CONTOSO)?)]),
             accounts: Accounts {
                 subscriptions: vec![subscription(PROD, "Prod", CONTOSO)?],
@@ -264,13 +268,22 @@ impl FakeAz {
     }
 
     /// The login's token in `tenant`, or in its home tenant.
-    fn token_in(&self, tenant: Option<&TenantRef>) -> Result<Token, PluginError> {
+    fn token_in(&self, tenant: Option<&TenantRef>) -> Result<Token, TokenError> {
         let world = self.world();
         let id = match tenant {
             None => Some(world.home.clone()),
             Some(TenantRef::Id(id)) => Some(id.clone()),
             Some(TenantRef::Domain(domain)) => world.domains.get(domain).cloned(),
         };
+        if let Some(refusal) = id.as_ref().and_then(|id| world.refusals.get(id)) {
+            return Err(TokenError {
+                refusal: Some(*refusal),
+                error: Box::new(PluginError::new(
+                    ErrorKind::AccessDenied,
+                    format!("az could not get a token for that tenant: {refusal:?}"),
+                )),
+            });
+        }
         let token = id
             .and_then(|id| world.principals.get(&id).cloned())
             .map(|principal| Token {
@@ -279,10 +292,10 @@ impl FakeAz {
             });
         drop(world);
         token.ok_or_else(|| {
-            PluginError::new(
+            TokenError::from(PluginError::new(
                 ErrorKind::AccessDenied,
                 "az could not get a token for that tenant",
-            )
+            ))
         })
     }
 }
@@ -365,8 +378,12 @@ impl Az for FakeAz {
         &self,
         dir: &AzDir,
         tenant: Option<&TenantRef>,
-    ) -> impl Future<Output = Result<Token, PluginError>> + Send {
-        future::ready(signed_in(dir).and_then(|()| self.token_in(tenant)))
+    ) -> impl Future<Output = Result<Token, TokenError>> + Send {
+        future::ready(
+            signed_in(dir)
+                .map_err(TokenError::from)
+                .and_then(|()| self.token_in(tenant)),
+        )
     }
 
     fn accounts(

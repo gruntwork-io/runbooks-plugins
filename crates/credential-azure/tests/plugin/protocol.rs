@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use runbooks_credential_azure::AzurePlugin;
-use runbooks_credential_azure::az::{Interactive, Tenant};
+use runbooks_credential_azure::az::{Interactive, Refusal, Tenant};
 use runbooks_plugin_protocol::credential::{ConfigureResult, ErrorKind};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -724,6 +724,37 @@ async fn a_tenant_missing_from_the_profile_needs_a_sign_in_to_it() -> TestResult
         json!({"kind": "interactionRequired", "level": "tenant", "id": FABRIKAM})
     );
     assert_eq!(fixture.az.world().default, None);
+    Ok(())
+}
+
+/// A tenant that wants MFA or a new sign-in needs a sign-in to it. One the
+/// person can't use is denied.
+#[tokio::test]
+async fn a_tenant_that_refuses_a_token_says_whether_a_sign_in_fixes_it() -> TestResult {
+    for (refusal, kind) in [
+        (Refusal::NeedsMfa, "interactionRequired"),
+        (Refusal::NeedsSignIn, "interactionRequired"),
+        (Refusal::NoAccess, "accessDenied"),
+    ] {
+        let mut world = World::two_tenants()?;
+        world.refusals.insert(tenant_id(FABRIKAM)?, refusal);
+        let mut fixture = Fixture::new(world).await?;
+        sign_in(&mut fixture, &json!({})).await?;
+        let response = fixture
+            .app
+            .call(
+                "select",
+                json!({"targets": {"tenant": FABRIKAM, "subscription": SHARED}}),
+            )
+            .await?;
+        assert_eq!(error_kind(&response), Some(kind), "{refusal:?}: {response}");
+        if kind == "interactionRequired" {
+            assert_eq!(
+                at(&response, "/error/data"),
+                json!({"kind": kind, "level": "tenant", "id": FABRIKAM})
+            );
+        }
+    }
     Ok(())
 }
 

@@ -190,6 +190,73 @@ pub struct Token {
     pub expires_at: Option<OffsetDateTime>,
 }
 
+/// Why Azure would not give a token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The tenant wants multi-factor authentication.
+    NeedsMfa,
+    /// The tenant wants the person to sign in again, or to consent.
+    NeedsSignIn,
+    /// The person can't use the tenant, however they sign in.
+    NoAccess,
+}
+
+impl Refusal {
+    /// The refusal `text` from `az` names by its AADSTS code, else by its
+    /// words.
+    #[must_use]
+    pub fn of(text: &str) -> Option<Self> {
+        let text = text.to_lowercase();
+        let by_code = text.split("aadsts").skip(1).find_map(|rest| {
+            let code = rest.split(|c: char| !c.is_ascii_digit()).next()?;
+            match code {
+                "50072" | "50074" | "50076" | "50078" | "50079" | "50158" => Some(Self::NeedsMfa),
+                "50173" | "65001" | "70043" | "700082" => Some(Self::NeedsSignIn),
+                "50020" | "50034" | "50053" | "50057" | "50128" | "53003" | "90002" | "500011" => {
+                    Some(Self::NoAccess)
+                }
+                _ => None,
+            }
+        });
+        by_code.or_else(|| {
+            text.contains("interactive authentication is needed")
+                .then_some(Self::NeedsSignIn)
+        })
+    }
+}
+
+/// A token `az` did not give.
+#[derive(Clone, Debug)]
+pub struct TokenError {
+    /// Why Azure refused it, if `az` said.
+    pub refusal: Option<Refusal>,
+    /// The error, as any other `az` call gives it.
+    pub error: Box<PluginError>,
+}
+
+impl fmt::Display for TokenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for TokenError {}
+
+impl From<TokenError> for PluginError {
+    fn from(failed: TokenError) -> Self {
+        *failed.error
+    }
+}
+
+impl From<PluginError> for TokenError {
+    fn from(error: PluginError) -> Self {
+        Self {
+            refusal: None,
+            error: Box::new(error),
+        }
+    }
+}
+
 /// The Azure CLI, in Azure's terms. Every call names the config directory
 /// of the sign-in it is about. Dropping a call's future stops its `az`.
 pub trait Az: Send + Sync + 'static {
@@ -232,7 +299,7 @@ pub trait Az: Send + Sync + 'static {
         &self,
         dir: &AzDir,
         tenant: Option<&TenantRef>,
-    ) -> impl Future<Output = Result<Token, PluginError>> + Send;
+    ) -> impl Future<Output = Result<Token, TokenError>> + Send;
 
     /// The subscriptions and tenants `dir`'s login can use, from `listing`.
     fn accounts(
@@ -426,14 +493,19 @@ impl AzCli {
         let stdout = self
             .run(dir, command, &args, AZ_TIMEOUT, None, |_| ())
             .await?;
-        // serde's message can quote what it refused, which may be a token.
-        serde_json::from_slice(&stdout).map_err(|_refused| {
-            PluginError::new(
-                ErrorKind::Internal,
-                format!("{command} printed something other than the JSON it documents"),
-            )
-        })
+        json(command, &stdout)
     }
+}
+
+/// `stdout` as the JSON `command` documents.
+fn json<T: DeserializeOwned>(command: &str, stdout: &[u8]) -> Result<T, PluginError> {
+    // serde's message can quote what it refused, which may be a token.
+    serde_json::from_slice(stdout).map_err(|_refused| {
+        PluginError::new(
+            ErrorKind::Internal,
+            format!("{command} printed something other than the JSON it documents"),
+        )
+    })
 }
 
 impl Az for AzCli {
@@ -531,7 +603,7 @@ impl Az for AzCli {
             .map(drop)
     }
 
-    async fn token(&self, dir: &AzDir, tenant: Option<&TenantRef>) -> Result<Token, PluginError> {
+    async fn token(&self, dir: &AzDir, tenant: Option<&TenantRef>) -> Result<Token, TokenError> {
         #[derive(Deserialize)]
         struct Answer {
             #[serde(rename = "accessToken")]
@@ -539,23 +611,32 @@ impl Az for AzCli {
             /// Unix seconds. An older `az` doesn't give it.
             expires_on: Option<i64>,
         }
+        const COMMAND: &str = "az account get-access-token";
         let mut args = vec!["account", "get-access-token"];
         if let Some(tenant) = tenant {
             args.extend(["--tenant", tenant.as_str()]);
         }
-        let answer: Answer = self
-            .run_json(dir, "az account get-access-token", &args)
+        args.extend(["-o", "json"]);
+        let mut refusal = None;
+        let stdout = self
+            .run(dir, COMMAND, &args, AZ_TIMEOUT, None, |line| {
+                refusal = refusal.or_else(|| Refusal::of(line));
+            })
             .await
-            .map_err(|error| match tenant {
-                Some(tenant) if error.kind() != ErrorKind::ToolMissing => PluginError::new(
-                    error.kind(),
-                    format!(
-                        "az could not get a token for tenant {tenant} without signing in again ({}). Sign in with that tenant ID.",
-                        error.message()
+            .map_err(|error| TokenError {
+                refusal,
+                error: Box::new(match tenant {
+                    Some(tenant) if error.kind() != ErrorKind::ToolMissing => PluginError::new(
+                        error.kind(),
+                        format!(
+                            "az could not get a token for tenant {tenant} without signing in again ({}). Sign in with that tenant ID.",
+                            error.message()
+                        ),
                     ),
-                ),
-                _ => error,
+                    _ => error,
+                }),
             })?;
+        let answer: Answer = json(COMMAND, &stdout)?;
         let principal = principal_of_token(&answer.access_token).ok_or_else(|| {
             PluginError::new(
                 ErrorKind::Internal,
@@ -833,23 +914,26 @@ fn failure(command: &str, stderr: &[String]) -> PluginError {
             ErrorKind::Expired,
             " The service principal's client secret has expired: create a new one.",
         )
-    } else if has(&["aadsts700082", "aadsts70043", "refresh token has expired"]) {
+    } else if let Some(refusal) = Refusal::of(&text) {
+        match refusal {
+            Refusal::NeedsSignIn => (
+                ErrorKind::Expired,
+                " The Azure CLI sign-in has expired: sign in again.",
+            ),
+            Refusal::NeedsMfa | Refusal::NoAccess => (ErrorKind::AccessDenied, ""),
+        }
+    } else if has(&["refresh token has expired"]) {
         (
             ErrorKind::Expired,
             " The Azure CLI sign-in has expired: sign in again.",
         )
     } else if has(&[
-        "aadsts50076",
-        "aadsts50079",
-        "aadsts50158",
-        "aadsts53003",
-        // A wrong secret, certificate or federated token, an app or tenant
-        // that isn't there.
+        // A wrong secret, certificate or federated token, or an app that
+        // isn't there.
         "aadsts7000215",
         "aadsts70021",
         "aadsts700027",
         "aadsts700016",
-        "aadsts90002",
         "authorizationfailed",
         "does not have authorization",
     ]) {
@@ -982,9 +1066,50 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        DeviceCode, RawAccount, Tail, TenantId, accounts_of, failure, parse_device_code,
+        DeviceCode, RawAccount, Refusal, Tail, TenantId, accounts_of, failure, parse_device_code,
         read_capped, read_stderr,
     };
+
+    #[test]
+    fn a_refusal_is_named_by_its_aadsts_code_or_its_words() {
+        let codes: [(Refusal, &[&str]); 3] = [
+            (
+                Refusal::NeedsMfa,
+                &["50072", "50074", "50076", "50078", "50079", "50158"],
+            ),
+            (Refusal::NeedsSignIn, &["50173", "65001", "70043", "700082"]),
+            (
+                Refusal::NoAccess,
+                &[
+                    "50020", "50034", "50053", "50057", "50128", "53003", "90002", "500011",
+                ],
+            ),
+        ];
+        for (refusal, codes) in codes {
+            for code in codes {
+                let text = format!("ERROR: AADSTS{code}: what Azure says.");
+                assert_eq!(Refusal::of(&text), Some(refusal), "{text}");
+            }
+        }
+        for (text, refusal) in [
+            ("aadsts50076: lower case", Some(Refusal::NeedsMfa)),
+            (
+                "AADSTS9999: first. AADSTS50076: second.",
+                Some(Refusal::NeedsMfa),
+            ),
+            (
+                "Interactive authentication is needed. Please run:\naz login",
+                Some(Refusal::NeedsSignIn),
+            ),
+            ("AADSTS5000111: a longer code", None),
+            ("AADSTS5007: a shorter code", None),
+            ("AADSTS7000215: Invalid client secret provided.", None),
+            ("AADSTS", None),
+            ("", None),
+        ] {
+            assert_eq!(Refusal::of(text), refusal, "{text}");
+        }
+    }
 
     #[test]
     fn reads_msals_device_code_line() {
