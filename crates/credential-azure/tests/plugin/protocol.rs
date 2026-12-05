@@ -663,6 +663,13 @@ async fn a_null_subscription_is_a_tenant_level_choice_that_can_be_changed() -> T
         at(&selected, "/targets"),
         json!({"tenant": {"id": CONTOSO, "name": "Contoso"}, "subscription": null})
     );
+    assert!(
+        fixture
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::SetTenant { tenant, .. } if tenant == CONTOSO)),
+        "a bare az is not in the chosen tenant"
+    );
     let env = fixture.env().await?;
     for name in [
         "AZURE_SUBSCRIPTION_ID",

@@ -510,8 +510,8 @@ async fn renew<A: Az>(
     Ok(az.token(dir, None).await?.expires_at)
 }
 
-/// Signs `session` in to `tenant`, makes `subscription` the default for a
-/// bare `az`, and checks the required roles there.
+/// Signs `session` in to `tenant`, makes `subscription`, or with none the
+/// tenant, the default for a bare `az`, and checks the required roles there.
 async fn commit<A: Az>(
     az: &A,
     session: &Session,
@@ -522,8 +522,9 @@ async fn commit<A: Az>(
         .token(&session.dir, Some(&TenantRef::Id(tenant.clone())))
         .await?
         .principal;
-    if let Some(subscription) = subscription {
-        az.set_subscription(&session.dir, subscription).await?;
+    match subscription {
+        Some(subscription) => az.set_subscription(&session.dir, subscription).await?,
+        None => az.set_tenant(&session.dir, tenant).await?,
     }
     check_roles(az, &session.dir, &principal, &session.roles, subscription).await?;
     let tenant = session

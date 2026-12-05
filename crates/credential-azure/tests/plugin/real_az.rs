@@ -410,6 +410,48 @@ async fn signs_in_through_the_az_on_path_with_the_blocks_own_config_dir() -> Tes
     Ok(())
 }
 
+/// A login whose only entry is its tenant-level one signs in with no
+/// subscription, and makes that tenant a bare az's default.
+#[tokio::test]
+async fn a_tenant_level_sign_in_makes_the_tenant_azs_default() -> TestResult {
+    let (scripted, state) = (ScriptedAz::new()?, tempfile::tempdir()?);
+    scripted.respond("login.err", &format!("{DEVICE_LINE}\n"))?;
+    scripted.respond(
+        "account-get-access-token.out",
+        &json!({"accessToken": token(), "tokenType": "Bearer"}).to_string(),
+    )?;
+    scripted.respond(
+        "account-list.out",
+        &json!([{"id": CONTOSO, "name": "N/A(tenant level account)", "tenantId": CONTOSO, "state": "Enabled", "isDefault": true}]).to_string(),
+    )?;
+    scripted.respond(
+        "rest.out",
+        &json!({"value": [{"tenantId": CONTOSO, "displayName": "Contoso"}]}).to_string(),
+    )?;
+    let mut app = start(installed(&scripted), state.path()).await?;
+
+    let id = app
+        .request(
+            "signIn",
+            sign_in_params("device_code", &json!({}), &json!({})),
+        )
+        .await?;
+    app.receive().await?;
+    let response = app.receive().await?;
+    assert_eq!(at(&response, "/id"), json!(id), "{response}");
+    assert_eq!(
+        at(&response, "/result/targets/subscription"),
+        Value::Null,
+        "{response}"
+    );
+    let calls = scripted.calls()?;
+    let args: Vec<&str> = calls.iter().map(|call| call.args.as_str()).collect();
+    let set = format!("account set --subscription {CONTOSO} ");
+    assert!(args.iter().any(|a| a.starts_with(&set)), "{args:?}");
+    app.close().await?;
+    Ok(())
+}
+
 /// The copy lists the subscriptions az saw at the person's last az login,
 /// so detect fetches them again, as the app does. A sign-in's own list is
 /// fresh.

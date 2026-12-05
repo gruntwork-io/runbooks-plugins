@@ -249,6 +249,15 @@ pub trait Az: Send + Sync + 'static {
         subscription: &SubscriptionId,
     ) -> impl Future<Output = Result<(), PluginError>> + Send;
 
+    /// Makes `tenant` the default for a bare `az` in `dir`, through an
+    /// account of it in the login's profile: its tenant-level entry, else one
+    /// of its subscriptions, enabled ones first.
+    fn set_tenant(
+        &self,
+        dir: &AzDir,
+        tenant: &TenantId,
+    ) -> impl Future<Output = Result<(), PluginError>> + Send;
+
     /// The names, in lower case, of the roles `principal` holds at `scope`:
     /// assigned there or above it, to it or to one of its groups.
     fn role_names(
@@ -644,6 +653,16 @@ impl Az for AzCli {
             .map(drop)
     }
 
+    async fn set_tenant(&self, dir: &AzDir, tenant: &TenantId) -> Result<(), PluginError> {
+        let raw: Vec<RawAccount> = self
+            .run_json(dir, "az account list", &["account", "list", "--all"])
+            .await?;
+        match tenant_default(&raw, tenant) {
+            Some(account) => self.set_subscription(dir, &account).await,
+            None => Ok(()),
+        }
+    }
+
     async fn role_names(
         &self,
         dir: &AzDir,
@@ -710,12 +729,11 @@ fn accounts_of(raw: Vec<RawAccount>) -> Accounts {
         if !accounts.tenants.contains(&tenant_id) {
             accounts.tenants.push(tenant_id.clone());
         }
-        let tenant_level = account.name.as_deref() == Some(TENANT_LEVEL_NAME)
-            || account.id.as_deref() == Some(tenant_id.as_str());
+        let tenant_level = is_tenant_level(&account, &tenant_id);
         let Some(id) = account.id.as_deref().and_then(SubscriptionId::parse) else {
             continue;
         };
-        if tenant_level || account.state.as_deref() == Some("Disabled") {
+        if tenant_level || is_disabled(&account) {
             continue;
         }
         accounts.subscriptions.push(Subscription {
@@ -725,6 +743,46 @@ fn accounts_of(raw: Vec<RawAccount>) -> Accounts {
         });
     }
     accounts
+}
+
+/// Whether `account`, in `tenant`, is the tenant-level entry `az login
+/// --allow-no-subscriptions` adds rather than a subscription.
+fn is_tenant_level(account: &RawAccount, tenant: &TenantId) -> bool {
+    account.name.as_deref() == Some(TENANT_LEVEL_NAME)
+        || account
+            .id
+            .as_deref()
+            .is_some_and(|id| id.eq_ignore_ascii_case(tenant.as_str()))
+}
+
+fn is_disabled(account: &RawAccount) -> bool {
+    account.state.as_deref() == Some("Disabled")
+}
+
+/// The account in the login's profile that makes `tenant` a bare `az`'s
+/// default.
+fn tenant_default(raw: &[RawAccount], tenant: &TenantId) -> Option<SubscriptionId> {
+    let in_tenant: Vec<(&RawAccount, SubscriptionId)> = raw
+        .iter()
+        .filter(|account| {
+            account
+                .tenant_id
+                .as_deref()
+                .and_then(TenantId::parse)
+                .as_ref()
+                == Some(tenant)
+        })
+        .filter_map(|account| {
+            let id = SubscriptionId::parse(account.id.as_deref()?)?;
+            Some((account, id))
+        })
+        .collect();
+    let pick = in_tenant
+        .iter()
+        .find(|(account, _)| is_tenant_level(account, tenant))
+        .or_else(|| in_tenant.iter().find(|(account, _)| !is_disabled(account)))
+        .or_else(|| in_tenant.first());
+    pick.map(|(_, id)| id.clone())
 }
 
 /// MSAL's device code line: "To sign in, use a web browser to open the page
@@ -957,7 +1015,7 @@ mod tests {
 
     use super::{
         DeviceCode, RawAccount, Tail, TenantId, accounts_of, failure, parse_device_code,
-        read_capped, read_stderr,
+        read_capped, read_stderr, tenant_default,
     };
 
     #[test]
@@ -1137,6 +1195,38 @@ mod tests {
         assert_eq!(names, ["Prod"]);
         let tenants: Vec<&str> = accounts.tenants.iter().map(TenantId::as_str).collect();
         assert_eq!(tenants, [tenant, guest]);
+        Ok(())
+    }
+
+    /// A tenant's tenant-level entry, else an enabled subscription, else any
+    /// of its subscriptions, wherever each comes in the list.
+    #[test]
+    fn a_tenants_default_account_is_its_tenant_level_entry_then_an_enabled_subscription()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let home = "72f988bf-86f1-41af-91ab-2d7cd011db47";
+        let guest = "f8cdef31-a31e-4b4a-93e4-5f571e91255a";
+        let lapsed = "0d3f9c2a-5b1e-4c7d-8e6f-9a0b1c2d3e4f";
+        let raw: Vec<RawAccount> = serde_json::from_value(json!([
+            {"id": "22222222-2222-2222-2222-222222222222", "name": "Old", "tenantId": home, "state": "Disabled"},
+            {"id": "11111111-1111-1111-1111-111111111111", "name": "Prod", "tenantId": home, "state": "Enabled"},
+            {"id": "33333333-3333-3333-3333-333333333333", "name": "Shared", "tenantId": guest, "state": "Enabled"},
+            {"id": guest.to_uppercase(), "name": "N/A(tenant level account)", "tenantId": guest},
+            {"id": "44444444-4444-4444-4444-444444444444", "name": "Gone", "tenantId": lapsed, "state": "Disabled"},
+        ]))?;
+        let default = |tenant: &str| -> Result<Option<String>, Box<dyn std::error::Error>> {
+            let tenant = TenantId::parse(tenant).ok_or("not a tenant id")?;
+            Ok(tenant_default(&raw, &tenant).map(|id| id.to_string()))
+        };
+        assert_eq!(
+            default(home)?.as_deref(),
+            Some("11111111-1111-1111-1111-111111111111")
+        );
+        assert_eq!(default(guest)?.as_deref(), Some(guest));
+        assert_eq!(
+            default(lapsed)?.as_deref(),
+            Some("44444444-4444-4444-4444-444444444444")
+        );
+        assert_eq!(default("55555555-5555-4555-8555-555555555555")?, None);
         Ok(())
     }
 

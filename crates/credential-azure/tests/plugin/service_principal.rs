@@ -67,6 +67,7 @@ impl Fixture {
                 Call::SetCloud { .. }
                 | Call::Login { .. }
                 | Call::SetSubscription { .. }
+                | Call::SetTenant { .. }
                 | Call::RefreshAccounts { .. } => None,
             })
             .collect()

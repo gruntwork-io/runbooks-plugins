@@ -76,6 +76,10 @@ pub(crate) enum Call {
         config: PathBuf,
         subscription: String,
     },
+    SetTenant {
+        config: PathBuf,
+        tenant: String,
+    },
     /// `az account list --refresh`, which rewrites the login's list.
     RefreshAccounts {
         config: PathBuf,
@@ -388,6 +392,19 @@ impl Az for FakeAz {
             self.world().calls.push(Call::SetSubscription {
                 config: dir.config.clone(),
                 subscription: subscription.to_string(),
+            });
+        }))
+    }
+
+    fn set_tenant(
+        &self,
+        dir: &AzDir,
+        tenant: &TenantId,
+    ) -> impl Future<Output = Result<(), PluginError>> + Send {
+        future::ready(signed_in(dir).map(|()| {
+            self.world().calls.push(Call::SetTenant {
+                config: dir.config.clone(),
+                tenant: tenant.to_string(),
             });
         }))
     }
