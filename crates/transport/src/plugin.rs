@@ -1,14 +1,16 @@
-use std::future::Future;
+use std::future::{self, Future};
 
 use runbooks_plugin_protocol::base::Id;
 use runbooks_plugin_protocol::credential::{
     ConfigureParams, ConfigureResult, DetectParams, DetectResult, EnvResult, ErrorKind,
-    SelectParams, SelectResult, SignInParams, SignInPrompt, SignInPromptKind, SignInResult,
-    SignOutResult, TargetsParams, TargetsResult,
+    ReachParams, ReachResult, SelectParams, SelectResult, SignInParams, SignInPrompt,
+    SignInPromptKind, SignInResult, SignInToParams, SignInToResult, SignOutResult, TargetsParams,
+    TargetsResult,
 };
 use tokio::sync::mpsc;
 
-use crate::PluginError;
+use crate::wire::RpcMethod;
+use crate::{PluginError, shown_name};
 use crate::{serve, wire};
 
 /// A credential plugin: one method per protocol method, each given its
@@ -53,11 +55,38 @@ pub trait CredentialPlugin: Send + Sync + 'static {
         params: SelectParams,
     ) -> impl Future<Output = Result<SelectResult, PluginError>> + Send;
 
+    /// Whether this sign-in can use each target, at a level whose `reach` is
+    /// true. A plugin with no such level refuses with `invalidParams`.
+    fn reach(
+        &self,
+        params: ReachParams,
+    ) -> impl Future<Output = Result<ReachResult, PluginError>> + Send {
+        future::ready(Err(no_reach(RpcMethod::Reach, &params.level)))
+    }
+
+    /// Signs in to one more target, at a level whose `reach` is true. A
+    /// plugin with no such level refuses with `invalidParams`.
+    fn sign_in_to(
+        &self,
+        params: SignInToParams,
+        prompts: Prompts,
+    ) -> impl Future<Output = Result<SignInToResult, PluginError>> + Send {
+        drop(prompts);
+        future::ready(Err(no_reach(RpcMethod::SignInTo, &params.level)))
+    }
+
     /// The only method that returns secret values.
     fn env(&self) -> impl Future<Output = Result<EnvResult, PluginError>> + Send;
 
     /// Drops the credential the plugin holds.
     fn sign_out(&self) -> impl Future<Output = Result<SignOutResult, PluginError>> + Send;
+}
+
+fn no_reach(method: RpcMethod, level: &str) -> PluginError {
+    PluginError::new(
+        ErrorKind::InvalidParams,
+        format!("{method}: level {} does not offer reach", shown_name(level)),
+    )
 }
 
 /// Sends `signIn.prompt` notifications for one `signIn` call. Each names that

@@ -406,6 +406,32 @@ async fn an_unknown_method_is_not_found() -> TestResult {
 }
 
 #[tokio::test]
+async fn a_plugin_with_no_reach_level_refuses_reach_and_sign_in_to() -> TestResult {
+    let mut app = App::start(Fake::default())?;
+    app.configure().await?;
+    for (id, method, params) in [
+        (
+            8,
+            "reach",
+            json!({"level": "project", "ids": ["sandbox-1234"]}),
+        ),
+        (
+            9,
+            "signInTo",
+            json!({"level": "project", "id": "sandbox-1234"}),
+        ),
+    ] {
+        assert_valid(
+            &format!("credential.schema.json#/$defs/{method}Params"),
+            &params,
+        )?;
+        let response = app.call(json!(id), method, params).await?;
+        assert_error(&response, &json!(id), -32602, "invalidParams");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn unknown_fields_are_ignored() -> TestResult {
     let mut app = App::start(Fake::default())?;
     app.configure().await?;

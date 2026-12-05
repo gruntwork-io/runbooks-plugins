@@ -792,6 +792,7 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
                 label: "Project".to_owned(),
                 name: PROJECT.to_owned(),
                 optional: None,
+                reach: None,
                 typed: None,
             }],
             methods: methods(),
