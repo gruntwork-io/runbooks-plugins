@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use crate::fake_az::{
-    CONTOSO, Call, DEV, DEVICE_CODE, DEVICE_URL, FABRIKAM, FakeAz, PROD, SHARED, World,
+    CONTOSO, Call, DEV, DEVICE_CODE, DEVICE_URL, FABRIKAM, FakeAz, Left, PROD, SHARED, World,
     subscription_id, tenant_id,
 };
 use crate::support::{
@@ -1062,6 +1062,49 @@ async fn a_sign_in_to_that_cannot_put_azs_default_back_needs_a_choice_again() ->
         fixture.app.result("select", chosen).await?;
         fixture.env().await?;
         assert_eq!(fixture.az.world().default.as_deref(), Some(DEV));
+    }
+    Ok(())
+}
+
+/// A failed signInTo whose login moved az's default puts it back. The block
+/// is left to be chosen again when it can't: the put-back fails, az had no
+/// default to put back, or az's accounts can't be listed.
+#[tokio::test]
+async fn a_failed_sign_in_to_puts_back_a_default_its_login_moved() -> TestResult {
+    let moved = || Left::Default(FABRIKAM.to_owned());
+    let set_error =
+        runbooks_plugin_transport::PluginError::new(ErrorKind::Internal, "az account set failed");
+    for (left, set_error, default_before, kept) in [
+        (moved(), None, Some(DEV), true),
+        (moved(), Some(set_error), Some(DEV), false),
+        (moved(), None, None, false),
+        (Left::NoProfile, None, Some(DEV), false),
+    ] {
+        let mut fixture = Fixture::new(World::two_tenants()?).await?;
+        sign_in(&mut fixture, &json!({})).await?;
+        let chosen = json!({"targets": {"tenant": CONTOSO, "subscription": DEV}});
+        fixture.app.result("select", chosen).await?;
+        {
+            let mut world = fixture.az.world();
+            world.login_error = Some(runbooks_plugin_transport::PluginError::new(
+                ErrorKind::AccessDenied,
+                "AADSTS50126: Error validating credentials.",
+            ));
+            world.failed_login_leaves = Some(left);
+            world.set_error = set_error;
+            world.default = default_before.map(str::to_owned);
+        }
+
+        let signed_in_to = json!({"level": "tenant", "id": FABRIKAM});
+        let response = fixture.app.call("signInTo", signed_in_to).await?;
+        assert_eq!(error_kind(&response), Some("accessDenied"), "{response}");
+        if kept {
+            assert_eq!(fixture.az.world().default.as_deref(), Some(DEV));
+            fixture.env().await?;
+        } else {
+            let env = fixture.app.call("env", json!({})).await?;
+            assert_eq!(error_kind(&env), Some("notSignedIn"), "{env}");
+        }
     }
     Ok(())
 }

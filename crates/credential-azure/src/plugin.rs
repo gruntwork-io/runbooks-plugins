@@ -570,6 +570,28 @@ async fn first_token<A: Az>(az: &A, dir: &AzDir) -> Result<Token, PluginError> {
         .ok_or_else(|| refused.into())
 }
 
+/// Whether az's default is `found` after a failed login, put back if the
+/// login moved it. Errors are logged: the login's is the one returned.
+async fn default_kept<A: Az>(az: &A, dir: &AzDir, found: Option<&SubscriptionId>) -> bool {
+    let now = match az.accounts(dir, Listing::Saved).await {
+        Ok(accounts) => accounts.in_use,
+        Err(error) => {
+            log(format_args!("az's default after a failed login: {error}"));
+            return false;
+        }
+    };
+    if now.as_ref() == found {
+        return true;
+    }
+    let Some(account) = found else {
+        return false;
+    };
+    az.set_subscription(dir, account)
+        .await
+        .map_err(|error| log(format_args!("putting az's default back: {error}")))
+        .is_ok()
+}
+
 /// Signs `principal` in to `dir` again, so its token file is read, or its
 /// token requested, afresh, and answers the new access token's expiry.
 async fn renew<A: Az>(
@@ -1108,7 +1130,9 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
         let found = az.accounts(&session.dir, Listing::Saved).await?.in_use;
         let stage = mem::replace(&mut session.stage, Stage::Choosing { tenant: None });
         if let Err(error) = login(az, how, &session.dir, Some(&tenant), &prompts).await {
-            session.stage = stage;
+            if default_kept(az, &session.dir, found.as_ref()).await {
+                session.stage = stage;
+            }
             return Err(error);
         }
         if let Some(account) = &found {
