@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use runbooks_plugin_protocol::credential::{
-    EnvValue, EnvValueKind, EnvValueToItem, Identity, IdentityKind,
+    EnvValue, EnvValueKind, EnvValueToItem, Identity, IdentityKind, IdentityWarningsItem,
 };
 use runbooks_plugin_transport::PluginError;
 use time::{Duration, OffsetDateTime};
@@ -55,6 +55,8 @@ pub(crate) struct Session {
     pub cloud: Option<Cloud>,
     /// Who signed in, in the tenant `az` signed in to.
     pub home: Principal,
+    /// Why `home`'s kind is uncertain, if it is.
+    pub home_warning: Option<String>,
     pub tenants: Vec<Tenant>,
     pub subscriptions: Vec<Subscription>,
     /// Each tenant the login holds, with the account that makes it a bare
@@ -90,20 +92,20 @@ pub(crate) struct Chosen {
 impl Session {
     pub(crate) fn identity(&self) -> Identity {
         let mut targets = HashMap::new();
-        let principal = match &self.stage {
+        let (principal, warning) = match &self.stage {
             Stage::Ready(chosen) => {
                 targets.insert(TENANT_LEVEL.to_owned(), Some(tenant_target(&chosen.tenant)));
                 targets.insert(
                     SUBSCRIPTION_LEVEL.to_owned(),
                     chosen.subscription.as_ref().map(subscription_target),
                 );
-                &chosen.principal
+                (&chosen.principal, None)
             }
             Stage::Choosing { tenant } => {
                 if let Some(tenant) = tenant.as_ref().and_then(|id| self.tenant(id)) {
                     targets.insert(TENANT_LEVEL.to_owned(), Some(tenant_target(tenant)));
                 }
-                &self.home
+                (&self.home, self.home_warning.as_ref())
             }
         };
         Identity {
@@ -116,7 +118,12 @@ impl Session {
             method: self.method.name().to_owned(),
             principal: principal.name.clone(),
             targets,
-            warnings: Vec::new(),
+            warnings: warning
+                .map(|message| IdentityWarningsItem {
+                    message: message.clone(),
+                })
+                .into_iter()
+                .collect(),
         }
     }
 

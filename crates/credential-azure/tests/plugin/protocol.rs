@@ -911,6 +911,37 @@ async fn reach_answers_what_it_has_by_its_deadline() -> TestResult {
     Ok(())
 }
 
+/// Read in a tenant they are a guest in, a person whose default tenant wants
+/// MFA is a user, with a warning that their kind there is unknown until a
+/// tenant is chosen. Read in their default tenant, they are as read there.
+#[tokio::test]
+async fn an_identity_read_in_another_tenant_says_so() -> TestResult {
+    let mut world = World::two_tenants()?;
+    world.home = tenant_id(FABRIKAM)?;
+    let mut fixture = Fixture::new(world).await?;
+    let identity = sign_in(&mut fixture, &json!({})).await?;
+    assert_eq!(at(&identity, "/kind"), "guest", "{identity}");
+    assert_eq!(at(&identity, "/warnings"), Value::Null, "{identity}");
+
+    let mut world = World::two_tenants()?;
+    world
+        .refusals
+        .insert(tenant_id(CONTOSO)?, Refusal::NeedsMfa);
+    let mut fixture = Fixture::new(world).await?;
+    let identity = sign_in(&mut fixture, &json!({})).await?;
+    assert_eq!(at(&identity, "/kind"), "user", "{identity}");
+    assert_eq!(
+        at(&identity, "/warnings"),
+        json!([{"message": "Who you are was read in Fabrikam: your default tenant wants multi-factor authentication, so whether you are a guest there is unknown."}])
+    );
+
+    let chosen = json!({"targets": {"tenant": FABRIKAM, "subscription": SHARED}});
+    let selected = fixture.app.result("select", chosen).await?;
+    assert_eq!(at(&selected, "/kind"), "guest", "{selected}");
+    assert_eq!(at(&selected, "/warnings"), Value::Null, "{selected}");
+    Ok(())
+}
+
 /// A sign-in whose default tenant wants MFA takes who it is from another
 /// tenant. With none to take it from, or a default tenant that wants a new
 /// sign-in, it fails as az does.
