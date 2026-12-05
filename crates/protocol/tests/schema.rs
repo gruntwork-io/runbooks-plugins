@@ -599,11 +599,13 @@ fn an_interaction_required_error_may_name_its_target() -> TestResult {
 #[test]
 fn a_reach_id_is_at_most_256_characters() -> TestResult {
     let def = "credential.schema.json#/$defs/reachParams";
-    let fits = json!({"level": "tenant", "ids": ["t", "é".repeat(256)]});
+    // Four bytes and two UTF-16 units each: the cap counts neither.
+    let astral = "\u{1F600}".repeat(256);
+    let fits = json!({"level": "tenant", "ids": ["t", astral]});
     round_trip::<credential::ReachParams>(def, &fits)?;
     let ids = serde_json::from_value::<credential::ReachParams>(fits)?.ids;
     let ids: Vec<&str> = ids.iter().map(ReachId::as_str).collect();
-    assert_eq!(ids, ["t", "é".repeat(256).as_str()]);
+    assert_eq!(ids, ["t", astral.as_str()]);
     let too_long = json!({"level": "tenant", "ids": ["t", "a".repeat(257)]});
     assert_refused::<credential::ReachParams>(def, &too_long)?;
     let refused = serde_json::from_value::<credential::ReachParams>(too_long)
