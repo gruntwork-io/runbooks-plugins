@@ -4,7 +4,7 @@ use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use runbooks_credential_azure::az::{Interactive, Refusal, Tenant};
+use runbooks_credential_azure::az::{Interactive, Refusal};
 use runbooks_credential_azure::{AzurePlugin, MAX_REACH_IDS, REACH_AT_ONCE};
 use runbooks_plugin_protocol::credential::{ConfigureResult, ErrorKind};
 use serde_json::{Value, json};
@@ -697,14 +697,16 @@ async fn a_null_subscription_is_a_tenant_level_choice_that_can_be_changed() -> T
 }
 
 /// A tenant the login lists but holds no account in can't be az's default
-/// until the person signs in to it.
+/// until the person signs in to it with signInTo.
 #[tokio::test]
 async fn a_tenant_missing_from_the_profile_needs_a_sign_in_to_it() -> TestResult {
-    let mut world = World::one_subscription()?;
-    world.listed.push(Tenant {
-        id: tenant_id(FABRIKAM)?,
-        name: Some("Fabrikam".to_owned()),
-    });
+    let mut world = World::two_tenants()?;
+    let fabrikam = tenant_id(FABRIKAM)?;
+    world.accounts.defaults.remove(&fabrikam);
+    world
+        .accounts
+        .subscriptions
+        .retain(|subscription| subscription.tenant_id != fabrikam);
     let mut fixture = Fixture::new(world).await?;
     sign_in(&mut fixture, &json!({})).await?;
     let response = fixture
@@ -726,6 +728,18 @@ async fn a_tenant_missing_from_the_profile_needs_a_sign_in_to_it() -> TestResult
         json!({"kind": "interactionRequired", "level": "tenant", "id": FABRIKAM})
     );
     assert_eq!(fixture.az.world().default, None);
+
+    let id = fixture
+        .app
+        .request("signInTo", json!({"level": "tenant", "id": FABRIKAM}))
+        .await?;
+    fixture.app.receive().await?;
+    let response = fixture.app.receive().await?;
+    assert_eq!(at(&response, "/id"), id);
+    assert_eq!(at(&response, "/result"), json!({}), "{response}");
+    let fabrikam = json!({"targets": {"tenant": FABRIKAM, "subscription": null}});
+    fixture.app.result("select", fabrikam).await?;
+    assert_eq!(fixture.az.world().default.as_deref(), Some(FABRIKAM));
     Ok(())
 }
 
@@ -782,6 +796,81 @@ async fn reach_asks_for_a_bounded_number_of_tokens_at_once() -> TestResult {
         .collect();
     reach(&mut fixture, json!(ids)).await?;
     assert_eq!(fixture.az.world().most_tokens_running, REACH_AT_ONCE);
+    Ok(())
+}
+
+/// signInTo signs in to the tenant through the sign-in's own prompts, and
+/// keeps the chosen account az's default, whether or not it succeeds.
+#[tokio::test]
+async fn sign_in_to_signs_in_to_a_tenant_and_keeps_the_choice() -> TestResult {
+    for fails in [false, true] {
+        let mut world = World::two_tenants()?;
+        world
+            .refusals
+            .insert(tenant_id(FABRIKAM)?, Refusal::NeedsMfa);
+        let mut fixture = Fixture::new(world).await?;
+        sign_in(&mut fixture, &json!({})).await?;
+        let chosen = json!({"targets": {"tenant": CONTOSO, "subscription": DEV}});
+        fixture.app.result("select", chosen).await?;
+        if fails {
+            fixture.az.world().login_error = Some(runbooks_plugin_transport::PluginError::new(
+                ErrorKind::AccessDenied,
+                "AADSTS50126: Error validating credentials.",
+            ));
+        }
+
+        let id = fixture
+            .app
+            .request("signInTo", json!({"level": "tenant", "id": FABRIKAM}))
+            .await?;
+        if !fails {
+            let prompt = fixture.app.receive().await?;
+            assert_eq!(at(&prompt, "/method"), "signIn.prompt", "{prompt}");
+            assert_eq!(
+                at(&prompt, "/params"),
+                json!({"request": id, "kind": "openUrl", "url": DEVICE_URL, "code": DEVICE_CODE})
+            );
+        }
+        let response = fixture.app.receive().await?;
+        assert_eq!(at(&response, "/id"), id);
+        assert_eq!(fixture.az.world().default.as_deref(), Some(DEV));
+        let status = at(
+            &reach(&mut fixture, json!([FABRIKAM])).await?,
+            "/targets/0/status",
+        );
+        if fails {
+            assert_eq!(error_kind(&response), Some("accessDenied"), "{response}");
+            assert_eq!(status, "needsMfa");
+        } else {
+            assert_eq!(at(&response, "/result"), json!({}), "{response}");
+            assert_eq!(status, "reachable");
+        }
+        let calls = fixture.az.world().calls.clone();
+        assert!(
+            calls.iter().any(|call| matches!(
+                call,
+                Call::Login { how: Interactive::DeviceCode, tenant: Some(t), .. } if t == FABRIKAM
+            )),
+            "{calls:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sign_in_to_refuses_what_it_cannot_sign_in_to() -> TestResult {
+    let mut fixture = Fixture::new(World::two_tenants()?).await?;
+    let fabrikam = json!({"level": "tenant", "id": FABRIKAM});
+    let response = fixture.app.call("signInTo", fabrikam).await?;
+    assert_eq!(error_kind(&response), Some("notSignedIn"), "{response}");
+    sign_in(&mut fixture, &json!({})).await?;
+    for params in [
+        json!({"level": "subscription", "id": SHARED}),
+        json!({"level": "tenant", "id": "fabrikam.onmicrosoft.com"}),
+    ] {
+        let response = fixture.app.call("signInTo", params.clone()).await?;
+        assert_eq!(error_kind(&response), Some("invalidParams"), "{params}");
+    }
     Ok(())
 }
 

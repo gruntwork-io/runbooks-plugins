@@ -19,7 +19,8 @@ use std::sync::OnceLock;
 use runbooks_plugin_protocol::credential::{
     ConfigureParams, ConfigureResult, DetectParams, DetectResult, EnvResult, ErrorKind,
     ReachParams, ReachResult, ReachStatus, ReachTarget, SelectParams, SelectResult, SignInParams,
-    SignInResult, SignOutResult, Source, TargetsParams, TargetsResult,
+    SignInResult, SignInToParams, SignInToResult, SignOutResult, Source, TargetsParams,
+    TargetsResult,
 };
 use runbooks_plugin_transport::{CredentialPlugin, PluginError, Prompts};
 use serde_json::Map;
@@ -651,6 +652,7 @@ async fn commit<A: Az>(
     Ok(Chosen {
         tenant,
         subscription,
+        account: account.cloned(),
         principal,
     })
 }
@@ -964,6 +966,50 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
             .collect();
         drop(held);
         Ok(ReachResult { targets })
+    }
+
+    async fn sign_in_to(
+        &self,
+        params: SignInToParams,
+        prompts: Prompts,
+    ) -> Result<SignInToResult, PluginError> {
+        let configured = self.configured()?;
+        let tenant = TenantRef::Id(params::sign_in_to_tenant(&params)?);
+        let mut held = self.session.lock().await;
+        let session = held.as_mut().ok_or_else(not_signed_in)?;
+        let how = match session.method {
+            SignInMethod::Cli => Interactive::Browser,
+            SignInMethod::DeviceCode => Interactive::DeviceCode,
+            SignInMethod::ServicePrincipal => {
+                return Err(PluginError::new(
+                    ErrorKind::InvalidParams,
+                    "signInTo: a service principal signs in to its own tenant, with no person to sign in again",
+                ));
+            }
+        };
+        let az = &configured.az;
+        let signed_in = login(az, how, &session.dir, Some(&tenant), &prompts).await;
+        let restored = match &session.stage {
+            Stage::Ready(Chosen {
+                account: Some(account),
+                ..
+            }) => az.set_subscription(&session.dir, account).await,
+            Stage::Ready(_) | Stage::Choosing { .. } => Ok(()),
+        };
+        signed_in?;
+        restored?;
+        let accounts = az.accounts(&session.dir, Listing::Saved).await?;
+        let listed = az.tenants(&session.dir).await.unwrap_or_else(|error| {
+            log(format_args!(
+                "keeping the tenant list from before signInTo: {error}"
+            ));
+            session.tenants.clone()
+        });
+        session.tenants = choose::visible_tenants(listed, &accounts, &session.home.tenant_id);
+        session.subscriptions = accounts.subscriptions;
+        session.defaults = accounts.defaults;
+        drop(held);
+        Ok(SignInToResult(Map::new()))
     }
 
     async fn sign_out(&self) -> Result<SignOutResult, PluginError> {

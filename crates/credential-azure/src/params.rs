@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use runbooks_plugin_protocol::credential::{
-    ErrorKind, Pins as WirePins, ReachParams, Requirement, RequirementRolesItem,
+    ErrorKind, Pins as WirePins, ReachParams, Requirement, RequirementRolesItem, SignInToParams,
 };
 use runbooks_plugin_transport::{PluginError, shown_name};
 
@@ -265,28 +265,60 @@ pub const MAX_REACH_IDS: usize = 100;
 /// `invalidParams` for a level other than the tenant level, more than
 /// [`MAX_REACH_IDS`] ids, or an id that is not a GUID.
 pub(crate) fn reach_ids(params: &ReachParams) -> Result<Vec<TenantId>, PluginError> {
-    let invalid =
-        |problem: String| PluginError::new(ErrorKind::InvalidParams, format!("reach: {problem}"));
-    if params.level != TENANT_LEVEL {
-        return Err(invalid(format!(
-            "level {} does not offer reach: only {TENANT_LEVEL} does",
-            shown_name(&params.level)
-        )));
-    }
+    const CALL: &str = "reach";
+    reach_level(CALL, &params.level)?;
     if params.ids.len() > MAX_REACH_IDS {
-        return Err(invalid(format!(
-            "ids holds {} ids, more than {MAX_REACH_IDS}",
-            params.ids.len()
-        )));
+        return Err(invalid(
+            CALL,
+            &format!(
+                "ids holds {} ids, more than {MAX_REACH_IDS}",
+                params.ids.len()
+            ),
+        ));
     }
     params
         .ids
         .iter()
-        .map(|id| {
-            TenantId::parse(id)
-                .ok_or_else(|| invalid(format!("ids holds {}, not a tenant id", shown_name(id))))
-        })
+        .map(|id| reach_tenant(CALL, "ids holds", id))
         .collect()
+}
+
+/// The tenant a `signInTo` signs in to.
+///
+/// # Errors
+///
+/// `invalidParams` for a level other than the tenant level, or an id that
+/// is not a GUID.
+pub(crate) fn sign_in_to_tenant(params: &SignInToParams) -> Result<TenantId, PluginError> {
+    const CALL: &str = "signInTo";
+    reach_level(CALL, &params.level)?;
+    reach_tenant(CALL, "id is", &params.id)
+}
+
+fn reach_level(call: &str, level: &str) -> Result<(), PluginError> {
+    if level == TENANT_LEVEL {
+        return Ok(());
+    }
+    Err(invalid(
+        call,
+        &format!(
+            "level {} does not offer reach: only {TENANT_LEVEL} does",
+            shown_name(level)
+        ),
+    ))
+}
+
+fn reach_tenant(call: &str, holds: &str, id: &str) -> Result<TenantId, PluginError> {
+    TenantId::parse(id).ok_or_else(|| {
+        invalid(
+            call,
+            &format!("{holds} {}, not a tenant id", shown_name(id)),
+        )
+    })
+}
+
+fn invalid(call: &str, problem: &str) -> PluginError {
+    PluginError::new(ErrorKind::InvalidParams, format!("{call}: {problem}"))
 }
 
 /// # Errors

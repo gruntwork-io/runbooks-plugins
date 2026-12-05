@@ -105,6 +105,31 @@ fn sensitive(env: &Value, name: &str) -> Option<bool> {
 }
 
 #[tokio::test]
+async fn a_service_principal_refuses_sign_in_to() -> TestResult {
+    let mut fixture = Fixture::new(World::service_principal()?, &[]).await?;
+    let typed = fields(&[
+        ("clientId", CLIENT),
+        ("tenantId", CONTOSO),
+        ("clientSecret", SECRET),
+    ]);
+    fixture
+        .app
+        .result(
+            "signIn",
+            sign_in_params("service_principal", &typed, &json!({})),
+        )
+        .await?;
+    let logins = fixture.az.world().calls.len();
+    let response = fixture
+        .app
+        .call("signInTo", json!({"level": "tenant", "id": FABRIKAM}))
+        .await?;
+    assert_eq!(error_kind(&response), Some("invalidParams"), "{response}");
+    assert_eq!(fixture.az.world().calls.len(), logins);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_typed_secret_reaches_az_and_env_and_no_other_line() -> TestResult {
     let mut fixture = Fixture::new(World::service_principal()?, &[]).await?;
     let typed = fields(&[

@@ -218,7 +218,9 @@ impl FakeAz {
     }
 
     /// Records the login, sends the device code, and signs `dir` in unless
-    /// the world says the login fails.
+    /// the world says the login fails. A login to a tenant clears its refusal
+    /// and makes its default account az's, adding a tenant-level account
+    /// where it has none.
     fn log_in(
         &self,
         dir: &AzDir,
@@ -243,6 +245,19 @@ impl FakeAz {
         }
         if let Some(error) = error {
             return Err(error);
+        }
+        if let Some(TenantRef::Id(tenant)) = tenant {
+            let tenant_level = subscription_id(tenant.as_str())
+                .map_err(|e| PluginError::new(ErrorKind::Internal, e.to_string()))?;
+            let mut world = self.world();
+            world.refusals.remove(tenant);
+            let account = world
+                .accounts
+                .defaults
+                .entry(tenant.clone())
+                .or_insert(tenant_level)
+                .to_string();
+            world.default = Some(account);
         }
         fs::write(dir.config.join("azureProfile.json"), "{}")
             .map_err(|e| PluginError::new(ErrorKind::Internal, e.to_string()))
