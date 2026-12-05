@@ -98,6 +98,15 @@ async fn configure_offers_the_gcloud_method_and_named_sources() -> TestResult {
             ],
         })
     );
+
+    // Each configure reads gcloud's configurations again.
+    let configurations = std::path::Path::new(&root).join("configurations");
+    std::fs::write(configurations.join("config_later"), "[core]\n")?;
+    let offered = app.configure(&dir.path().join("state")).await?;
+    assert_eq!(
+        at(&offered, "/methods/2/fields/0/choices/3"),
+        json!({"value": "later", "label": "later"})
+    );
     Ok(())
 }
 
@@ -134,17 +143,28 @@ async fn the_first_configuration_choice_is_what_an_untouched_field_uses() -> Tes
     Ok(())
 }
 
-/// With no gcloud directory, the field offers only no configuration.
+/// With no gcloud directory, a missing one or an empty one, the field
+/// offers only no configuration.
 #[tokio::test]
-async fn with_no_gcloud_directory_the_field_offers_only_no_configuration() -> TestResult {
+async fn without_configurations_the_field_offers_only_no_configuration() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let mut app = App::start(&[("CLOUDSDK_CONFIG", " ")], &google())?;
-    let offered = app.configure(&dir.path().join("state")).await?;
-    assert_eq!(
-        at(&offered, "/methods/2/fields/0/choices"),
-        json!([{"value": "", "label": "No configuration"}])
-    );
+    let empty = dir.path().join("empty");
+    std::fs::create_dir_all(&empty)?;
+    let missing = dir.path().join("missing");
+    for root in [" ", path_str(&missing)?, path_str(&empty)?] {
+        let mut app = App::start(&[("CLOUDSDK_CONFIG", root)], &google())?;
+        let offered = app.configure(&dir.path().join("state")).await?;
+        assert_eq!(
+            at(&offered, "/methods/2/fields/0/choices"),
+            json!([{"value": "", "label": "No configuration"}]),
+            "{root:?}"
+        );
+    }
     Ok(())
+}
+
+fn path_str(path: &std::path::Path) -> TestResult<&str> {
+    Ok(path.to_str().ok_or("not UTF-8")?)
 }
 
 /// The protocol allows 1000 choices. With more configurations, the field
