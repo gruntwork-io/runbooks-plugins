@@ -96,6 +96,65 @@ fn is_network_naming(answer: &Value, names: &[&str]) -> bool {
             .is_some_and(|message| names.iter().all(|name| message.contains(name)))
 }
 
+/// A loopback server that answers as the EC2 instance metadata service and
+/// as a container credentials endpoint at `/container`, and each request it
+/// got as "<method> <path>", with its Authorization header if any.
+fn credential_endpoints() -> std::io::Result<(String, Arc<Mutex<Vec<String>>>)> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&got);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let _answered: std::io::Result<()> =
+                stream.and_then(|stream| give_keys(&stream, &seen));
+        }
+    });
+    Ok((url, got))
+}
+
+fn give_keys(mut stream: &TcpStream, seen: &Mutex<Vec<String>>) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream);
+    let mut request = String::new();
+    reader.read_line(&mut request)?;
+    let mut asked = request.split(' ').take(2).collect::<Vec<_>>().join(" ");
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        let Some((name, value)) = line.trim_end().split_once(": ") else {
+            break;
+        };
+        if name.eq_ignore_ascii_case("authorization") {
+            asked = format!("{asked} {value}");
+        }
+    }
+    let keys = |id: &str| {
+        json!({"Code": "Success", "Type": "AWS-HMAC", "AccessKeyId": id, "SecretAccessKey": SECRET,
+            "Token": TOKEN, "Expiration": "2099-01-01T00:00:00Z"})
+        .to_string()
+    };
+    let (headers, body) = match asked.as_str() {
+        "PUT /latest/api/token" => (
+            "x-aws-ec2-metadata-token-ttl-seconds: 21600\r\n",
+            "imds-session".to_owned(),
+        ),
+        "GET /latest/meta-data/iam/security-credentials/" => ("", "instance-role".to_owned()),
+        "GET /latest/meta-data/iam/security-credentials/instance-role" => {
+            ("", keys("test-instance-key-id"))
+        }
+        "GET /container container-auth" => ("", keys("test-container-key-id")),
+        _ => ("", String::new()),
+    };
+    seen.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(asked);
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
 /// The binary that ships, with `vars` its whole environment.
 fn plugin(vars: &[(&str, &str)]) -> std::io::Result<Child> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_runbooks-credential-aws"));
@@ -245,6 +304,60 @@ fn the_binary_answers_over_stdio_and_reports_an_unreachable_aws_as_network() -> 
         let _unwatched = exited.send(child.wait());
     });
     assert!(status.recv_timeout(WAIT)??.success());
+    Ok(())
+}
+
+/// A role's source keys come from the instance metadata service or the
+/// container endpoint the environment names, straight from the plugin, and
+/// only the role's call goes through the proxy.
+#[test]
+fn a_role_takes_its_keys_from_the_instance_or_container_endpoint_past_the_proxy() -> TestResult {
+    let (proxy, asked) = refusing_proxy()?;
+    let (endpoints, got) = credential_endpoints()?;
+    let files = tempfile::tempdir()?;
+    let config = files.path().join("config");
+    std::fs::write(
+        &config,
+        "[profile instance]\nrole_arn = arn:aws:iam::111122223333:role/instance-deploy\ncredential_source = Ec2InstanceMetadata\n\n\
+         [profile container]\nrole_arn = arn:aws:iam::111122223333:role/container-deploy\ncredential_source = EcsContainer\n",
+    )?;
+    let container = format!("{endpoints}/container");
+    let mut child = plugin(&[
+        ("AWS_CONFIG_FILE", config.to_str().ok_or("a UTF-8 path")?),
+        ("AWS_EC2_METADATA_SERVICE_ENDPOINT", &endpoints),
+        ("AWS_CONTAINER_CREDENTIALS_FULL_URI", &container),
+        ("AWS_CONTAINER_AUTHORIZATION_TOKEN", "container-auth"),
+    ])?;
+    let mut call = speak(&mut child)?;
+    let configured = call(
+        1,
+        "configure",
+        json!({"protocolVersion": "1", "caller": "runbooks/0.31.0", "stateDir": "/unused",
+            "callTimeoutsMillis": runbooks_limits(), "proxy": proxy}),
+    )?;
+    assert_eq!(at(&configured, "/result/cloud"), "aws", "{configured}");
+
+    for (id, profile) in [(2, "instance"), (3, "container")] {
+        let signed_in = call(
+            id,
+            "signIn",
+            json!({"method": "profile", "fields": {"profile": profile}, "pins": {}, "requirements": []}),
+        )?;
+        assert!(
+            is_network_naming(&signed_in, &["STS", &format!("{profile}-deploy")]),
+            "{signed_in}"
+        );
+    }
+    assert_eq!(
+        *got.lock().unwrap_or_else(PoisonError::into_inner),
+        [
+            "PUT /latest/api/token",
+            "GET /latest/meta-data/iam/security-credentials/",
+            "GET /latest/meta-data/iam/security-credentials/instance-role",
+            "GET /container container-auth",
+        ]
+    );
+    assert_eq!(tunnels(&asked), ["sts.us-east-1.amazonaws.com:443"]);
     Ok(())
 }
 

@@ -197,6 +197,33 @@ pub trait Aws: Send + Sync + 'static {
         target: &Region,
         region: &Region,
     ) -> impl Future<Output = Result<bool, AwsError>> + Send;
+
+    /// The keys `source` gives the instance or container the plugin runs on.
+    fn source_credentials(
+        &self,
+        source: CredentialSource,
+    ) -> impl Future<Output = Result<AwsCredentials, AwsError>> + Send;
+}
+
+/// A profile's `credential_source` that AWS answers, as the AWS CLI names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CredentialSource {
+    /// The EC2 instance metadata service: the instance's role.
+    Ec2InstanceMetadata,
+    /// The container credentials endpoint: an ECS task's or EKS pod's role.
+    EcsContainer,
+}
+
+impl CredentialSource {
+    /// The source `credential_source` names, if AWS answers it.
+    #[must_use]
+    pub fn parse(setting: &str) -> Option<Self> {
+        match setting {
+            "Ec2InstanceMetadata" => Some(Self::Ec2InstanceMetadata),
+            "EcsContainer" => Some(Self::EcsContainer),
+            _ => None,
+        }
+    }
 }
 
 /// How the plugin reaches AWS, as `configure` says.
@@ -245,6 +272,19 @@ pub enum Service {
     Sso,
     /// AWS Account Management: which regions an account has enabled.
     Account,
+    /// The EC2 instance metadata service.
+    Ec2InstanceMetadata,
+    /// The container credentials endpoint.
+    EcsContainer,
+}
+
+impl From<CredentialSource> for Service {
+    fn from(source: CredentialSource) -> Self {
+        match source {
+            CredentialSource::Ec2InstanceMetadata => Self::Ec2InstanceMetadata,
+            CredentialSource::EcsContainer => Self::EcsContainer,
+        }
+    }
 }
 
 impl fmt::Display for Service {
@@ -255,6 +295,8 @@ impl fmt::Display for Service {
             Self::SsoOidc => "SSO OIDC",
             Self::Sso => "SSO",
             Self::Account => "Account",
+            Self::Ec2InstanceMetadata => "EC2 instance metadata",
+            Self::EcsContainer => "container credentials",
         })
     }
 }

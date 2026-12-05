@@ -5,10 +5,15 @@ use std::fmt;
 use std::io;
 use std::time::{Duration, SystemTime};
 
+use aws_config::ecs::EcsCredentialsProvider;
+use aws_config::imds::credentials::ImdsCredentialsProvider;
+use aws_config::provider_config::ProviderConfig;
 use aws_sdk_account::types::RegionOptStatus;
 use aws_sdk_ssooidc::operation::create_token::CreateTokenError;
 use aws_sdk_sts::config::timeout::TimeoutConfig;
-use aws_sdk_sts::config::{BehaviorVersion, Credentials, Region as SdkRegion};
+use aws_sdk_sts::config::{
+    BehaviorVersion, Credentials, ProvideCredentials, Region as SdkRegion, SharedHttpClient,
+};
 use aws_sdk_sts::error::{ProvideErrorMetadata, SdkError};
 use aws_smithy_http_client::proxy::ProxyConfig;
 use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
@@ -22,8 +27,8 @@ use time::OffsetDateTime;
 
 use super::{
     AssumeRole, AssumeRoleWithWebIdentity, Aws, AwsCredentials, AwsError, AwsErrorKind,
-    CallerIdentity, DeviceAuthorization, Network, NetworkError, Service, SsoAccount, SsoToken,
-    TokenPoll,
+    CallerIdentity, CredentialSource, DeviceAuthorization, Network, NetworkError, Service,
+    SsoAccount, SsoToken, TokenPoll,
 };
 use crate::identity::AccountId;
 use crate::region::Region;
@@ -67,6 +72,9 @@ pub struct SdkAws {
     /// What every client is built from: the HTTPS client, the timeouts and
     /// the SDK's behaviour version.
     shared: SdkConfig,
+    /// The client for the instance's or container's own credential
+    /// endpoint, which no proxy can reach.
+    local: SharedHttpClient,
 }
 
 impl fmt::Debug for SdkAws {
@@ -99,25 +107,14 @@ impl SdkAws {
             Some(url) => ProxyConfig::all(url.as_str()).map_err(|_invalid| NetworkError::Proxy)?,
             None => ProxyConfig::disabled(),
         };
-        // As the SDK builds its default client, with this trust and proxy.
-        let http = Builder::new().build_with_connector_fn(move |settings, components| {
-            let mut connector = ConnectorBuilder::default()
-                .tls_provider(tls::Provider::Rustls(CryptoMode::AwsLc))
-                .tls_context(tls_context.clone())
-                .proxy_config(proxy.clone());
-            connector.set_connector_settings(settings.cloned());
-            if let Some(components) = components {
-                connector.set_sleep_impl(components.sleep_impl());
-            }
-            connector.build()
-        });
         Ok(Self {
             endpoint: None,
             max_pages: MAX_PAGES,
+            local: http_client(tls_context.clone(), ProxyConfig::disabled()),
             shared: SdkConfig::builder()
                 .behavior_version(BehaviorVersion::latest())
                 .timeout_config(timeouts())
-                .http_client(http)
+                .http_client(http_client(tls_context, proxy))
                 .build(),
         })
     }
@@ -148,6 +145,22 @@ impl SdkAws {
 
 /// Checks `pem` as the HTTPS client reads it, since a PEM block that does
 /// not parse, or a certificate rustls refuses, would panic there.
+/// An HTTPS client built as the SDK builds its default one, with this trust
+/// and proxy.
+fn http_client(tls_context: TlsContext, proxy: ProxyConfig) -> SharedHttpClient {
+    Builder::new().build_with_connector_fn(move |settings, components| {
+        let mut connector = ConnectorBuilder::default()
+            .tls_provider(tls::Provider::Rustls(CryptoMode::AwsLc))
+            .tls_context(tls_context.clone())
+            .proxy_config(proxy.clone());
+        connector.set_connector_settings(settings.cloned());
+        if let Some(components) = components {
+            connector.set_sleep_impl(components.sleep_impl());
+        }
+        connector.build()
+    })
+}
+
 fn check_bundle(pem: &[u8]) -> Result<(), NetworkError> {
     let certificates = CertificateDer::pem_slice_iter(pem)
         .collect::<Result<Vec<_>, _>>()
@@ -486,6 +499,41 @@ impl Aws for SdkAws {
             status,
             RegionOptStatus::Enabled | RegionOptStatus::EnabledByDefault
         ))
+    }
+
+    /// From the endpoint and token the process environment names. A failure
+    /// is `Network`: aws-config's error type isn't reachable here to tell
+    /// its kinds apart.
+    async fn source_credentials(
+        &self,
+        source: CredentialSource,
+    ) -> Result<AwsCredentials, AwsError> {
+        let config = ProviderConfig::without_region().with_http_client(self.local.clone());
+        let answer = match source {
+            CredentialSource::Ec2InstanceMetadata => {
+                ImdsCredentialsProvider::builder()
+                    .configure(&config)
+                    .build()
+                    .provide_credentials()
+                    .await
+            }
+            CredentialSource::EcsContainer => {
+                EcsCredentialsProvider::builder()
+                    .configure(&config)
+                    .build()
+                    .provide_credentials()
+                    .await
+            }
+        };
+        let keys = answer.map_err(|error| {
+            AwsError::new(Service::from(source), AwsErrorKind::Network, chain(&error))
+        })?;
+        Ok(AwsCredentials {
+            access_key_id: keys.access_key_id().to_owned(),
+            secret_access_key: Secret::new(keys.secret_access_key()),
+            session_token: keys.session_token().map(Secret::new),
+            expires_at: keys.expiry().map(OffsetDateTime::from),
+        })
     }
 }
 

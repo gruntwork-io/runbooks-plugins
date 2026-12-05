@@ -390,6 +390,63 @@ aws_secret_access_key = test-secret-access-key-value
     Ok(())
 }
 
+/// As the AWS CLI does, a role takes its source keys from the EC2 instance
+/// or ECS container it runs on. One that can't be reached says which profile
+/// needed it.
+#[tokio::test]
+async fn a_role_takes_its_source_keys_from_the_instance_or_container() -> TestResult {
+    let config = "
+[profile instance]
+role_arn = arn:aws-us-gov:iam::123456789012:role/deploy
+credential_source = Ec2InstanceMetadata
+
+[profile container]
+role_arn = arn:aws-us-gov:iam::123456789012:role/ops
+credential_source = EcsContainer
+";
+    let (_home, env) = home(config, "", &[])?;
+    let aws = FakeAws::default()
+        .source(
+            CredentialSource::Ec2InstanceMetadata,
+            Ok(assumed("ASIAINSTANCE", IN_AN_HOUR)),
+        )
+        .source(
+            CredentialSource::EcsContainer,
+            Ok(assumed("ASIACONTAINER", IN_AN_HOUR)),
+        )
+        .assumes(DEPLOY_ROLE, vec![Ok(assumed("ASIADEPLOY", IN_AN_HOUR))])
+        .assumes(OPS_ROLE, vec![Ok(assumed("ASIAOPS", IN_AN_HOUR))])
+        .caller("ASIADEPLOY", ACCOUNT, DEPLOY_ARN)?
+        .caller("ASIAOPS", ACCOUNT, ROLE_ARN)?;
+    let mut app = App::start(aws.clone(), env.clone()).await?;
+    for profile in ["instance", "container"] {
+        app.ok("signIn", profile_sign_in(profile, &[])?, "signInResult")
+            .await?;
+    }
+    let signers: Vec<String> = aws
+        .sso_log()
+        .iter()
+        .filter_map(|entry| Some(entry.split(" with ").nth(1)?.split(' ').next()?.to_owned()))
+        .collect();
+    assert_eq!(signers, ["ASIAINSTANCE", "ASIACONTAINER"]);
+
+    let unreachable = AwsError::new(
+        Service::EcsContainer,
+        AwsErrorKind::Network,
+        "no container credentials endpoint",
+    );
+    let aws = FakeAws::default().source(CredentialSource::EcsContainer, Err(unreachable));
+    let mut app = App::start(aws, env).await?;
+    let error = app
+        .fails("signIn", profile_sign_in("container", &[])?, "network")
+        .await?;
+    assert!(
+        message(&error)?.contains("profile \"container\""),
+        "{error}"
+    );
+    Ok(())
+}
+
 /// A renewal reads the token written since.
 #[tokio::test]
 async fn a_web_identity_profile_reads_its_token_file_at_each_sign_in() -> TestResult {
@@ -650,9 +707,9 @@ source_profile = loop-a
 [profile half]
 aws_access_key_id = AKIAHALF
 
-[profile imds]
+[profile unknown-source]
 role_arn = arn:aws:iam::123456789012:role/deploy
-credential_source = Ec2InstanceMetadata
+credential_source = Ec2Metadata
 
 [profile sourceless]
 role_arn = arn:aws:iam::123456789012:role/deploy
@@ -683,8 +740,8 @@ region = eu-west-1
         ("loop-a", "comes back to itself"),
         ("half", "has aws_access_key_id but no aws_secret_access_key"),
         (
-            "imds",
-            "credential_source \"Ec2InstanceMetadata\", which this block cannot reach",
+            "unknown-source",
+            "credential_source \"Ec2Metadata\", which the AWS CLI does not know: use Environment, Ec2InstanceMetadata or EcsContainer",
         ),
         (
             "sourceless",

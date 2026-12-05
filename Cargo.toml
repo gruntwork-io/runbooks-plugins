@@ -11,9 +11,10 @@ license = "MPL-2.0"
 publish = false
 
 [workspace.dependencies]
-# Only the shared config and credentials file parser: the plugin reads the
-# files itself and makes every AWS call through its own boundary.
-aws-config = { version = "1.13.3", default-features = false }
+# The shared config and credentials file parser, and the instance metadata
+# and container credential providers. rt-tokio gives the container provider
+# its DNS resolver.
+aws-config = { version = "1.13.3", default-features = false, features = ["rt-tokio"] }
 # The profile file set aws-config's parser takes. aws-config's own alias for
 # it is deprecated in favour of this crate's type.
 aws-runtime = "1.10.4"

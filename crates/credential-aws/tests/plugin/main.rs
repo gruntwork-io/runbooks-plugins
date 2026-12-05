@@ -19,8 +19,8 @@ use std::time::Duration;
 use jsonschema::{Draft, Registry, Validator};
 use runbooks_credential_aws::{
     AccountId, AssumeRole, AssumeRoleWithWebIdentity, Aws, AwsCredentials, AwsError, AwsErrorKind,
-    AwsPlugin, CallerIdentity, Clock, Connect, DeviceAuthorization, Environment, Network, Region,
-    SdkAws, Secret, Service, SsoAccount, SsoToken, TokenPoll,
+    AwsPlugin, CallerIdentity, Clock, Connect, CredentialSource, DeviceAuthorization, Environment,
+    Network, Region, SdkAws, Secret, Service, SsoAccount, SsoToken, TokenPoll,
 };
 use runbooks_plugin_protocol::PROTOCOL_VERSION;
 use runbooks_plugin_protocol::credential::{DetectParams, ErrorKind};
@@ -131,6 +131,8 @@ struct FakeAws {
     region_checks: Arc<Mutex<Vec<String>>>,
     /// The network of the last `configure` the real client accepted.
     network: Arc<Mutex<Option<Network>>>,
+    /// What each credential source answers. Unreachable when not named.
+    sources: HashMap<CredentialSource, KeysAnswer>,
 }
 
 /// Reaches `aws` once the real client has accepted the network, which it
@@ -213,6 +215,11 @@ impl FakeAws {
     /// `AssumeRole` for `role_arn` answers these, in order.
     fn assumes(self, role_arn: &str, keys: Vec<KeysAnswer>) -> Self {
         lock(&self.assumed).insert(role_arn.to_owned(), keys.into());
+        self
+    }
+
+    fn source(mut self, source: CredentialSource, answer: KeysAnswer) -> Self {
+        self.sources.insert(source, answer);
         self
     }
 
@@ -499,6 +506,19 @@ impl Aws for FakeAws {
                 .cloned()
                 .unwrap_or(Ok(true)),
         )
+    }
+
+    fn source_credentials(
+        &self,
+        source: CredentialSource,
+    ) -> impl Future<Output = Result<AwsCredentials, AwsError>> + Send {
+        future::ready(self.sources.get(&source).cloned().unwrap_or_else(|| {
+            Err(AwsError::new(
+                Service::from(source),
+                AwsErrorKind::Network,
+                "unreachable",
+            ))
+        }))
     }
 }
 
