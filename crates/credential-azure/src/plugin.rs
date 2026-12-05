@@ -722,12 +722,14 @@ fn cut(text: &str) -> String {
 }
 
 /// What `reach` says of the tenant asked as `id`, from its token request's
-/// answer, or from none `within`.
+/// answer, or from none `within`. A service principal can't `signInTo`, so
+/// any refusal is `noAccess`.
 fn reach_target(
     id: &str,
     name: Option<String>,
     answer: Option<Result<Token, TokenError>>,
     within: Duration,
+    method: SignInMethod,
 ) -> ReachTarget {
     let (status, message) = match answer {
         None => (
@@ -736,11 +738,13 @@ fn reach_target(
         ),
         Some(Ok(_)) => (ReachStatus::Reachable, None),
         Some(Err(failed)) => {
-            let status = match failed.refusal {
-                Some(Refusal::NeedsMfa) => ReachStatus::NeedsMfa,
-                Some(Refusal::NeedsSignIn) => ReachStatus::NeedsSignIn,
-                Some(Refusal::NoAccess) => ReachStatus::NoAccess,
-                None => ReachStatus::Unknown,
+            let status = match (failed.refusal, method) {
+                (Some(Refusal::NoAccess), _) | (Some(_), SignInMethod::ServicePrincipal) => {
+                    ReachStatus::NoAccess
+                }
+                (Some(Refusal::NeedsMfa), _) => ReachStatus::NeedsMfa,
+                (Some(Refusal::NeedsSignIn), _) => ReachStatus::NeedsSignIn,
+                (None, _) => ReachStatus::Unknown,
             };
             (status, Some(cut(failed.error.message())))
         }
@@ -1130,7 +1134,13 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
                     .tenant(tenant)
                     .and_then(Tenant::name)
                     .map(ToString::to_string);
-                reach_target(id.as_str(), name, answers.next().flatten(), within)
+                reach_target(
+                    id.as_str(),
+                    name,
+                    answers.next().flatten(),
+                    within,
+                    session.method,
+                )
             })
             .collect();
         drop(held);
