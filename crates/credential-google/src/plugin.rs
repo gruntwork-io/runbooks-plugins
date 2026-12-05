@@ -699,16 +699,23 @@ async fn save_choice(
     choice: &RegionChoice,
     owner_only: &OwnerOnly,
 ) -> Result<(), PluginError> {
-    let saved = match choice.text() {
-        None => files::remove(state_dir, REGION_FILE).await,
-        Some(text) => files::write_private(state_dir, REGION_FILE, text.as_bytes(), owner_only)
-            .await
-            .map(|_path| ()),
+    let path = state_dir.join(REGION_FILE);
+    let (saved, failed) = match choice.text() {
+        None => (files::remove(state_dir, REGION_FILE).await, "deleted"),
+        Some(text) => (
+            files::write_private(state_dir, REGION_FILE, text.as_bytes(), owner_only)
+                .await
+                .map(|_path| ()),
+            "saved",
+        ),
     };
     saved.map_err(|error| {
         PluginError::new(
             ErrorKind::Internal,
-            format!("The region choice could not be saved under stateDir: {error}"),
+            format!(
+                "The region choice {} could not be {failed}: {error}",
+                path.display()
+            ),
         )
     })
 }
@@ -1044,19 +1051,22 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
                 .as_ref()
                 .map(|configured| configured.state_dir.clone())
         };
-        if let Some(state_dir) = state_dir {
-            files::remove(&state_dir, CREDENTIALS_FILE)
-                .await
-                .map_err(|error| {
-                    PluginError::new(
-                        ErrorKind::Internal,
-                        format!(
-                            "The credentials file under stateDir could not be deleted: {error}"
-                        ),
-                    )
-                })?;
-            save_choice(&state_dir, &RegionChoice::Unset, &self.host.owner_only).await?;
+        let Some(state_dir) = state_dir else {
+            return Ok(SignOutResult(Map::new()));
+        };
+        let mut failed = Vec::new();
+        for name in [CREDENTIALS_FILE, REGION_FILE] {
+            if let Err(error) = files::remove(&state_dir, name).await {
+                failed.push(format!("{}: {error}", state_dir.join(name).display()));
+            }
         }
-        Ok(SignOutResult(Map::new()))
+        if failed.is_empty() {
+            Ok(SignOutResult(Map::new()))
+        } else {
+            Err(PluginError::new(
+                ErrorKind::Internal,
+                format!("Signing out could not delete {}", failed.join("; ")),
+            ))
+        }
     }
 }

@@ -222,6 +222,38 @@ async fn a_sign_in_with_the_blocks_own_region_follows_the_block() -> TestResult 
     Ok(())
 }
 
+/// signOut deletes the region choice even when it can't delete the
+/// credentials, and names what it couldn't delete.
+#[tokio::test]
+async fn sign_out_forgets_the_region_choice_when_a_delete_fails() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let root = gcloud_root(dir.path(), Some(USER_ADC))?;
+    let env = [("CLOUDSDK_CONFIG", root.as_str())];
+    let state = dir.path().join("state");
+    let settings = json!({"defaultRegion": "us-east1"});
+    let google = google();
+    let mut app = App::start(&env, &google)?;
+    app.configure_with(&state, &settings).await?;
+    let picked = sign_in("gcloud", &json!({"defaultRegion": "asia-south1"}));
+    app.ok("signIn", "signInResult", picked).await?;
+    let undeletable = state.join("credentials.json");
+    std::fs::create_dir_all(undeletable.join("inside"))?;
+    let error = app.error("signOut", json!({}), "internal").await?;
+    let message = at(&error, "/message");
+    let message = message.as_str().unwrap_or_default();
+    assert!(
+        message.contains(&undeletable.display().to_string()),
+        "{message}"
+    );
+    app.close().await?;
+    std::fs::remove_dir_all(&undeletable)?;
+
+    let mut app = App::start(&env, &google)?;
+    app.configure_with(&state, &settings).await?;
+    assert_eq!(detected_region(&mut app).await?, "us-east1");
+    Ok(())
+}
+
 /// The region `env` gives after detecting gcloud's login.
 async fn detected_region(app: &mut App) -> TestResult<String> {
     let gcloud = detect(&json!([{"kind": "named", "name": "gcloud"}]));
