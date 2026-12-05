@@ -2,7 +2,7 @@
 //! directory it is given: a directory holding `azureProfile.json` is signed
 //! in, and `login` writes one.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error;
 use std::fs;
 use std::future::{self, Future};
@@ -33,13 +33,17 @@ pub(crate) const DEVICE_URL: &str = "https://microsoft.com/devicelogin";
 pub(crate) const DEVICE_CODE: &str = "FAKECODE1";
 pub(crate) const CLIENT: &str = "33333333-3333-4333-8333-333333333333";
 
-fn tenant_id(id: &str) -> Result<TenantId, Box<dyn Error>> {
+pub(crate) fn tenant_id(id: &str) -> Result<TenantId, Box<dyn Error>> {
     Ok(TenantId::parse(id).ok_or_else(|| format!("{id} is not a GUID"))?)
+}
+
+pub(crate) fn subscription_id(id: &str) -> Result<SubscriptionId, Box<dyn Error>> {
+    Ok(SubscriptionId::parse(id).ok_or_else(|| format!("{id} is not a GUID"))?)
 }
 
 fn subscription(id: &str, name: &str, tenant: &str) -> Result<Subscription, Box<dyn Error>> {
     Ok(Subscription {
-        id: SubscriptionId::parse(id).ok_or_else(|| format!("{id} is not a GUID"))?,
+        id: subscription_id(id)?,
         name: name.to_owned(),
         tenant_id: tenant_id(tenant)?,
     })
@@ -100,6 +104,8 @@ pub(crate) struct World {
     pub roles: HashMap<String, BTreeSet<String>>,
     pub login_error: Option<PluginError>,
     pub calls: Vec<Call>,
+    /// The account a bare `az` uses, as `az account set` leaves it.
+    pub default: Option<String>,
     /// When each token the login gives expires.
     pub expires_at: Option<OffsetDateTime>,
 }
@@ -121,7 +127,7 @@ impl World {
             domains: HashMap::from([("contoso.onmicrosoft.com".to_owned(), tenant_id(CONTOSO)?)]),
             accounts: Accounts {
                 subscriptions: vec![subscription(PROD, "Prod", CONTOSO)?],
-                tenants: vec![tenant_id(CONTOSO)?],
+                defaults: BTreeMap::from([(tenant_id(CONTOSO)?, subscription_id(PROD)?)]),
             },
             listed: vec![Tenant {
                 id: tenant_id(CONTOSO)?,
@@ -130,6 +136,7 @@ impl World {
             roles: HashMap::new(),
             login_error: None,
             calls: Vec::new(),
+            default: None,
             expires_at: Some(now().saturating_add(Duration::HOUR)),
         })
     }
@@ -150,7 +157,10 @@ impl World {
             subscription(DEV, "Dev", CONTOSO)?,
             subscription(SHARED, "Shared", FABRIKAM)?,
         ]);
-        world.accounts.tenants.push(tenant_id(FABRIKAM)?);
+        world
+            .accounts
+            .defaults
+            .insert(tenant_id(FABRIKAM)?, subscription_id(SHARED)?);
         world.listed.push(Tenant {
             id: tenant_id(FABRIKAM)?,
             name: Some("Fabrikam".to_owned()),
@@ -385,10 +395,12 @@ impl Az for FakeAz {
         subscription: &SubscriptionId,
     ) -> impl Future<Output = Result<(), PluginError>> + Send {
         future::ready(signed_in(dir).map(|()| {
-            self.world().calls.push(Call::SetSubscription {
+            let mut world = self.world();
+            world.calls.push(Call::SetSubscription {
                 config: dir.config.clone(),
                 subscription: subscription.to_string(),
             });
+            world.default = Some(subscription.to_string());
         }))
     }
 

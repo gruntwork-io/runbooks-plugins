@@ -5,13 +5,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use runbooks_credential_azure::AzurePlugin;
-use runbooks_credential_azure::az::Interactive;
+use runbooks_credential_azure::az::{Interactive, Tenant};
 use runbooks_plugin_protocol::credential::{ConfigureResult, ErrorKind};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use crate::fake_az::{
     CONTOSO, Call, DEV, DEVICE_CODE, DEVICE_URL, FABRIKAM, FakeAz, PROD, SHARED, World,
+    subscription_id, tenant_id,
 };
 use crate::support::{
     App, TestResult, assert_valid, at, configure_params, detect_params, env_value, error_kind,
@@ -663,6 +664,11 @@ async fn a_null_subscription_is_a_tenant_level_choice_that_can_be_changed() -> T
         at(&selected, "/targets"),
         json!({"tenant": {"id": CONTOSO, "name": "Contoso"}, "subscription": null})
     );
+    assert_eq!(
+        fixture.az.world().default.as_deref(),
+        Some(PROD),
+        "a bare az uses Contoso's default account"
+    );
     let env = fixture.env().await?;
     for name in [
         "AZURE_SUBSCRIPTION_ID",
@@ -684,15 +690,53 @@ async fn a_null_subscription_is_a_tenant_level_choice_that_can_be_changed() -> T
         env_value(&fixture.env().await?, "AZURE_SUBSCRIPTION_ID"),
         Some(DEV)
     );
+    assert_eq!(fixture.az.world().default.as_deref(), Some(DEV));
+    Ok(())
+}
+
+/// A tenant the login lists but holds no account in can't be az's default
+/// until the person signs in to it.
+#[tokio::test]
+async fn a_tenant_missing_from_the_profile_needs_a_sign_in_to_it() -> TestResult {
+    let mut world = World::one_subscription()?;
+    world.listed.push(Tenant {
+        id: tenant_id(FABRIKAM)?,
+        name: Some("Fabrikam".to_owned()),
+    });
+    let mut fixture = Fixture::new(world).await?;
+    sign_in(&mut fixture, &json!({})).await?;
+    let response = fixture
+        .app
+        .call(
+            "select",
+            json!({"targets": {"tenant": FABRIKAM, "subscription": null}}),
+        )
+        .await?;
+    assert_eq!(
+        error_kind(&response),
+        Some("interactionRequired"),
+        "{response}"
+    );
+    let data = at(&response, "/error/data");
+    assert_valid("interactionRequiredData", &data)?;
+    assert_eq!(
+        data,
+        json!({"kind": "interactionRequired", "level": "tenant", "id": FABRIKAM})
+    );
+    assert_eq!(fixture.az.world().default, None);
     Ok(())
 }
 
 /// A tenant-level sign-in has nothing to choose: it is ready with no
-/// subscription.
+/// subscription, and a bare az uses the tenant-level account.
 #[tokio::test]
 async fn a_tenant_with_no_subscription_signs_in_with_none() -> TestResult {
     let mut world = World::one_subscription()?;
     world.accounts.subscriptions.clear();
+    world
+        .accounts
+        .defaults
+        .insert(tenant_id(CONTOSO)?, subscription_id(CONTOSO)?);
     let mut fixture = Fixture::new(world).await?;
     let identity = sign_in(&mut fixture, &json!({})).await?;
     assert_valid("signInResult", &identity)?;
@@ -703,6 +747,50 @@ async fn a_tenant_with_no_subscription_signs_in_with_none() -> TestResult {
     let env = fixture.env().await?;
     assert_eq!(env_value(&env, "AZURE_TENANT_ID"), Some(CONTOSO));
     assert_eq!(env_value(&env, "AZURE_SUBSCRIPTION_ID"), None);
+    assert_eq!(fixture.az.world().default.as_deref(), Some(CONTOSO));
+    Ok(())
+}
+
+/// The tenant the sign-in's token is for needs no account in the profile.
+#[tokio::test]
+async fn the_signed_in_tenant_needs_no_account_in_the_profile() -> TestResult {
+    let mut world = World::one_subscription()?;
+    world.accounts.subscriptions.clear();
+    world.accounts.defaults.clear();
+    let mut fixture = Fixture::new(world).await?;
+    let identity = sign_in(&mut fixture, &json!({})).await?;
+    assert_eq!(
+        at(&identity, "/targets"),
+        json!({"tenant": {"id": CONTOSO, "name": "Contoso"}, "subscription": null})
+    );
+    assert_eq!(fixture.az.world().default, None);
+    Ok(())
+}
+
+/// A subscription-scope role holds nowhere when no subscription is chosen,
+/// whichever account az defaults to.
+#[tokio::test]
+async fn a_tenant_level_choice_holds_no_subscription_role() -> TestResult {
+    let mut world = World::one_subscription()?;
+    world.grant(&format!("/subscriptions/{PROD}"), "Reader");
+    let mut fixture = Fixture::new(world).await?;
+    let params = json!({"method": "device_code", "fields": {}, "pins": {},
+                        "requirements": [{"kind": "roles", "roles": [{"role": "reader"}]}]});
+    fixture.app.request("signIn", params).await?;
+    fixture.app.receive().await?;
+    fixture.app.receive().await?;
+    let response = fixture
+        .app
+        .call(
+            "select",
+            json!({"targets": {"tenant": CONTOSO, "subscription": null}}),
+        )
+        .await?;
+    assert_eq!(
+        error_kind(&response),
+        Some("requirementNotMet"),
+        "{response}"
+    );
     Ok(())
 }
 

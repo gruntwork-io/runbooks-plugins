@@ -6,12 +6,15 @@ use std::error::Error;
 use std::path::Path;
 
 use runbooks_credential_azure::AzurePlugin;
+use runbooks_credential_azure::az::Tenant;
 use runbooks_credential_azure::service_principal::{Credential, FederatedToken, Secret};
 use runbooks_plugin_protocol::credential::ErrorKind;
 use runbooks_plugin_transport::PluginError;
 use serde_json::{Map, Value, json};
 
-use crate::fake_az::{CLIENT, CONTOSO, Call, FakeAz, PROD, World};
+use crate::fake_az::{
+    CLIENT, CONTOSO, Call, DEV, FABRIKAM, FakeAz, PROD, SHARED, World, tenant_id,
+};
 use crate::service_principal::{FEDERATED_TOKEN, OIDC_FILE};
 use crate::support::{App, TestResult, at, detect_params, error_kind, host, now, sign_in_params};
 
@@ -33,12 +36,170 @@ fn saved(env: &Value) -> Result<Map<String, Value>, Box<dyn Error>> {
     Ok(values)
 }
 
-fn own_values(values: &Map<String, Value>) -> Value {
+fn own_values(values: &Map<String, Value>, pins: &Value) -> Value {
     detect_params(
         &json!([{"kind": "values", "from": BLOCK, "values": values}]),
-        &json!({}),
+        pins,
         &json!([]),
     )
+}
+
+/// `env`'s values after a browser sign-in and `select` of `targets`.
+async fn chose(
+    az: &FakeAz,
+    state: &Path,
+    targets: Value,
+) -> Result<Map<String, Value>, Box<dyn Error>> {
+    let mut app = start(az, state).await?;
+    app.request("signIn", sign_in_params("cli", &json!({}), &json!({})))
+        .await?;
+    app.receive().await?;
+    app.receive().await?;
+    app.result("select", json!({"targets": targets})).await?;
+    let values = saved(&app.result("env", json!({})).await?)?;
+    app.close().await?;
+    Ok(values)
+}
+
+/// A resumed choice is the person's, so they may choose again.
+#[tokio::test]
+async fn a_resumed_choice_can_be_changed() -> TestResult {
+    let state = tempfile::tempdir()?;
+    let az = FakeAz::new(World::two_tenants()?);
+    let values = chose(
+        &az,
+        state.path(),
+        json!({"tenant": CONTOSO, "subscription": PROD}),
+    )
+    .await?;
+
+    let mut resumed = start(&az, state.path()).await?;
+    let found = resumed
+        .result("detect", own_values(&values, &json!({})))
+        .await?;
+    assert_eq!(at(&found, "/identity/targets/subscription/id"), PROD);
+    let tenants = resumed
+        .result("targets", json!({"level": "tenant"}))
+        .await?;
+    assert_eq!(
+        at(&tenants, "/targets"),
+        json!([{"id": CONTOSO, "name": "Contoso"}, {"id": FABRIKAM, "name": "Fabrikam"}])
+    );
+    let selected = resumed
+        .result(
+            "select",
+            json!({"targets": {"tenant": FABRIKAM, "subscription": SHARED}}),
+        )
+        .await?;
+    assert_eq!(at(&selected, "/targets/subscription/id"), SHARED);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_resumed_tenant_level_choice_keeps_no_subscription() -> TestResult {
+    let state = tempfile::tempdir()?;
+    let az = FakeAz::new(World::one_subscription()?);
+    let values = chose(
+        &az,
+        state.path(),
+        json!({"tenant": CONTOSO, "subscription": null}),
+    )
+    .await?;
+
+    let mut resumed = start(&az, state.path()).await?;
+    let found = resumed
+        .result("detect", own_values(&values, &json!({})))
+        .await?;
+    assert_eq!(
+        at(&found, "/identity/targets"),
+        json!({"tenant": {"id": CONTOSO, "name": "Contoso"}, "subscription": null})
+    );
+    Ok(())
+}
+
+/// A saved choice that can't be made again, a tenant the profile holds no
+/// account in or a subscription that isn't an id, leaves the choice open.
+#[tokio::test]
+async fn a_resumed_choice_that_cannot_be_made_gives_way() -> TestResult {
+    let state = tempfile::tempdir()?;
+    let mut world = World::one_subscription()?;
+    world.listed.push(Tenant {
+        id: tenant_id(FABRIKAM)?,
+        name: Some("Fabrikam".to_owned()),
+    });
+    let az = FakeAz::new(world);
+    let values = chose(
+        &az,
+        state.path(),
+        json!({"tenant": CONTOSO, "subscription": PROD}),
+    )
+    .await?;
+
+    for (tenant, subscription) in [(FABRIKAM, None), (CONTOSO, Some("not-an-id"))] {
+        let mut changed = values.clone();
+        changed.insert("AZURE_TENANT_ID".to_owned(), json!(tenant));
+        changed.remove("AZURE_SUBSCRIPTION_ID");
+        if let Some(id) = subscription {
+            changed.insert("AZURE_SUBSCRIPTION_ID".to_owned(), json!(id));
+        }
+        let mut resumed = start(&az, state.path()).await?;
+        let found = resumed
+            .call("detect", own_values(&changed, &json!({})))
+            .await?;
+        assert_eq!(
+            at(&found, "/result/identity/targets"),
+            json!({}),
+            "{tenant} {subscription:?}: {found}"
+        );
+        resumed.close().await?;
+    }
+    Ok(())
+}
+
+/// A saved choice the block's pins rule out gives way to what they choose.
+#[tokio::test]
+async fn a_resumed_choice_outside_the_pins_gives_way_to_them() -> TestResult {
+    let state = tempfile::tempdir()?;
+    let az = FakeAz::new(World::two_tenants()?);
+    let values = chose(
+        &az,
+        state.path(),
+        json!({"tenant": FABRIKAM, "subscription": SHARED}),
+    )
+    .await?;
+
+    let mut resumed = start(&az, state.path()).await?;
+    let found = resumed
+        .result("detect", own_values(&values, &json!({"subscription": DEV})))
+        .await?;
+    assert_eq!(at(&found, "/identity/targets/tenant/id"), CONTOSO);
+    assert_eq!(at(&found, "/identity/targets/subscription/id"), DEV);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_block_pin_still_binds_a_resumed_session() -> TestResult {
+    let state = tempfile::tempdir()?;
+    let az = FakeAz::new(World::two_tenants()?);
+    let values = chose(
+        &az,
+        state.path(),
+        json!({"tenant": CONTOSO, "subscription": PROD}),
+    )
+    .await?;
+
+    let mut resumed = start(&az, state.path()).await?;
+    resumed
+        .result("detect", own_values(&values, &json!({"tenant": CONTOSO})))
+        .await?;
+    let response = resumed
+        .call(
+            "select",
+            json!({"targets": {"tenant": FABRIKAM, "subscription": SHARED}}),
+        )
+        .await?;
+    assert_eq!(error_kind(&response), Some("pinMismatch"), "{response}");
+    Ok(())
 }
 
 /// The browser sign-in's `az` config directory is under stateDir, which the
@@ -58,7 +219,7 @@ async fn a_new_process_takes_back_the_blocks_own_login() -> TestResult {
 
     let mut resumed = start(&az, state.path()).await?;
     let found = resumed
-        .result("detect", own_values(&saved(&given)?))
+        .result("detect", own_values(&saved(&given)?, &json!({})))
         .await?;
     assert_eq!(at(&found, "/source"), BLOCK);
     for field in ["/principal", "/kind", "/method", "/targets"] {
@@ -113,7 +274,9 @@ async fn a_federated_sign_in_resumes_from_its_token_file() -> TestResult {
         let signed_in = az.world().calls.len();
 
         let mut resumed = start(&az, state.path()).await?;
-        let found = resumed.result("detect", own_values(&values)).await?;
+        let found = resumed
+            .result("detect", own_values(&values, &json!({})))
+            .await?;
         assert_eq!(at(&found, "/identity/method"), method, "{credential:?}");
         let logins: Vec<_> = az
             .world()
@@ -147,7 +310,7 @@ async fn another_clouds_values_or_a_changed_secret_are_no_login() -> TestResult 
         ("AWS_REGION".to_owned(), json!("eu-west-1")),
     ]);
     assert_eq!(
-        app.result("detect", own_values(&aws)).await?,
+        app.result("detect", own_values(&aws, &json!({}))).await?,
         json!({"found": false})
     );
 
@@ -175,7 +338,9 @@ async fn another_clouds_values_or_a_changed_secret_are_no_login() -> TestResult 
         "az login --service-principal failed: AADSTS7000215: Invalid client secret provided.",
     ));
     let mut resumed = start(&az, state.path()).await?;
-    let response = resumed.call("detect", own_values(&values)).await?;
+    let response = resumed
+        .call("detect", own_values(&values, &json!({})))
+        .await?;
     assert_eq!(error_kind(&response), Some("accessDenied"), "{response}");
     let last_login = az.world().calls.iter().rev().find_map(|call| match call {
         Call::LoginServicePrincipal { credential, .. } => Some(credential.clone()),

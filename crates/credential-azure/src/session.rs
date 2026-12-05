@@ -1,11 +1,12 @@
 //! One block's sign-in: who, through which method, what it can see, and
 //! what is chosen. Building its identity and its env is pure.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use runbooks_plugin_protocol::credential::{
     EnvValue, EnvValueKind, EnvValueToItem, Identity, IdentityKind,
 };
+use runbooks_plugin_transport::PluginError;
 use time::{Duration, OffsetDateTime};
 
 use crate::az::{AzDir, Subscription, Tenant};
@@ -13,7 +14,7 @@ use crate::choose::{Pins, subscription_target, tenant_target};
 use crate::claims::{Principal, PrincipalKind};
 use crate::cloud::Cloud;
 use crate::describe::{SUBSCRIPTION_LEVEL, TENANT_LEVEL};
-use crate::ids::TenantId;
+use crate::ids::{SubscriptionId, TenantId};
 use crate::roles::RoleRequirement;
 use crate::service_principal::{Credential, FederatedToken, ServicePrincipal};
 
@@ -56,6 +57,9 @@ pub(crate) struct Session {
     pub home: Principal,
     pub tenants: Vec<Tenant>,
     pub subscriptions: Vec<Subscription>,
+    /// Each tenant the login holds, with the account that makes it a bare
+    /// `az`'s default.
+    pub defaults: BTreeMap<TenantId, SubscriptionId>,
     pub pins: Pins,
     pub roles: Vec<RoleRequirement>,
     pub stage: Stage,
@@ -118,6 +122,32 @@ impl Session {
 
     pub(crate) fn tenant(&self, id: &TenantId) -> Option<&Tenant> {
         self.tenants.iter().find(|tenant| &tenant.id == id)
+    }
+
+    /// The account that makes a choice a bare `az`'s default: the chosen
+    /// subscription, else the tenant's default account, else none in the
+    /// signed-in tenant.
+    ///
+    /// # Errors
+    ///
+    /// `interactionRequired` for another tenant the login holds no account
+    /// in.
+    pub(crate) fn default_account<'a>(
+        &'a self,
+        tenant: &TenantId,
+        subscription: Option<&'a SubscriptionId>,
+    ) -> Result<Option<&'a SubscriptionId>, PluginError> {
+        match (subscription, self.defaults.get(tenant)) {
+            (Some(account), _) | (None, Some(account)) => Ok(Some(account)),
+            (None, None) if *tenant == self.home.tenant_id => Ok(None),
+            (None, None) => Err(PluginError::interaction_required(
+                TENANT_LEVEL,
+                tenant.as_str(),
+                format!(
+                    "Sign in to tenant {tenant} to use it: this sign-in holds no account there."
+                ),
+            )),
+        }
     }
 
     /// When a federated sign-in lapses: with its access token, since `az`

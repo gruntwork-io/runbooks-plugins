@@ -10,6 +10,7 @@ use runbooks_plugin_transport::{PluginError, shown_name};
 
 use std::path::PathBuf;
 
+use crate::choose::Choice;
 use crate::describe::{
     self, CERTIFICATE_FIELD, CLIENT_ID_FIELD, CLIENT_SECRET_FIELD, FEDERATED_TOKEN_FIELD,
     SUBSCRIPTION_LEVEL, TENANT_FIELD, TENANT_LEVEL,
@@ -28,6 +29,9 @@ pub(crate) struct Constraints {
     pub tenant: Option<TenantRef>,
     pub subscription: Option<String>,
     pub roles: Vec<RoleRequirement>,
+    /// A session's earlier choice, taken back where the pins allow it. Unlike
+    /// a pin, it leaves the person free to choose again.
+    pub resumed: Option<Choice>,
 }
 
 /// Problems with one call's params, collected so all are reported together.

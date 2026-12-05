@@ -149,6 +149,7 @@ pub(crate) fn plugin_error_line(id: Id, error: &crate::PluginError) -> serde_jso
         | ErrorKind::PinMismatch
         | ErrorKind::RequirementNotMet
         | ErrorKind::AccessDenied
+        | ErrorKind::InteractionRequired
         | ErrorKind::Cancelled
         | ErrorKind::TimedOut
         | ErrorKind::Network

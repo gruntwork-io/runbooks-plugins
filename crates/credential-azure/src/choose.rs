@@ -16,6 +16,13 @@ pub(crate) struct Pins {
     pub subscription: Option<String>,
 }
 
+/// A tenant, and a subscription in it or none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Choice {
+    pub tenant: TenantId,
+    pub subscription: Option<SubscriptionId>,
+}
+
 /// A pinned tenant.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TenantPin {
@@ -52,10 +59,14 @@ pub(crate) fn visible_tenants(
     signed_in: &TenantId,
 ) -> Vec<Tenant> {
     let mut tenants: Vec<Tenant> = Vec::new();
-    let unnamed = accounts.tenants.iter().chain([signed_in]).map(|id| Tenant {
-        id: id.clone(),
-        name: None,
-    });
+    let unnamed = accounts
+        .defaults
+        .keys()
+        .chain([signed_in])
+        .map(|id| Tenant {
+            id: id.clone(),
+            name: None,
+        });
     for tenant in listed.into_iter().chain(unnamed) {
         if !tenants.iter().any(|seen| seen.id == tenant.id) {
             tenants.push(tenant);
@@ -238,6 +249,7 @@ pub(crate) fn check_choice(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::error::Error;
 
     use runbooks_plugin_protocol::credential::{ErrorKind, Target};
@@ -391,9 +403,10 @@ mod tests {
 
     #[test]
     fn visible_tenants_merge_listed_held_and_signed_in_once_each() -> TestResult {
+        let account = |id: &str| SubscriptionId::parse(id).ok_or("not a GUID");
         let accounts = Accounts {
             subscriptions: Vec::new(),
-            tenants: vec![tenant(T2)?, tenant(T1)?],
+            defaults: BTreeMap::from([(tenant(T2)?, account(S2)?), (tenant(T1)?, account(S1)?)]),
         };
         let listed = vec![Tenant {
             id: tenant(T1)?,

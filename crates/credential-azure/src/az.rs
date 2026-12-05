@@ -2,7 +2,7 @@
 //! [`AzCli`] answers by running `az` as a child process with the sign-in's
 //! own config directory, and turns its output into those terms.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::fmt;
 use std::future::Future;
@@ -164,8 +164,11 @@ pub struct Subscription {
 pub struct Accounts {
     /// Enabled subscriptions.
     pub subscriptions: Vec<Subscription>,
-    /// Every tenant the login holds, including those with no subscription.
-    pub tenants: Vec<TenantId>,
+    /// Every tenant the login holds, including those with no subscription,
+    /// with the account that makes it a bare `az`'s default: its
+    /// tenant-level entry, else its first enabled subscription, else its
+    /// first.
+    pub defaults: BTreeMap<TenantId, SubscriptionId>,
 }
 
 /// A tenant the login can see.
@@ -701,30 +704,53 @@ struct RawAccount {
 /// as an account whose id is the tenant's, named like this.
 const TENANT_LEVEL_NAME: &str = "N/A(tenant level account)";
 
+/// How well an account makes its tenant a bare `az`'s default, best first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Rank {
+    TenantLevel,
+    Enabled,
+    Disabled,
+}
+
 fn accounts_of(raw: Vec<RawAccount>) -> Accounts {
-    let mut accounts = Accounts::default();
+    let mut subscriptions = Vec::new();
+    let mut defaults: BTreeMap<TenantId, (Rank, SubscriptionId)> = BTreeMap::new();
     for account in raw {
         let Some(tenant_id) = account.tenant_id.as_deref().and_then(TenantId::parse) else {
             continue;
         };
-        if !accounts.tenants.contains(&tenant_id) {
-            accounts.tenants.push(tenant_id.clone());
-        }
-        let tenant_level = account.name.as_deref() == Some(TENANT_LEVEL_NAME)
-            || account.id.as_deref() == Some(tenant_id.as_str());
         let Some(id) = account.id.as_deref().and_then(SubscriptionId::parse) else {
             continue;
         };
-        if tenant_level || account.state.as_deref() == Some("Disabled") {
+        let rank = if id.as_str() == tenant_id.as_str() {
+            Rank::TenantLevel
+        } else if account.state.as_deref() == Some("Disabled") {
+            Rank::Disabled
+        } else {
+            Rank::Enabled
+        };
+        let best = defaults
+            .entry(tenant_id.clone())
+            .or_insert_with(|| (rank, id.clone()));
+        if rank < best.0 {
+            *best = (rank, id.clone());
+        }
+        if rank != Rank::Enabled || account.name.as_deref() == Some(TENANT_LEVEL_NAME) {
             continue;
         }
-        accounts.subscriptions.push(Subscription {
+        subscriptions.push(Subscription {
             name: account.name.unwrap_or_else(|| id.to_string()),
             id,
             tenant_id,
         });
     }
-    accounts
+    Accounts {
+        subscriptions,
+        defaults: defaults
+            .into_iter()
+            .map(|(tenant, (_, account))| (tenant, account))
+            .collect(),
+    }
 }
 
 /// MSAL's device code line: "To sign in, use a web browser to open the page
@@ -1135,8 +1161,47 @@ mod tests {
             .map(|s| s.name.as_str())
             .collect();
         assert_eq!(names, ["Prod"]);
-        let tenants: Vec<&str> = accounts.tenants.iter().map(TenantId::as_str).collect();
+        let tenants: Vec<&str> = accounts.defaults.keys().map(TenantId::as_str).collect();
         assert_eq!(tenants, [tenant, guest]);
+        Ok(())
+    }
+
+    /// A tenant's tenant-level entry, the one whose id is the tenant's, else
+    /// its first enabled subscription, else its first, wherever each comes in
+    /// the list.
+    #[test]
+    fn a_tenants_default_account_is_its_tenant_level_entry_then_an_enabled_subscription()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let home = "72f988bf-86f1-41af-91ab-2d7cd011db47";
+        let guest = "f8cdef31-a31e-4b4a-93e4-5f571e91255a";
+        let lapsed = "0d3f9c2a-5b1e-4c7d-8e6f-9a0b1c2d3e4f";
+        let named = "5e1f0a2b-3c4d-4e5f-8a9b-0c1d2e3f4a5b";
+        let raw: Vec<RawAccount> = serde_json::from_value(json!([
+            {"id": "22222222-2222-2222-2222-222222222222", "name": "Old", "tenantId": home, "state": "Disabled"},
+            {"id": "11111111-1111-1111-1111-111111111111", "name": "Prod", "tenantId": home, "state": "Enabled"},
+            {"id": "55555555-5555-5555-5555-555555555555", "name": "Dev", "tenantId": home, "state": "Enabled"},
+            {"id": "33333333-3333-3333-3333-333333333333", "name": "Shared", "tenantId": guest, "state": "Enabled"},
+            {"id": guest.to_uppercase(), "name": "N/A(tenant level account)", "tenantId": guest},
+            {"id": "44444444-4444-4444-4444-444444444444", "name": "Gone", "tenantId": lapsed, "state": "Disabled"},
+            {"id": "66666666-6666-6666-6666-666666666666", "name": "Gone too", "tenantId": lapsed, "state": "Disabled"},
+            {"id": "77777777-7777-7777-7777-777777777777", "name": "Ops", "tenantId": named, "state": "Enabled"},
+            {"id": "88888888-8888-8888-8888-888888888888", "name": "N/A(tenant level account)", "tenantId": named},
+        ]))?;
+        let accounts = accounts_of(raw);
+        let defaults: Vec<(&str, &str)> = accounts
+            .defaults
+            .iter()
+            .map(|(tenant, account)| (tenant.as_str(), account.as_str()))
+            .collect();
+        assert_eq!(
+            defaults,
+            [
+                (lapsed, "44444444-4444-4444-4444-444444444444"),
+                (named, "77777777-7777-7777-7777-777777777777"),
+                (home, "11111111-1111-1111-1111-111111111111"),
+                (guest, guest),
+            ]
+        );
         Ok(())
     }
 

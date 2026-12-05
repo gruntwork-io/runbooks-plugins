@@ -27,7 +27,7 @@ use time::OffsetDateTime;
 use tokio::sync::{Mutex, oneshot};
 
 use crate::az::{Az, AzDir, Interactive, Listing, Token};
-use crate::choose::{self, Pins, Resolution, TenantPin};
+use crate::choose::{self, Choice, Pins, Resolution, TenantPin};
 use crate::claims::Principal;
 use crate::cloud::Cloud;
 use crate::describe::{self, CLI_SOURCE, SUBSCRIPTION_LEVEL, TENANT_LEVEL};
@@ -272,7 +272,7 @@ impl<C: Connect> AzurePlugin<C> {
 
     /// What an earlier block's outputs hold: each service principal, tried
     /// in turn, or else the `az` login in its `AZURE_CONFIG_DIR`, with its
-    /// choice of tenant and subscription where the block pins none.
+    /// choice of tenant and subscription where the block's pins allow it.
     async fn detect_values(
         &self,
         configured: &Configured<C::Az>,
@@ -299,15 +299,7 @@ impl<C: Connect> AzurePlugin<C> {
             .map(PathBuf::from)
             .filter(|dir| dir.is_absolute())?;
         let mut constraints = constraints.clone();
-        let tenant = values
-            .get("AZURE_TENANT_ID")
-            .and_then(|id| TenantRef::parse(id));
-        if constraints.tenant.is_none() {
-            constraints.tenant.clone_from(&tenant);
-        }
-        if constraints.subscription.is_none() && constraints.tenant == tenant {
-            constraints.subscription = values.get("AZURE_SUBSCRIPTION_ID").cloned();
-        }
+        constraints.resumed = resumed_choice(values);
         let method = values
             .get("AZURE_AUTH_TYPE")
             .and_then(|name| SignInMethod::parse(name))
@@ -361,6 +353,19 @@ impl<C: Connect> AzurePlugin<C> {
         .await;
         keep_or_remove(&configured.state, &dir, session).await
     }
+}
+
+/// The tenant, and subscription if any, that `env` gave.
+fn resumed_choice(values: &HashMap<String, String>) -> Option<Choice> {
+    let tenant = TenantId::parse(values.get("AZURE_TENANT_ID")?)?;
+    let subscription = match values.get("AZURE_SUBSCRIPTION_ID") {
+        Some(id) => Some(SubscriptionId::parse(id)?),
+        None => None,
+    };
+    Some(Choice {
+        tenant,
+        subscription,
+    })
 }
 
 /// `session`, or its directory removed if it failed.
@@ -426,6 +431,7 @@ fn unusable_is_none(
             | ErrorKind::Expired
             | ErrorKind::RequirementNotMet
             | ErrorKind::AccessDenied
+            | ErrorKind::InteractionRequired
             | ErrorKind::Cancelled
             | ErrorKind::TimedOut
             | ErrorKind::Network
@@ -475,7 +481,6 @@ async fn establish<A: Az>(
         tenant,
         subscription: constraints.subscription.clone(),
     };
-    let resolution = choose::resolve(&tenants, &accounts.subscriptions, &pins)?;
     let mut session = Session {
         method,
         dir,
@@ -483,11 +488,35 @@ async fn establish<A: Az>(
         home,
         tenants,
         subscriptions: accounts.subscriptions,
+        defaults: accounts.defaults,
         pins,
         roles: constraints.roles.clone(),
         stage: Stage::Choosing { tenant: None },
         service_principal,
         token_expires_at: expires_at,
+    };
+    let resolution = match &constraints.resumed {
+        Some(Choice {
+            tenant,
+            subscription,
+        }) if choose::check_choice(
+            &session.tenants,
+            &session.subscriptions,
+            &session.pins,
+            tenant,
+            subscription.as_ref(),
+        )
+        .is_ok()
+            && session
+                .default_account(tenant, subscription.as_ref())
+                .is_ok() =>
+        {
+            Resolution::Chosen {
+                tenant: tenant.clone(),
+                subscription: subscription.clone(),
+            }
+        }
+        Some(_) | None => choose::resolve(&session.tenants, &session.subscriptions, &session.pins)?,
     };
     session.stage = match resolution {
         Resolution::Chosen {
@@ -510,20 +539,26 @@ async fn renew<A: Az>(
     Ok(az.token(dir, None).await?.expires_at)
 }
 
-/// Signs `session` in to `tenant`, makes `subscription` the default for a
-/// bare `az`, and checks the required roles there.
+/// Signs `session` in to `tenant`, makes `subscription`, or with none the
+/// tenant, the default for a bare `az`, and checks the required roles there.
+///
+/// # Errors
+///
+/// `interactionRequired` with no subscription in a tenant other than the
+/// signed-in one that the login holds no account in.
 async fn commit<A: Az>(
     az: &A,
     session: &Session,
     tenant: &TenantId,
     subscription: Option<&SubscriptionId>,
 ) -> Result<Chosen, PluginError> {
+    let account = session.default_account(tenant, subscription)?;
     let principal = az
         .token(&session.dir, Some(&TenantRef::Id(tenant.clone())))
         .await?
         .principal;
-    if let Some(subscription) = subscription {
-        az.set_subscription(&session.dir, subscription).await?;
+    if let Some(account) = account {
+        az.set_subscription(&session.dir, account).await?;
     }
     check_roles(az, &session.dir, &principal, &session.roles, subscription).await?;
     let tenant = session
