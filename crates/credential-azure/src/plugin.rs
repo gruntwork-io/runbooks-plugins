@@ -585,7 +585,8 @@ async fn renew<A: Az>(
 pub const REACH_AT_ONCE: usize = 4;
 
 /// How long `reach`, and a sign-in looking for a tenant that gives a token,
-/// wait for token requests.
+/// wait for token requests. A tenant whose request is still waiting its turn
+/// then has no answer either.
 pub const REACH_WITHIN: Duration = Duration::from_secs(30);
 
 /// Which answers [`tokens`] waits for.

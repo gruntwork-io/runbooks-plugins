@@ -856,14 +856,22 @@ async fn reach_asks_for_four_tokens_at_once() -> TestResult {
 /// in its own row, by its index.
 #[tokio::test]
 async fn reach_answers_each_id_as_asked() -> TestResult {
-    let mut fixture = Fixture::new(World::two_tenants()?).await?;
+    const LETTERED: &str = "abcdef00-1234-4abc-8def-1234567890ab";
+    let mut world = World::two_tenants()?;
+    let ana = world
+        .principals
+        .get(&tenant_id(CONTOSO)?)
+        .cloned()
+        .ok_or("Contoso's principal")?;
+    world.principals.insert(tenant_id(LETTERED)?, ana);
+    let mut fixture = Fixture::new(world).await?;
     sign_in(&mut fixture, &json!({})).await?;
-    let upper = CONTOSO.to_uppercase();
+    let upper = LETTERED.to_uppercase();
     let ids = json!([upper, "contoso.onmicrosoft.com", FABRIKAM]);
     assert_eq!(
         at(&reach(&mut fixture, ids).await?, "/targets"),
         json!([
-            {"id": upper, "status": "reachable", "name": "Contoso"},
+            {"id": upper, "status": "reachable"},
             {"id": "contoso.onmicrosoft.com", "status": "unknown", "message": "ids[1] is not a tenant id"},
             {"id": FABRIKAM, "status": "reachable", "name": "Fabrikam"},
         ])
@@ -871,23 +879,33 @@ async fn reach_answers_each_id_as_asked() -> TestResult {
     Ok(())
 }
 
-/// A tenant with no answer by reach's deadline is unknown, and the rest are
-/// answered.
+/// A tenant with no answer by reach's deadline is unknown, as is one still
+/// waiting its turn behind hung ones, and the rest are answered.
 #[tokio::test]
 async fn reach_answers_what_it_has_by_its_deadline() -> TestResult {
+    const HUNG: [&str; 3] = [
+        "00000000-0000-4000-8000-000000000001",
+        "00000000-0000-4000-8000-000000000002",
+        "00000000-0000-4000-8000-000000000003",
+    ];
     let mut world = World::two_tenants()?;
-    world.hung.insert(tenant_id(FABRIKAM)?);
+    for tenant in std::iter::once(&FABRIKAM).chain(&HUNG) {
+        world.hung.insert(tenant_id(tenant)?);
+    }
     let within = Duration::from_millis(200);
     let mut fixture = Fixture::with_env(world, &[], within).await?;
     sign_in(&mut fixture, &json!({})).await?;
+    let ids = json!([CONTOSO, FABRIKAM, HUNG[0], HUNG[1], HUNG[2], CONTOSO]);
+    let late = "no answer within 200ms";
     assert_eq!(
-        at(
-            &reach(&mut fixture, json!([FABRIKAM, CONTOSO])).await?,
-            "/targets"
-        ),
+        at(&reach(&mut fixture, ids).await?, "/targets"),
         json!([
-            {"id": FABRIKAM, "status": "unknown", "name": "Fabrikam", "message": "no answer within 200ms"},
             {"id": CONTOSO, "status": "reachable", "name": "Contoso"},
+            {"id": FABRIKAM, "status": "unknown", "name": "Fabrikam", "message": late},
+            {"id": HUNG[0], "status": "unknown", "message": late},
+            {"id": HUNG[1], "status": "unknown", "message": late},
+            {"id": HUNG[2], "status": "unknown", "message": late},
+            {"id": CONTOSO, "status": "unknown", "name": "Contoso", "message": late},
         ])
     );
     Ok(())
