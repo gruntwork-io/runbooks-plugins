@@ -113,6 +113,8 @@ pub(crate) struct World {
     pub login_error: Option<PluginError>,
     /// Why `az account set` fails, if it does.
     pub set_error: Option<PluginError>,
+    /// Why Azure's tenant list fails, if it does.
+    pub listing_error: Option<PluginError>,
     pub calls: Vec<Call>,
     /// The account a bare `az` uses, as `az account set` leaves it.
     pub default: Option<String>,
@@ -151,6 +153,7 @@ impl World {
             roles: HashMap::new(),
             login_error: None,
             set_error: None,
+            listing_error: None,
             calls: Vec::new(),
             default: None,
             expires_at: Some(now().saturating_add(Duration::HOUR)),
@@ -441,7 +444,13 @@ impl Az for FakeAz {
         &self,
         dir: &AzDir,
     ) -> impl Future<Output = Result<Vec<Tenant>, PluginError>> + Send {
-        future::ready(signed_in(dir).map(|()| self.world().listed.clone()))
+        future::ready(signed_in(dir).and_then(|()| {
+            let world = self.world();
+            world
+                .listing_error
+                .clone()
+                .map_or_else(|| Ok(world.listed.clone()), Err)
+        }))
     }
 
     fn set_subscription(

@@ -1048,6 +1048,59 @@ async fn a_sign_in_to_that_cannot_put_azs_default_back_needs_a_choice_again() ->
     Ok(())
 }
 
+/// signInTo reads the sign-in's tenants and subscriptions afresh, and keeps
+/// the tenant list it had when Azure's fails.
+#[tokio::test]
+async fn sign_in_to_reads_tenants_and_subscriptions_afresh() -> TestResult {
+    for listing_fails in [false, true] {
+        let mut world = World::two_tenants()?;
+        let fabrikam = tenant_id(FABRIKAM)?;
+        let (theirs, ours) = world
+            .accounts
+            .subscriptions
+            .drain(..)
+            .partition(|subscription| subscription.tenant_id == fabrikam);
+        world.accounts.subscriptions = ours;
+        world.accounts.defaults.remove(&fabrikam);
+        let listed = world.listed.clone();
+        world.listed.retain(|tenant| tenant.id != fabrikam);
+        let mut fixture = Fixture::new(world).await?;
+        sign_in(&mut fixture, &json!({})).await?;
+        let listing_error = listing_fails.then(|| {
+            runbooks_plugin_transport::PluginError::new(
+                ErrorKind::Network,
+                "Azure could not be reached",
+            )
+        });
+        {
+            let mut world = fixture.az.world();
+            world.accounts.subscriptions.extend::<Vec<_>>(theirs);
+            world.listed = listed;
+            world.listing_error = listing_error;
+        }
+
+        fixture
+            .app
+            .request("signInTo", json!({"level": "tenant", "id": FABRIKAM}))
+            .await?;
+        fixture.app.receive().await?;
+        let signed_in = fixture.app.receive().await?;
+        assert_eq!(at(&signed_in, "/result"), json!({}), "{signed_in}");
+        let tenants = fixture
+            .app
+            .result("targets", json!({"level": "tenant"}))
+            .await?;
+        let name = if listing_fails { FABRIKAM } else { "Fabrikam" };
+        assert_eq!(
+            at(&tenants, "/targets"),
+            json!([{"id": CONTOSO, "name": "Contoso"}, {"id": FABRIKAM, "name": name}])
+        );
+        let chosen = json!({"targets": {"tenant": FABRIKAM, "subscription": SHARED}});
+        fixture.app.result("select", chosen).await?;
+    }
+    Ok(())
+}
+
 /// A browser sign-in signs in to another tenant through the browser too.
 #[tokio::test]
 async fn sign_in_to_follows_the_sign_ins_method() -> TestResult {

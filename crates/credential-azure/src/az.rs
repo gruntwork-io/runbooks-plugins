@@ -1167,6 +1167,12 @@ mod tests {
             ),
             (
                 vec![
+                    "ERROR: AADSTS50020: User account 'ana@contoso.com' from identity provider 'live.com' does not exist in tenant 'Fabrikam' and cannot access the application.",
+                ],
+                ErrorKind::AccessDenied,
+            ),
+            (
+                vec![
                     "ERROR: HTTPSConnectionPool(host='login.microsoftonline.com', port=443): Max retries exceeded with url: /x (Caused by NewConnectionError('Failed to establish a new connection'))",
                 ],
                 ErrorKind::Network,
