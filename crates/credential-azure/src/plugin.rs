@@ -27,7 +27,7 @@ use time::OffsetDateTime;
 use tokio::sync::{Mutex, oneshot};
 
 use crate::az::{Az, AzDir, Interactive, Listing, Token};
-use crate::choose::{self, Pins, Resolution, TenantPin};
+use crate::choose::{self, Choice, Pins, Resolution, TenantPin};
 use crate::claims::Principal;
 use crate::cloud::Cloud;
 use crate::describe::{self, CLI_SOURCE, SUBSCRIPTION_LEVEL, TENANT_LEVEL};
@@ -272,7 +272,7 @@ impl<C: Connect> AzurePlugin<C> {
 
     /// What an earlier block's outputs hold: each service principal, tried
     /// in turn, or else the `az` login in its `AZURE_CONFIG_DIR`, with its
-    /// choice of tenant and subscription where the block pins none.
+    /// choice of tenant and subscription where the block's pins allow it.
     async fn detect_values(
         &self,
         configured: &Configured<C::Az>,
@@ -299,15 +299,7 @@ impl<C: Connect> AzurePlugin<C> {
             .map(PathBuf::from)
             .filter(|dir| dir.is_absolute())?;
         let mut constraints = constraints.clone();
-        let tenant = values
-            .get("AZURE_TENANT_ID")
-            .and_then(|id| TenantRef::parse(id));
-        if constraints.tenant.is_none() {
-            constraints.tenant.clone_from(&tenant);
-        }
-        if constraints.subscription.is_none() && constraints.tenant == tenant {
-            constraints.subscription = values.get("AZURE_SUBSCRIPTION_ID").cloned();
-        }
+        constraints.resumed = resumed_choice(values);
         let method = values
             .get("AZURE_AUTH_TYPE")
             .and_then(|name| SignInMethod::parse(name))
@@ -361,6 +353,19 @@ impl<C: Connect> AzurePlugin<C> {
         .await;
         keep_or_remove(&configured.state, &dir, session).await
     }
+}
+
+/// The tenant, and subscription if any, that `env` gave.
+fn resumed_choice(values: &HashMap<String, String>) -> Option<Choice> {
+    let tenant = TenantId::parse(values.get("AZURE_TENANT_ID")?)?;
+    let subscription = match values.get("AZURE_SUBSCRIPTION_ID") {
+        Some(id) => Some(SubscriptionId::parse(id)?),
+        None => None,
+    };
+    Some(Choice {
+        tenant,
+        subscription,
+    })
 }
 
 /// `session`, or its directory removed if it failed.
@@ -476,7 +481,26 @@ async fn establish<A: Az>(
         tenant,
         subscription: constraints.subscription.clone(),
     };
-    let resolution = choose::resolve(&tenants, &accounts.subscriptions, &pins)?;
+    let resolution = match &constraints.resumed {
+        Some(Choice {
+            tenant,
+            subscription,
+        }) if choose::check_choice(
+            &tenants,
+            &accounts.subscriptions,
+            &pins,
+            tenant,
+            subscription.as_ref(),
+        )
+        .is_ok() =>
+        {
+            Resolution::Chosen {
+                tenant: tenant.clone(),
+                subscription: subscription.clone(),
+            }
+        }
+        Some(_) | None => choose::resolve(&tenants, &accounts.subscriptions, &pins)?,
+    };
     let mut session = Session {
         method,
         dir,

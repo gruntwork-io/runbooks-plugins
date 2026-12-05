@@ -16,6 +16,13 @@ pub(crate) struct Pins {
     pub subscription: Option<String>,
 }
 
+/// A tenant, and a subscription in it or none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Choice {
+    pub tenant: TenantId,
+    pub subscription: Option<SubscriptionId>,
+}
+
 /// A pinned tenant.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TenantPin {
