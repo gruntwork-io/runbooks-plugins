@@ -2,7 +2,7 @@ use std::io;
 
 use runbooks_plugin_protocol::base::RpcErrorData;
 use runbooks_plugin_protocol::credential::{
-    ErrorKind, Requirement, RequirementNotMetData, ToolMissingData,
+    ErrorKind, InteractionRequiredData, Requirement, RequirementNotMetData, ToolMissingData,
 };
 use serde_json::Map;
 
@@ -21,6 +21,7 @@ pub struct PluginError {
 enum Detail {
     None,
     RequirementNotMet(RequirementNotMetData),
+    InteractionRequired(InteractionRequiredData),
     ToolMissing(ToolMissingData),
 }
 
@@ -43,6 +44,25 @@ impl PluginError {
             detail: Detail::RequirementNotMet(RequirementNotMetData {
                 kind: kind.to_string().into(),
                 unmet,
+            }),
+        }
+    }
+
+    /// Kind `interactionRequired`, with the target at `level` the person must
+    /// sign in to again.
+    pub fn interaction_required(
+        level: impl Into<String>,
+        id: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        let kind = ErrorKind::InteractionRequired;
+        Self {
+            kind,
+            message: message.into(),
+            detail: Detail::InteractionRequired(InteractionRequiredData {
+                id: id.into(),
+                kind: kind.to_string().into(),
+                level: level.into(),
             }),
         }
     }
@@ -95,6 +115,7 @@ impl PluginError {
                 });
             }
             Detail::RequirementNotMet(data) => serde_json::to_value(data)?,
+            Detail::InteractionRequired(data) => serde_json::to_value(data)?,
             Detail::ToolMissing(data) => serde_json::to_value(data)?,
         };
         serde_json::from_value(detail)
@@ -133,7 +154,20 @@ pub enum ServeError {
 
 #[cfg(test)]
 mod tests {
-    use super::shown_name;
+    use serde_json::json;
+
+    use super::{PluginError, shown_name};
+
+    #[test]
+    fn interaction_required_names_the_level_and_target() -> serde_json::Result<()> {
+        let error = PluginError::interaction_required("tenant", "t-1", "Sign in to t-1.");
+        assert_eq!(error.message(), "Sign in to t-1.");
+        assert_eq!(
+            serde_json::to_value(error.data()?)?,
+            json!({"kind": "interactionRequired", "level": "tenant", "id": "t-1"})
+        );
+        Ok(())
+    }
 
     #[test]
     fn shown_name_shows_only_an_identifier_of_64_bytes_or_fewer() {

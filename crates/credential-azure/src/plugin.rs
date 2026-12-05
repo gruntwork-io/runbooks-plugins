@@ -426,6 +426,7 @@ fn unusable_is_none(
             | ErrorKind::Expired
             | ErrorKind::RequirementNotMet
             | ErrorKind::AccessDenied
+            | ErrorKind::InteractionRequired
             | ErrorKind::Cancelled
             | ErrorKind::TimedOut
             | ErrorKind::Network
