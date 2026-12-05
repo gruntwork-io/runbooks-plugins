@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use runbooks_plugin_protocol::PROTOCOL_VERSION;
 use runbooks_plugin_protocol::credential::{
     ConfigureParams, ConfigureResult, ConfigureResultCloud, DetectParams, DetectResult, EnvResult,
-    ErrorKind, Field, FieldChoicesItem, Level, LevelChosen, Method, RequirementKind, SelectParams,
-    SelectResult, SignInParams, SignInResult, SignOutResult, Source, Target, TargetsParams,
-    TargetsResult,
+    ErrorKind, Field, FieldChoicesItem, Level, LevelChosen, Method, MethodUnavailable,
+    RequirementKind, SelectParams, SelectResult, SignInParams, SignInResult, SignOutResult, Source,
+    Target, TargetsParams, TargetsResult,
 };
 use runbooks_plugin_transport::{CredentialPlugin, OwnerOnly, PluginError, Prompts, shown_name};
 use serde_json::Map;
@@ -765,7 +765,10 @@ async fn configuration_choices(env: &HashMap<String, String>) -> Vec<FieldChoice
         .collect()
 }
 
-fn methods(configurations: Vec<FieldChoicesItem>) -> Vec<Method> {
+fn methods(
+    configurations: Vec<FieldChoicesItem>,
+    oauth_unavailable: Option<MethodUnavailable>,
+) -> Vec<Method> {
     let field = |name: &str, label: &str, secret: bool| Field {
         choices: Vec::new(),
         label: label.to_owned(),
@@ -796,7 +799,7 @@ fn methods(configurations: Vec<FieldChoicesItem>) -> Vec<Method> {
             label: "Google Sign-In".to_owned(),
             name: OAUTH.to_owned(),
             one_of: Vec::new(),
-            unavailable: None,
+            unavailable: oauth_unavailable,
         },
         Method {
             fields: vec![
@@ -938,7 +941,10 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
                 reach: None,
                 typed: None,
             }],
-            methods: methods(configuration_choices(&self.host.env).await),
+            methods: methods(
+                configuration_choices(&self.host.env).await,
+                oauth::unavailable(&self.host.env),
+            ),
             names: session::names(),
             protocol_version: PROTOCOL_VERSION.to_owned(),
             requirements: vec![RequirementKind::Scopes],
