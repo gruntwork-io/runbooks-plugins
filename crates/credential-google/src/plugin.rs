@@ -21,13 +21,15 @@ use crate::credential::{
     Credential, Document, DocumentError, MAX_DOCUMENT_BYTES, Origin, api_error, parse_document,
     parse_service_account_key,
 };
-use crate::files::{self, CREDENTIALS_FILE, ReadError};
+use crate::files::{self, CREDENTIALS_FILE, REGION_FILE, ReadError};
 use crate::gcloud::{ADC_LOGIN, Configuration, ConfigurationName, Root};
 use crate::oauth::{self, ClientFields, DEFAULT_SCOPES};
 use crate::session::{
     self, Candidate, ChosenConfiguration, Constraints, PROJECT, Prover, Session, invalid_params,
 };
-use crate::settings::Settings;
+use crate::settings::{
+    DEFAULT_REGION, MAX_NAME_BYTES, NotARegion, RegionChoice, Settings, region_field,
+};
 use crate::sources::{self, FoundVars, Prefix, VarCredential};
 
 /// The most projects `targets` lists, as the app did.
@@ -95,6 +97,8 @@ pub struct GooglePlugin<A> {
 struct State<A> {
     configured: Option<Configured<A>>,
     session: Option<Session>,
+    /// The region choice of the block's sign-in, as saved under `stateDir`.
+    region: RegionChoice,
     /// Display names from the last `targets`, so `select` can name a project.
     project_names: HashMap<String, String>,
 }
@@ -169,6 +173,7 @@ impl<A: GoogleApi> GooglePlugin<A> {
             state: Mutex::new(State {
                 configured: None,
                 session: None,
+                region: RegionChoice::Unset,
                 project_names: HashMap::new(),
             }),
         }
@@ -200,18 +205,30 @@ impl<A: GoogleApi> GooglePlugin<A> {
         }
     }
 
-    /// Proves `candidate` and makes it the block's credential.
+    /// Proves `candidate` and makes it the block's credential, with the
+    /// sign-in's region `choice`, which it saves so a resumed session keeps it.
     async fn sign_in_with(
         &self,
         candidate: Candidate,
+        choice: RegionChoice,
         constraints: &Constraints,
     ) -> Result<Session, PluginError> {
-        let Configured { api, settings, .. } = self.configured()?;
+        let Configured {
+            api,
+            settings,
+            state_dir,
+        } = self.configured()?;
+        let choice = settings.kept(choice);
         let session = self
             .prover(&api)
-            .prove(settings.apply(candidate), constraints)
+            .prove(settings.apply(candidate, &choice), constraints)
             .await?;
-        self.state().session = Some(session.clone());
+        save_choice(&state_dir, &choice, &self.host.owner_only).await?;
+        {
+            let mut state = self.state();
+            state.session = Some(session.clone());
+            state.region = choice;
+        }
         Ok(session)
     }
 
@@ -220,8 +237,12 @@ impl<A: GoogleApi> GooglePlugin<A> {
         fields: HashMap<String, String>,
         constraints: &Constraints,
     ) -> Result<Session, PluginError> {
-        let mut fields =
-            MethodFields::new(SERVICE_ACCOUNT, fields, &["key", "keyFile", "project"])?;
+        let mut fields = MethodFields::new(
+            SERVICE_ACCOUNT,
+            fields,
+            &["key", "keyFile", "project", DEFAULT_REGION],
+        )?;
+        let choice = region_field(fields.take_given(DEFAULT_REGION))?;
         let key = fields.take("key").map(Secret::new);
         let key_file = fields.take("keyFile");
         let project = fields.take("project");
@@ -255,7 +276,7 @@ impl<A: GoogleApi> GooglePlugin<A> {
             zone: None,
             configuration: None,
         };
-        self.sign_in_with(candidate, constraints).await
+        self.sign_in_with(candidate, choice, constraints).await
     }
 
     /// Google sign-in in the browser, asking for the block's required scopes,
@@ -266,8 +287,12 @@ impl<A: GoogleApi> GooglePlugin<A> {
         constraints: &Constraints,
         prompts: &Prompts,
     ) -> Result<Session, PluginError> {
-        let mut fields =
-            MethodFields::new(OAUTH, fields, &["clientId", "clientSecret", "clientFile"])?;
+        let mut fields = MethodFields::new(
+            OAUTH,
+            fields,
+            &["clientId", "clientSecret", "clientFile", DEFAULT_REGION],
+        )?;
+        let choice = region_field(fields.take_given(DEFAULT_REGION))?;
         let client = ClientFields {
             id: fields.take("clientId"),
             secret: fields.take("clientSecret").map(Secret::new),
@@ -289,7 +314,7 @@ impl<A: GoogleApi> GooglePlugin<A> {
             zone: None,
             configuration: None,
         };
-        self.sign_in_with(candidate, constraints).await
+        self.sign_in_with(candidate, choice, constraints).await
     }
 
     /// gcloud's configuration, the active one unless the field names one, with
@@ -300,7 +325,8 @@ impl<A: GoogleApi> GooglePlugin<A> {
         fields: HashMap<String, String>,
         constraints: &Constraints,
     ) -> Result<Session, PluginError> {
-        let mut fields = MethodFields::new(GCLOUD, fields, &["configuration"])?;
+        let mut fields = MethodFields::new(GCLOUD, fields, &["configuration", DEFAULT_REGION])?;
+        let choice = region_field(fields.take_given(DEFAULT_REGION))?;
         let requested = fields.take("configuration");
         let root = Root::resolve(&self.host.env).ok_or_else(|| {
             PluginError::new(
@@ -339,8 +365,12 @@ impl<A: GoogleApi> GooglePlugin<A> {
                 ),
             )
         })?;
-        self.sign_in_with(gcloud_candidate(document, configuration), constraints)
-            .await
+        self.sign_in_with(
+            gcloud_candidate(document, configuration),
+            choice,
+            constraints,
+        )
+        .await
     }
 
     /// Each credential a detection source holds, in the order to try them,
@@ -581,7 +611,8 @@ impl Refusals {
     }
 }
 
-/// A method's fields, refused if any is unknown. An empty field is absent.
+/// A method's fields, refused if any is unknown. An empty field is absent,
+/// except to [`MethodFields::take_given`].
 struct MethodFields(HashMap<String, String>);
 
 impl MethodFields {
@@ -608,10 +639,12 @@ impl MethodFields {
     }
 
     fn take(&mut self, name: &str) -> Option<String> {
-        self.0
-            .remove(name)
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty())
+        self.take_given(name).filter(|value| !value.is_empty())
+    }
+
+    /// The field's trimmed value, even when empty.
+    fn take_given(&mut self, name: &str) -> Option<String> {
+        self.0.remove(name).map(|value| value.trim().to_owned())
     }
 }
 
@@ -635,6 +668,58 @@ async fn read_document(
     parse(text).map_err(|error| invalid_params(format!("{what} {} {error}", path.display())))
 }
 
+/// The region choice a sign-in saved under `state_dir`, or none.
+async fn saved_choice(state_dir: &Path) -> Result<RegionChoice, PluginError> {
+    let path = state_dir.join(REGION_FILE);
+    let text = match files::read_text(&path, MAX_NAME_BYTES).await {
+        Ok(text) => Some(text),
+        Err(ReadError::NotFound) => None,
+        Err(error) => {
+            return Err(PluginError::new(
+                ErrorKind::Internal,
+                format!("The saved region {}: the file {error}", path.display()),
+            ));
+        }
+    };
+    RegionChoice::parse(text).map_err(|NotARegion| {
+        PluginError::new(
+            ErrorKind::Internal,
+            format!(
+                "The saved region {} is not a region name. Delete it and sign in again.",
+                path.display()
+            ),
+        )
+    })
+}
+
+/// Saves `choice` under `state_dir`, or removes the saved one when it is
+/// unset.
+async fn save_choice(
+    state_dir: &Path,
+    choice: &RegionChoice,
+    owner_only: &OwnerOnly,
+) -> Result<(), PluginError> {
+    let path = state_dir.join(REGION_FILE);
+    let (saved, failed) = match choice.text() {
+        None => (files::remove(state_dir, REGION_FILE).await, "deleted"),
+        Some(text) => (
+            files::write_private(state_dir, REGION_FILE, text.as_bytes(), owner_only)
+                .await
+                .map(|_path| ()),
+            "saved",
+        ),
+    };
+    saved.map_err(|error| {
+        PluginError::new(
+            ErrorKind::Internal,
+            format!(
+                "The region choice {} could not be {failed}: {error}",
+                path.display()
+            ),
+        )
+    })
+}
+
 fn methods() -> Vec<Method> {
     let field = |name: &str, label: &str, secret: bool| Field {
         choices: Vec::new(),
@@ -649,10 +734,11 @@ fn methods() -> Vec<Method> {
                 field("key", "Service account key (JSON)", true),
                 field("keyFile", "Key file", false),
                 field("project", "Project ID", false),
+                field(DEFAULT_REGION, "Default Region", false),
             ],
             label: "Service Account Key".to_owned(),
             name: SERVICE_ACCOUNT.to_owned(),
-            one_of: Vec::new(),
+            one_of: vec![vec!["key".to_owned(), "keyFile".to_owned()]],
             unavailable: None,
         },
         Method {
@@ -660,6 +746,7 @@ fn methods() -> Vec<Method> {
                 field("clientId", "OAuth client ID", false),
                 field("clientSecret", "OAuth client secret", true),
                 field("clientFile", "OAuth client file", false),
+                field(DEFAULT_REGION, "Default Region", false),
             ],
             label: "Google Sign-In".to_owned(),
             name: OAUTH.to_owned(),
@@ -667,7 +754,10 @@ fn methods() -> Vec<Method> {
             unavailable: None,
         },
         Method {
-            fields: vec![field("configuration", "gcloud configuration", false)],
+            fields: vec![
+                field("configuration", "gcloud configuration", false),
+                field(DEFAULT_REGION, "Default Region", false),
+            ],
             label: "gcloud Config".to_owned(),
             name: GCLOUD.to_owned(),
             one_of: Vec::new(),
@@ -758,6 +848,7 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
                     ),
                 )
             })?;
+        let region = saved_choice(&state_dir).await?;
         let ca_bundle = match &params.ca_bundle_file {
             None => None,
             Some(path) => Some(
@@ -779,11 +870,15 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
             NetworkError::Proxy => invalid_params(format!("proxy {error}")),
             NetworkError::Client => PluginError::new(ErrorKind::TlsError, error.to_string()),
         })?;
-        self.state().configured = Some(Configured {
-            api: Arc::new(api),
-            state_dir,
-            settings,
-        });
+        {
+            let mut state = self.state();
+            state.configured = Some(Configured {
+                api: Arc::new(api),
+                state_dir,
+                settings,
+            });
+            state.region = region;
+        }
         Ok(ConfigureResult {
             cloud: Some(ConfigureResultCloud::Gcp),
             driver_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -841,6 +936,7 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
         // A credential that fails, or lacks a required scope, is skipped for
         // the next.
         let mut refusals = Refusals::default();
+        let choice = self.state().region.clone();
         for lookup in lookups {
             let from = match &lookup {
                 Lookup::Vars { from, .. } => from.clone(),
@@ -849,7 +945,7 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
             for candidate in self.find(lookup).await {
                 let proved = match candidate {
                     Ok((var, candidate)) => self
-                        .sign_in_with(candidate, &constraints)
+                        .sign_in_with(candidate, choice.clone(), &constraints)
                         .await
                         .map_err(|error| (error, var)),
                     Err(error) => Err((error, None)),
@@ -948,24 +1044,29 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
         let state_dir = {
             let mut state = self.state();
             state.session = None;
+            state.region = RegionChoice::Unset;
             state.project_names.clear();
             state
                 .configured
                 .as_ref()
                 .map(|configured| configured.state_dir.clone())
         };
-        if let Some(state_dir) = state_dir {
-            files::remove(&state_dir, CREDENTIALS_FILE)
-                .await
-                .map_err(|error| {
-                    PluginError::new(
-                        ErrorKind::Internal,
-                        format!(
-                            "The credentials file under stateDir could not be deleted: {error}"
-                        ),
-                    )
-                })?;
+        let Some(state_dir) = state_dir else {
+            return Ok(SignOutResult(Map::new()));
+        };
+        let mut failed = Vec::new();
+        for name in [CREDENTIALS_FILE, REGION_FILE] {
+            if let Err(error) = files::remove(&state_dir, name).await {
+                failed.push(format!("{}: {error}", state_dir.join(name).display()));
+            }
         }
-        Ok(SignOutResult(Map::new()))
+        if failed.is_empty() {
+            Ok(SignOutResult(Map::new()))
+        } else {
+            Err(PluginError::new(
+                ErrorKind::Internal,
+                format!("Signing out could not delete {}", failed.join("; ")),
+            ))
+        }
     }
 }

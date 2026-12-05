@@ -6,11 +6,12 @@ use runbooks_plugin_transport::{PluginError, shown_name};
 
 use crate::session::{Candidate, invalid_params};
 
-const DEFAULT_REGION: &str = "defaultRegion";
+pub(crate) const DEFAULT_REGION: &str = "defaultRegion";
 const DEFAULT_ZONE: &str = "defaultZone";
+const REGION: &str = "region, such as us-central1";
 /// Compute Engine's rule for a name, which its regions and zones follow.
 const NAME_RULE: &str = "up to 63 lower case letters, digits and hyphens, starting with a letter and ending with a letter or digit";
-const MAX_NAME_BYTES: usize = 63;
+pub(crate) const MAX_NAME_BYTES: usize = 63;
 
 /// The block's `defaultRegion` and `defaultZone`.
 #[derive(Clone, Debug, Default)]
@@ -27,7 +28,7 @@ impl Settings {
     /// Kind `invalidParams`, naming each setting the plugin doesn't know and
     /// each value that isn't a region or zone name. It never shows a value.
     pub(crate) fn parse(mut settings: HashMap<String, String>) -> Result<Self, PluginError> {
-        let region = take(&mut settings, DEFAULT_REGION, "region, such as us-central1");
+        let region = take(&mut settings, DEFAULT_REGION, REGION);
         let zone = take(&mut settings, DEFAULT_ZONE, "zone, such as us-central1-a");
         let mut unknown: Vec<&str> = settings.keys().map(|name| shown_name(name)).collect();
         unknown.sort_unstable();
@@ -50,14 +51,90 @@ impl Settings {
     }
 
     /// The block's region and zone each win over the ones that came with the
-    /// credential, as in the app.
-    pub(crate) fn apply(&self, candidate: Candidate) -> Candidate {
+    /// credential, as in the app. A sign-in's region choice wins over the
+    /// block's region.
+    pub(crate) fn apply(&self, candidate: Candidate, choice: &RegionChoice) -> Candidate {
+        let region = match choice {
+            RegionChoice::Unset => self.region.clone().or(candidate.region),
+            RegionChoice::Cleared => candidate.region,
+            RegionChoice::Picked(region) => Some(region.0.clone()),
+        };
         Candidate {
-            region: self.region.clone().or(candidate.region),
+            region,
             zone: self.zone.clone().or(candidate.zone),
             ..candidate
         }
     }
+
+    /// `choice`, unless it picks the block's own region: a field equal to
+    /// the setting is no pick.
+    pub(crate) fn kept(&self, choice: RegionChoice) -> RegionChoice {
+        match choice {
+            RegionChoice::Picked(region) if self.region.as_ref() == Some(&region.0) => {
+                RegionChoice::Unset
+            }
+            choice @ (RegionChoice::Unset | RegionChoice::Cleared | RegionChoice::Picked(_)) => {
+                choice
+            }
+        }
+    }
+}
+
+/// What a sign-in's `defaultRegion` field says about the run's region.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RegionChoice {
+    /// No field: the block's region applies.
+    Unset,
+    /// An empty field: no region from the block, so the credential's own
+    /// applies.
+    Cleared,
+    /// A region, which wins over the block's and the credential's.
+    Picked(RegionName),
+}
+
+/// A region name that [`RegionChoice::parse`] checked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RegionName(String);
+
+/// Text that is neither empty nor a region name.
+#[derive(Debug)]
+pub(crate) struct NotARegion;
+
+impl RegionChoice {
+    /// The choice `text` makes: none, empty, or a region name.
+    pub(crate) fn parse(text: Option<String>) -> Result<Self, NotARegion> {
+        match text {
+            None => Ok(Self::Unset),
+            Some(text) if text.is_empty() => Ok(Self::Cleared),
+            Some(text) if is_name(&text) => Ok(Self::Picked(RegionName(text))),
+            Some(_) => Err(NotARegion),
+        }
+    }
+
+    /// The text that [`RegionChoice::parse`] reads back as this choice, or
+    /// `None` for no text.
+    pub(crate) fn text(&self) -> Option<&str> {
+        match self {
+            Self::Unset => None,
+            Self::Cleared => Some(""),
+            Self::Picked(region) => Some(&region.0),
+        }
+    }
+}
+
+/// A sign-in method's `defaultRegion` field, trimmed, and absent when not
+/// given.
+///
+/// # Errors
+///
+/// Kind `invalidParams` when it is neither empty nor a region name. It never
+/// shows the value.
+pub(crate) fn region_field(value: Option<String>) -> Result<RegionChoice, PluginError> {
+    RegionChoice::parse(value).map_err(|NotARegion| {
+        invalid_params(format!(
+            "The {DEFAULT_REGION} field must be empty or a Google Cloud {REGION}: {NAME_RULE}"
+        ))
+    })
 }
 
 /// Removes setting `name`, which must be a Google Cloud `what`.

@@ -1,8 +1,9 @@
 use serde_json::{Value, json};
 
 use crate::support::{
-    App, BARE_TOKEN, TestResult, USER_ADC, at, configure_params, detect, env_value, gcloud_root,
-    google, rsa_key, sa_key, sign_in,
+    App, BARE_TOKEN, OAUTH_CLIENT_ID, TestResult, USER_ADC, USER_CLIENT_SECRET, USER_REFRESH_TOKEN,
+    WAIT, at, configure_params, detect, env_value, gcloud_root, google, query, redirect, rsa_key,
+    sa_key, sign_in, start_oauth,
 };
 
 const REGION_NAMES: [&str; 3] = [
@@ -202,6 +203,119 @@ async fn an_unknown_setting_or_a_bad_value_is_refused_by_name() -> TestResult {
             "{message}"
         );
         app.error("env", json!({}), "notConfigured").await?;
+    }
+    Ok(())
+}
+
+/// A sign-in's region wins over the block's and the credential's, and leaves
+/// the zone alone. An empty one is no region from the block, so the
+/// credential's applies.
+#[tokio::test]
+async fn a_sign_ins_region_wins_over_the_blocks_and_the_credentials() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let root = gcloud_root(dir.path(), Some(USER_ADC))?;
+    let key = sa_key(&rsa_key()?);
+    for (n, (method, fields, region, zone)) in [
+        (
+            "gcloud",
+            json!({"defaultRegion": "asia-south1"}),
+            Some("asia-south1"),
+            Some("europe-west1-b"),
+        ),
+        (
+            "service_account",
+            json!({"key": key, "defaultRegion": " asia-south1 "}),
+            Some("asia-south1"),
+            None,
+        ),
+        (
+            "gcloud",
+            json!({"defaultRegion": ""}),
+            Some("europe-west1"),
+            Some("europe-west1-b"),
+        ),
+        (
+            "service_account",
+            json!({"key": key, "defaultRegion": ""}),
+            None,
+            None,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut app = App::start(&[("CLOUDSDK_CONFIG", &root)], &google())?;
+        let settings = json!({"defaultRegion": "us-east1"});
+        app.configure_with(&dir.path().join(n.to_string()), &settings)
+            .await?;
+        app.ok("signIn", "signInResult", sign_in(method, &fields))
+            .await?;
+        let env = app.ok("env", "envResult", json!({})).await?;
+        assert_eq!(
+            region_and_zone(&env),
+            expected(region, zone),
+            "{method} {fields}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_browser_sign_in_takes_a_region() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let google = google();
+    google.code("4/0-code", Ok(Some(USER_REFRESH_TOKEN)));
+    for (n, region) in [Some("asia-south1"), None].into_iter().enumerate() {
+        let mut app = App::start(&[], &google)?;
+        app.configure_with(
+            &dir.path().join(n.to_string()),
+            &json!({"defaultRegion": "us-east1"}),
+        )
+        .await?;
+        let fields = json!({"clientId": OAUTH_CLIENT_ID, "clientSecret": USER_CLIENT_SECRET, "defaultRegion": region.unwrap_or_default()});
+        let (id, url) = start_oauth(&mut app, sign_in("oauth", &fields)).await?;
+        let state = query(&url, "state").ok_or("no state")?;
+        redirect(&url, &format!("state={state}&code=4%2F0-code&scope=openid")).await?;
+        let response = app.response("signIn", id, WAIT).await?;
+        assert!(response.get("result").is_some(), "{response}");
+        let env = app.ok("env", "envResult", json!({})).await?;
+        assert_eq!(region_and_zone(&env), expected(region, None), "{region:?}");
+    }
+    Ok(())
+}
+
+/// Each method checks the region before it reads or opens anything, and the
+/// error never shows the value.
+#[tokio::test]
+async fn a_sign_in_refuses_a_region_that_is_not_one_by_name() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut app = App::start(&[], &google())?;
+    app.configure(dir.path()).await?;
+    let region = "SENTINEL-REGION";
+    for (method, fields) in [
+        (
+            "service_account",
+            json!({"keyFile": "/abs/path/key.json", "defaultRegion": region}),
+        ),
+        (
+            "oauth",
+            json!({"clientId": OAUTH_CLIENT_ID, "clientSecret": USER_CLIENT_SECRET, "defaultRegion": region}),
+        ),
+        (
+            "gcloud",
+            json!({"configuration": "default", "defaultRegion": region}),
+        ),
+    ] {
+        let error = app
+            .error("signIn", sign_in(method, &fields), "invalidParams")
+            .await?;
+        let message = at(&error, "/message");
+        let message = message.as_str().unwrap_or_default();
+        assert!(
+            message.starts_with("The defaultRegion field must be empty or a Google Cloud region"),
+            "{method}: {message}"
+        );
+        assert!(!message.to_lowercase().contains("sentinel"), "{message}");
     }
     Ok(())
 }
