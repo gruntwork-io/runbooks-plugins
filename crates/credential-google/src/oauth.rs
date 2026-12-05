@@ -163,7 +163,9 @@ async fn read_client_file(
     })
 }
 
-fn expand_home(path: &str, env: &HashMap<String, String>) -> Option<PathBuf> {
+/// `path` with a leading `~` as the home directory in `env`; none when it
+/// has one and `env` names no home.
+pub(crate) fn expand_home(path: &str, env: &HashMap<String, String>) -> Option<PathBuf> {
     let rest = match path {
         "~" => "",
         _ => match path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {

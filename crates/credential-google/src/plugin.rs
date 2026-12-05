@@ -25,7 +25,7 @@ use crate::credential::{
 };
 use crate::files::{self, CREDENTIALS_FILE, REGION_FILE, ReadError};
 use crate::gcloud::{ADC_LOGIN, Configuration, ConfigurationName, Root};
-use crate::oauth::{self, ClientFields, DEFAULT_SCOPES};
+use crate::oauth::{self, ClientFields, DEFAULT_SCOPES, expand_home};
 use crate::session::{
     self, Candidate, ChosenConfiguration, Constraints, PROJECT, Prover, Session, invalid_params,
 };
@@ -253,7 +253,11 @@ impl<A: GoogleApi> GooglePlugin<A> {
             (Some(key), None) => parse_service_account_key(key.expose().to_owned())
                 .map_err(|error| invalid_params(format!("The key field {error}")))?,
             (None, Some(path)) => {
-                let path = PathBuf::from(path);
+                let path = expand_home(&path, &self.host.env).ok_or_else(|| {
+                    invalid_params(
+                        "keyFile starts with ~, but no home directory is set to expand it",
+                    )
+                })?;
                 if !path.is_absolute() {
                     return Err(invalid_params(format!(
                         "keyFile must be an absolute path, not {}",
