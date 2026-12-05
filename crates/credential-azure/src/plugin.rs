@@ -18,15 +18,16 @@ use std::sync::OnceLock;
 
 use runbooks_plugin_protocol::credential::{
     ConfigureParams, ConfigureResult, DetectParams, DetectResult, EnvResult, ErrorKind,
-    SelectParams, SelectResult, SignInParams, SignInResult, SignOutResult, Source, TargetsParams,
-    TargetsResult,
+    ReachParams, ReachResult, ReachStatus, ReachTarget, SelectParams, SelectResult, SignInParams,
+    SignInResult, SignOutResult, Source, TargetsParams, TargetsResult,
 };
 use runbooks_plugin_transport::{CredentialPlugin, PluginError, Prompts};
 use serde_json::Map;
 use time::OffsetDateTime;
 use tokio::sync::{Mutex, oneshot};
+use tokio::task::JoinSet;
 
-use crate::az::{Az, AzDir, Interactive, Listing, Refusal, Token};
+use crate::az::{Az, AzDir, Interactive, Listing, Refusal, Token, TokenError};
 use crate::choose::{self, Choice, Pins, Resolution, TenantPin};
 use crate::claims::Principal;
 use crate::cloud::Cloud;
@@ -539,6 +540,69 @@ async fn renew<A: Az>(
     Ok(az.token(dir, None).await?.expires_at)
 }
 
+/// Most token requests one `reach` runs at once.
+pub const REACH_AT_ONCE: usize = 4;
+
+/// A token request in `dir` for each of `tenants`, answered in their order.
+///
+/// # Errors
+///
+/// `internal` if a request's task panicked.
+async fn tokens<A: Az>(
+    az: &A,
+    dir: &AzDir,
+    tenants: &[TenantId],
+) -> Result<Vec<Result<Token, TokenError>>, PluginError> {
+    let mut waiting = tenants.iter().enumerate();
+    let mut running = JoinSet::new();
+    let mut answers = Vec::with_capacity(tenants.len());
+    loop {
+        while running.len() < REACH_AT_ONCE
+            && let Some((n, tenant)) = waiting.next()
+        {
+            let (az, dir, tenant) = (az.clone(), dir.clone(), TenantRef::Id(tenant.clone()));
+            running.spawn(async move { (n, az.token(&dir, Some(&tenant)).await) });
+        }
+        let Some(answer) = running.join_next().await else {
+            break;
+        };
+        answers.push(answer.map_err(|error| {
+            PluginError::new(
+                ErrorKind::Internal,
+                format!("a token request stopped: {error}"),
+            )
+        })?);
+    }
+    answers.sort_by_key(|(n, _)| *n);
+    Ok(answers.into_iter().map(|(_, answer)| answer).collect())
+}
+
+/// What `reach` says of `tenant`, from its token request.
+fn reach_target(
+    tenant: &TenantId,
+    name: Option<String>,
+    token: Result<Token, TokenError>,
+) -> ReachTarget {
+    let (status, message) = match token {
+        Ok(_) => (ReachStatus::Reachable, None),
+        Err(failed) => {
+            let status = match failed.refusal {
+                Some(Refusal::NeedsMfa) => ReachStatus::NeedsMfa,
+                Some(Refusal::NeedsSignIn) => ReachStatus::NeedsSignIn,
+                Some(Refusal::NoAccess) => ReachStatus::NoAccess,
+                None => ReachStatus::Unknown,
+            };
+            (status, Some(failed.error.message().to_owned()))
+        }
+    };
+    ReachTarget {
+        id: tenant.as_str().to_owned(),
+        message,
+        name,
+        status,
+    }
+}
+
 /// Signs `session` in to `tenant`, makes `subscription`, or with none the
 /// tenant, the default for a bare `az`, and checks the required roles there.
 ///
@@ -882,6 +946,24 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
         let expires_at = session.expires_at().map(Into::into);
         drop(held);
         Ok(EnvResult { expires_at, values })
+    }
+
+    async fn reach(&self, params: ReachParams) -> Result<ReachResult, PluginError> {
+        let configured = self.configured()?;
+        let tenants = params::reach_ids(&params)?;
+        let held = self.session.lock().await;
+        let session = held.as_ref().ok_or_else(not_signed_in)?;
+        let tokens = tokens(&configured.az, &session.dir, &tenants).await?;
+        let targets = tenants
+            .iter()
+            .zip(tokens)
+            .map(|(tenant, token)| {
+                let name = session.tenant(tenant).and_then(|t| t.name.clone());
+                reach_target(tenant, name, token)
+            })
+            .collect();
+        drop(held);
+        Ok(ReachResult { targets })
     }
 
     async fn sign_out(&self) -> Result<SignOutResult, PluginError> {

@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use runbooks_plugin_protocol::credential::{
-    ErrorKind, Pins as WirePins, Requirement, RequirementRolesItem,
+    ErrorKind, Pins as WirePins, ReachParams, Requirement, RequirementRolesItem,
 };
 use runbooks_plugin_transport::{PluginError, shown_name};
 
@@ -255,6 +255,40 @@ pub(crate) fn service_principal(
 /// A `select` call's choice: a tenant, and a subscription or, from a null,
 /// none: a tenant-level sign-in.
 ///
+/// Most ids one `reach` takes.
+pub const MAX_REACH_IDS: usize = 100;
+
+/// The tenants a `reach` asks about.
+///
+/// # Errors
+///
+/// `invalidParams` for a level other than the tenant level, more than
+/// [`MAX_REACH_IDS`] ids, or an id that is not a GUID.
+pub(crate) fn reach_ids(params: &ReachParams) -> Result<Vec<TenantId>, PluginError> {
+    let invalid =
+        |problem: String| PluginError::new(ErrorKind::InvalidParams, format!("reach: {problem}"));
+    if params.level != TENANT_LEVEL {
+        return Err(invalid(format!(
+            "level {} does not offer reach: only {TENANT_LEVEL} does",
+            shown_name(&params.level)
+        )));
+    }
+    if params.ids.len() > MAX_REACH_IDS {
+        return Err(invalid(format!(
+            "ids holds {} ids, more than {MAX_REACH_IDS}",
+            params.ids.len()
+        )));
+    }
+    params
+        .ids
+        .iter()
+        .map(|id| {
+            TenantId::parse(id)
+                .ok_or_else(|| invalid(format!("ids holds {}, not a tenant id", shown_name(id))))
+        })
+        .collect()
+}
+
 /// # Errors
 ///
 /// `invalidParams` for a level the plugin does not declare, a missing

@@ -4,8 +4,8 @@ use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use runbooks_credential_azure::AzurePlugin;
 use runbooks_credential_azure::az::{Interactive, Refusal, Tenant};
+use runbooks_credential_azure::{AzurePlugin, MAX_REACH_IDS, REACH_AT_ONCE};
 use runbooks_plugin_protocol::credential::{ConfigureResult, ErrorKind};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -135,6 +135,8 @@ async fn configure_offers_the_methods_levels_and_every_name() -> TestResult {
         .collect();
     assert_eq!(levels, ["tenant", "subscription"]);
     assert_eq!(at(&result, "/levels/0/optional"), Value::Null);
+    assert_eq!(at(&result, "/levels/0/reach"), true);
+    assert_eq!(at(&result, "/levels/1/reach"), Value::Null);
     assert_eq!(
         at(&result, "/levels/1/optional"),
         true,
@@ -724,6 +726,89 @@ async fn a_tenant_missing_from_the_profile_needs_a_sign_in_to_it() -> TestResult
         json!({"kind": "interactionRequired", "level": "tenant", "id": FABRIKAM})
     );
     assert_eq!(fixture.az.world().default, None);
+    Ok(())
+}
+
+/// reach answers for each tenant asked, in order, with names from the
+/// sign-in's list, and changes nothing.
+#[tokio::test]
+async fn reach_says_whether_each_tenant_gives_a_token() -> TestResult {
+    const UNLISTED: &str = "44444444-4444-4444-8444-444444444444";
+    const DENIED: &str = "55555555-5555-4555-8555-555555555555";
+    let mut world = World::two_tenants()?;
+    world
+        .refusals
+        .insert(tenant_id(FABRIKAM)?, Refusal::NeedsMfa);
+    world.refusals.insert(tenant_id(DENIED)?, Refusal::NoAccess);
+    let mut fixture = Fixture::new(world).await?;
+    sign_in(&mut fixture, &json!({})).await?;
+    let (calls, default) = {
+        let world = fixture.az.world();
+        (world.calls.len(), world.default.clone())
+    };
+
+    let ids = [FABRIKAM, CONTOSO, UNLISTED, DENIED];
+    let targets = at(&reach(&mut fixture, json!(ids)).await?, "/targets");
+    let answers: Vec<(Value, Value, Value, bool)> = targets
+        .as_array()
+        .ok_or("targets")?
+        .iter()
+        .map(|t| {
+            let has_message = at(t, "/message").as_str().is_some_and(|m| !m.is_empty());
+            (at(t, "/id"), at(t, "/status"), at(t, "/name"), has_message)
+        })
+        .collect();
+    assert_eq!(
+        answers,
+        [
+            (json!(FABRIKAM), json!("needsMfa"), json!("Fabrikam"), true),
+            (json!(CONTOSO), json!("reachable"), json!("Contoso"), false),
+            (json!(UNLISTED), json!("unknown"), Value::Null, true),
+            (json!(DENIED), json!("noAccess"), Value::Null, true),
+        ]
+    );
+    let world = fixture.az.world();
+    assert_eq!((world.calls.len(), world.default.clone()), (calls, default));
+    Ok(())
+}
+
+#[tokio::test]
+async fn reach_asks_for_a_bounded_number_of_tokens_at_once() -> TestResult {
+    let mut fixture = Fixture::new(World::two_tenants()?).await?;
+    sign_in(&mut fixture, &json!({})).await?;
+    fixture.az.world().most_tokens_running = 0;
+    let ids: Vec<String> = (0..=2 * REACH_AT_ONCE)
+        .map(|n| format!("00000000-0000-4000-8000-{n:012}"))
+        .collect();
+    reach(&mut fixture, json!(ids)).await?;
+    assert_eq!(fixture.az.world().most_tokens_running, REACH_AT_ONCE);
+    Ok(())
+}
+
+async fn reach(fixture: &mut Fixture, ids: Value) -> Result<Value, Box<dyn Error>> {
+    let params = json!({"level": "tenant", "ids": ids});
+    let result = fixture.app.result("reach", params).await?;
+    assert_valid("reachResult", &result)?;
+    Ok(result)
+}
+
+#[tokio::test]
+async fn reach_refuses_what_it_cannot_check() -> TestResult {
+    let mut fixture = Fixture::new(World::two_tenants()?).await?;
+    let tenant = json!({"level": "tenant", "ids": [CONTOSO]});
+    let response = fixture.app.call("reach", tenant.clone()).await?;
+    assert_eq!(error_kind(&response), Some("notSignedIn"), "{response}");
+    sign_in(&mut fixture, &json!({})).await?;
+    let too_many = vec![CONTOSO; MAX_REACH_IDS + 1];
+    for params in [
+        json!({"level": "subscription", "ids": [PROD]}),
+        json!({"level": "tenant", "ids": ["contoso.onmicrosoft.com"]}),
+        json!({"level": "tenant", "ids": too_many}),
+    ] {
+        let response = fixture.app.call("reach", params.clone()).await?;
+        assert_eq!(error_kind(&response), Some("invalidParams"), "{params}");
+    }
+    reach(&mut fixture, json!(vec![CONTOSO; MAX_REACH_IDS])).await?;
     Ok(())
 }
 

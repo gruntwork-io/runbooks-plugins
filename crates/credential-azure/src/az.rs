@@ -259,7 +259,7 @@ impl From<PluginError> for TokenError {
 
 /// The Azure CLI, in Azure's terms. Every call names the config directory
 /// of the sign-in it is about. Dropping a call's future stops its `az`.
-pub trait Az: Send + Sync + 'static {
+pub trait Az: Clone + Send + Sync + 'static {
     /// # Errors
     ///
     /// `toolMissing` when there is no `az` to run: the error every other

@@ -100,6 +100,9 @@ pub(crate) struct World {
     pub principals: HashMap<TenantId, Principal>,
     /// The tenants that refuse a token, and why.
     pub refusals: HashMap<TenantId, Refusal>,
+    pub tokens_running: usize,
+    /// The most token requests that were running at once.
+    pub most_tokens_running: usize,
     pub domains: HashMap<String, TenantId>,
     pub accounts: Accounts,
     pub listed: Vec<Tenant>,
@@ -128,6 +131,8 @@ impl World {
                 )?,
             )]),
             refusals: HashMap::new(),
+            tokens_running: 0,
+            most_tokens_running: 0,
             domains: HashMap::from([("contoso.onmicrosoft.com".to_owned(), tenant_id(CONTOSO)?)]),
             accounts: Accounts {
                 subscriptions: vec![subscription(PROD, "Prod", CONTOSO)?],
@@ -374,16 +379,17 @@ impl Az for FakeAz {
         future::ready(self.log_in_service_principal(dir, principal))
     }
 
-    fn token(
-        &self,
-        dir: &AzDir,
-        tenant: Option<&TenantRef>,
-    ) -> impl Future<Output = Result<Token, TokenError>> + Send {
-        future::ready(
-            signed_in(dir)
-                .map_err(TokenError::from)
-                .and_then(|()| self.token_in(tenant)),
-        )
+    async fn token(&self, dir: &AzDir, tenant: Option<&TenantRef>) -> Result<Token, TokenError> {
+        {
+            let mut world = self.world();
+            world.tokens_running += 1;
+            world.most_tokens_running = world.most_tokens_running.max(world.tokens_running);
+        }
+        tokio::task::yield_now().await;
+        self.world().tokens_running -= 1;
+        signed_in(dir)
+            .map_err(TokenError::from)
+            .and_then(|()| self.token_in(tenant))
     }
 
     fn accounts(
