@@ -484,6 +484,7 @@ async fn establish<A: Az>(
         home,
         tenants,
         subscriptions: accounts.subscriptions,
+        defaults: accounts.defaults,
         pins,
         roles: constraints.roles.clone(),
         stage: Stage::Choosing { tenant: None },
@@ -513,20 +514,34 @@ async fn renew<A: Az>(
 
 /// Signs `session` in to `tenant`, makes `subscription`, or with none the
 /// tenant, the default for a bare `az`, and checks the required roles there.
+///
+/// # Errors
+///
+/// `interactionRequired` with no subscription in a tenant the login holds
+/// no account in.
 async fn commit<A: Az>(
     az: &A,
     session: &Session,
     tenant: &TenantId,
     subscription: Option<&SubscriptionId>,
 ) -> Result<Chosen, PluginError> {
+    let account = match subscription {
+        Some(subscription) => subscription,
+        None => session.defaults.get(tenant).ok_or_else(|| {
+            PluginError::interaction_required(
+                TENANT_LEVEL,
+                tenant.as_str(),
+                format!(
+                    "Sign in to tenant {tenant} to use it: this sign-in holds no account there."
+                ),
+            )
+        })?,
+    };
     let principal = az
         .token(&session.dir, Some(&TenantRef::Id(tenant.clone())))
         .await?
         .principal;
-    match subscription {
-        Some(subscription) => az.set_subscription(&session.dir, subscription).await?,
-        None => az.set_tenant(&session.dir, tenant).await?,
-    }
+    az.set_subscription(&session.dir, account).await?;
     check_roles(az, &session.dir, &principal, &session.roles, subscription).await?;
     let tenant = session
         .tenant(tenant)

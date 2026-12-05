@@ -2,7 +2,7 @@
 //! [`AzCli`] answers by running `az` as a child process with the sign-in's
 //! own config directory, and turns its output into those terms.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::fmt;
 use std::future::Future;
@@ -164,8 +164,10 @@ pub struct Subscription {
 pub struct Accounts {
     /// Enabled subscriptions.
     pub subscriptions: Vec<Subscription>,
-    /// Every tenant the login holds, including those with no subscription.
-    pub tenants: Vec<TenantId>,
+    /// Every tenant the login holds, including those with no subscription,
+    /// with the account that makes it a bare `az`'s default: its
+    /// tenant-level entry, else one of its subscriptions, enabled ones first.
+    pub defaults: BTreeMap<TenantId, SubscriptionId>,
 }
 
 /// A tenant the login can see.
@@ -247,15 +249,6 @@ pub trait Az: Send + Sync + 'static {
         &self,
         dir: &AzDir,
         subscription: &SubscriptionId,
-    ) -> impl Future<Output = Result<(), PluginError>> + Send;
-
-    /// Makes `tenant` the default for a bare `az` in `dir`, through an
-    /// account of it in the login's profile: its tenant-level entry, else one
-    /// of its subscriptions, enabled ones first.
-    fn set_tenant(
-        &self,
-        dir: &AzDir,
-        tenant: &TenantId,
     ) -> impl Future<Output = Result<(), PluginError>> + Send;
 
     /// The names, in lower case, of the roles `principal` holds at `scope`:
@@ -653,16 +646,6 @@ impl Az for AzCli {
             .map(drop)
     }
 
-    async fn set_tenant(&self, dir: &AzDir, tenant: &TenantId) -> Result<(), PluginError> {
-        let raw: Vec<RawAccount> = self
-            .run_json(dir, "az account list", &["account", "list", "--all"])
-            .await?;
-        match tenant_default(&raw, tenant) {
-            Some(account) => self.set_subscription(dir, &account).await,
-            None => Ok(()),
-        }
-    }
-
     async fn role_names(
         &self,
         dir: &AzDir,
@@ -721,14 +704,21 @@ struct RawAccount {
 const TENANT_LEVEL_NAME: &str = "N/A(tenant level account)";
 
 fn accounts_of(raw: Vec<RawAccount>) -> Accounts {
-    let mut accounts = Accounts::default();
+    let held: BTreeSet<TenantId> = raw
+        .iter()
+        .filter_map(|account| account.tenant_id.as_deref().and_then(TenantId::parse))
+        .collect();
+    let mut accounts = Accounts {
+        subscriptions: Vec::new(),
+        defaults: held
+            .into_iter()
+            .filter_map(|tenant| Some((tenant.clone(), tenant_default(&raw, &tenant)?)))
+            .collect(),
+    };
     for account in raw {
         let Some(tenant_id) = account.tenant_id.as_deref().and_then(TenantId::parse) else {
             continue;
         };
-        if !accounts.tenants.contains(&tenant_id) {
-            accounts.tenants.push(tenant_id.clone());
-        }
         let tenant_level = is_tenant_level(&account, &tenant_id);
         let Some(id) = account.id.as_deref().and_then(SubscriptionId::parse) else {
             continue;
@@ -1015,7 +1005,7 @@ mod tests {
 
     use super::{
         DeviceCode, RawAccount, Tail, TenantId, accounts_of, failure, parse_device_code,
-        read_capped, read_stderr, tenant_default,
+        read_capped, read_stderr,
     };
 
     #[test]
@@ -1193,7 +1183,7 @@ mod tests {
             .map(|s| s.name.as_str())
             .collect();
         assert_eq!(names, ["Prod"]);
-        let tenants: Vec<&str> = accounts.tenants.iter().map(TenantId::as_str).collect();
+        let tenants: Vec<&str> = accounts.defaults.keys().map(TenantId::as_str).collect();
         assert_eq!(tenants, [tenant, guest]);
         Ok(())
     }
@@ -1213,20 +1203,20 @@ mod tests {
             {"id": guest.to_uppercase(), "name": "N/A(tenant level account)", "tenantId": guest},
             {"id": "44444444-4444-4444-4444-444444444444", "name": "Gone", "tenantId": lapsed, "state": "Disabled"},
         ]))?;
-        let default = |tenant: &str| -> Result<Option<String>, Box<dyn std::error::Error>> {
-            let tenant = TenantId::parse(tenant).ok_or("not a tenant id")?;
-            Ok(tenant_default(&raw, &tenant).map(|id| id.to_string()))
-        };
+        let accounts = accounts_of(raw);
+        let defaults: Vec<(&str, &str)> = accounts
+            .defaults
+            .iter()
+            .map(|(tenant, account)| (tenant.as_str(), account.as_str()))
+            .collect();
         assert_eq!(
-            default(home)?.as_deref(),
-            Some("11111111-1111-1111-1111-111111111111")
+            defaults,
+            [
+                (lapsed, "44444444-4444-4444-4444-444444444444"),
+                (home, "11111111-1111-1111-1111-111111111111"),
+                (guest, guest),
+            ]
         );
-        assert_eq!(default(guest)?.as_deref(), Some(guest));
-        assert_eq!(
-            default(lapsed)?.as_deref(),
-            Some("44444444-4444-4444-4444-444444444444")
-        );
-        assert_eq!(default("55555555-5555-4555-8555-555555555555")?, None);
         Ok(())
     }
 

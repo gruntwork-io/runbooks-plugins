@@ -125,7 +125,6 @@ async fn a_federated_sign_in_resumes_from_its_token_file() -> TestResult {
                 Call::SetCloud { .. }
                 | Call::Login { .. }
                 | Call::SetSubscription { .. }
-                | Call::SetTenant { .. }
                 | Call::RefreshAccounts { .. } => None,
             })
             .collect();
@@ -183,7 +182,6 @@ async fn another_clouds_values_or_a_changed_secret_are_no_login() -> TestResult 
         Call::SetCloud { .. }
         | Call::Login { .. }
         | Call::SetSubscription { .. }
-        | Call::SetTenant { .. }
         | Call::RefreshAccounts { .. } => None,
     });
     assert_eq!(

@@ -1,7 +1,7 @@
 //! One block's sign-in: who, through which method, what it can see, and
 //! what is chosen. Building its identity and its env is pure.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use runbooks_plugin_protocol::credential::{
     EnvValue, EnvValueKind, EnvValueToItem, Identity, IdentityKind,
@@ -13,7 +13,7 @@ use crate::choose::{Pins, subscription_target, tenant_target};
 use crate::claims::{Principal, PrincipalKind};
 use crate::cloud::Cloud;
 use crate::describe::{SUBSCRIPTION_LEVEL, TENANT_LEVEL};
-use crate::ids::TenantId;
+use crate::ids::{SubscriptionId, TenantId};
 use crate::roles::RoleRequirement;
 use crate::service_principal::{Credential, FederatedToken, ServicePrincipal};
 
@@ -56,6 +56,9 @@ pub(crate) struct Session {
     pub home: Principal,
     pub tenants: Vec<Tenant>,
     pub subscriptions: Vec<Subscription>,
+    /// Each tenant the login holds, with the account that makes it a bare
+    /// `az`'s default.
+    pub defaults: BTreeMap<TenantId, SubscriptionId>,
     pub pins: Pins,
     pub roles: Vec<RoleRequirement>,
     pub stage: Stage,
