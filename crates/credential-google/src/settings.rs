@@ -11,7 +11,7 @@ const DEFAULT_ZONE: &str = "defaultZone";
 const REGION: &str = "region, such as us-central1";
 /// Compute Engine's rule for a name, which its regions and zones follow.
 const NAME_RULE: &str = "up to 63 lower case letters, digits and hyphens, starting with a letter and ending with a letter or digit";
-const MAX_NAME_BYTES: usize = 63;
+pub(crate) const MAX_NAME_BYTES: usize = 63;
 
 /// The block's `defaultRegion` and `defaultZone`.
 #[derive(Clone, Debug, Default)]
@@ -91,6 +91,16 @@ impl RegionChoice {
             Some(text) if text.is_empty() => Ok(Self::Cleared),
             Some(text) if is_name(&text) => Ok(Self::Picked(text)),
             Some(_) => Err(NotARegion),
+        }
+    }
+
+    /// The text that [`RegionChoice::parse`] reads back as this choice, or
+    /// `None` for no text.
+    pub(crate) fn text(&self) -> Option<&str> {
+        match self {
+            Self::Unset => None,
+            Self::Cleared => Some(""),
+            Self::Picked(region) => Some(region),
         }
     }
 }

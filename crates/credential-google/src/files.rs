@@ -13,6 +13,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// The file under `stateDir` that holds this block's credentials document.
 pub(crate) const CREDENTIALS_FILE: &str = "credentials.json";
 
+/// The file under `stateDir` that holds the region choice of this block's
+/// sign-in, so a resumed session keeps it. Empty, it holds a choice of none.
+pub(crate) const REGION_FILE: &str = "default-region";
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ReadError {
     #[error("does not exist")]
