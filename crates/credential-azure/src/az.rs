@@ -1103,16 +1103,19 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        DeviceCode, DisplayName, MAX_NAME_CHARS, RawAccount, Refusal, SubscriptionId, Tail,
-        TenantId, accounts_of, failure, parse_device_code, read_capped, read_stderr,
+        DeviceCode, DisplayName, RawAccount, Refusal, SubscriptionId, Tail, TenantId, accounts_of,
+        failure, parse_device_code, read_capped, read_stderr,
     };
 
     #[test]
     fn a_display_name_drops_control_characters_and_is_cut_to_fit() {
         let shown = |raw: &str| DisplayName::new(raw).map(|name| name.to_string());
-        let fits = "é".repeat(MAX_NAME_CHARS);
-        let cut = format!("{}…", "é".repeat(MAX_NAME_CHARS - 1));
-        assert_eq!(shown("Con\u{1b}[31mtoso\n").as_deref(), Some("Con[31mtoso"));
+        let fits = "é".repeat(256);
+        let cut = format!("{}…", "é".repeat(255));
+        assert_eq!(
+            shown("Con\u{1b}[31mto\u{85}so\n").as_deref(),
+            Some("Con[31mtoso")
+        );
         assert_eq!(shown(&fits), Some(fits.clone()));
         assert_eq!(shown(&format!("{fits}é")), Some(cut));
         assert_eq!(shown("\u{1b}\n"), None);
