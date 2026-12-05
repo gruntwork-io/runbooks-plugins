@@ -250,6 +250,7 @@ pub(crate) async fn sign_in<A: GoogleApi>(
     let deadline = Instant::now() + SIGN_IN_WINDOW;
     let mut callbacks = Callbacks::listen(listener, host);
     prompts.open_url(url.as_str(), None).await?;
+    prompts.waiting().await?;
     loop {
         let Some(callback) = callbacks.next(deadline).await else {
             return Err(PluginError::new(
