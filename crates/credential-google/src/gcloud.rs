@@ -20,6 +20,9 @@ pub(crate) const CONFIGURATION_VAR: &str = "CLOUDSDK_ACTIVE_CONFIG_NAME";
 const MAX_CONFIGURATION_BYTES: usize = 64 * 1024;
 /// The most configuration names listed in an error.
 const MAX_LISTED: usize = 50;
+/// The most configurations a field lists. The protocol allows 1000 choices,
+/// one of them no configuration.
+const MAX_CHOICES: usize = 999;
 
 /// gcloud's configuration directory.
 #[derive(Clone, Debug)]
@@ -99,14 +102,14 @@ impl Root {
     /// The names of the configurations that exist and could be named, sorted,
     /// for an error.
     pub(crate) async fn configuration_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = files::list_dir(&self.configurations(), MAX_LISTED)
-            .await
-            .into_iter()
-            .filter_map(|file| file.strip_prefix("config_").map(str::to_owned))
-            .filter(|name| ConfigurationName::parse(name.clone()).is_ok())
-            .collect();
-        names.sort_unstable();
-        names
+        names_of(files::list_dir(&self.configurations(), MAX_LISTED).await)
+    }
+
+    /// Every configuration that could be named, sorted, or `None` when the
+    /// directory holds more than [`MAX_CHOICES`] files.
+    pub(crate) async fn all_configuration_names(&self) -> Option<Vec<String>> {
+        let files = files::list_dir(&self.configurations(), MAX_CHOICES + 1).await;
+        (files.len() <= MAX_CHOICES).then(|| names_of(files))
     }
 
     /// The Application Default Credentials, or `None` if the file doesn't exist.
@@ -133,6 +136,17 @@ impl Root {
             ))
         })
     }
+}
+
+/// The configurations `files` hold that could be named, sorted.
+fn names_of(files: Vec<String>) -> Vec<String> {
+    let mut names: Vec<String> = files
+        .into_iter()
+        .filter_map(|file| file.strip_prefix("config_").map(str::to_owned))
+        .filter(|name| ConfigurationName::parse(name.clone()).is_ok())
+        .collect();
+    names.sort_unstable();
+    names
 }
 
 /// A configuration's name, checked before it becomes part of a path: gcloud

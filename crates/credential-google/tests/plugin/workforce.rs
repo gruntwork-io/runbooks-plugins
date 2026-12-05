@@ -162,9 +162,7 @@ async fn a_configuration_set_up_for_another_account_is_refused() -> TestResult {
         assert!(
             message.contains("someone@example.com")
                 && message.contains(PRINCIPAL)
-                && message.ends_with(
-                    "with: gcloud auth application-default login --login-config=LOGIN_CONFIG_FILE"
-                ),
+                && message.ends_with("or sign in without one."),
             "{method}: {error}"
         );
     }

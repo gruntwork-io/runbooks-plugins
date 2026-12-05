@@ -2,14 +2,16 @@ use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fmt;
 use std::future::{self, Future};
+use std::iter;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use runbooks_plugin_protocol::PROTOCOL_VERSION;
 use runbooks_plugin_protocol::credential::{
     ConfigureParams, ConfigureResult, ConfigureResultCloud, DetectParams, DetectResult, EnvResult,
-    ErrorKind, Field, Level, LevelChosen, Method, RequirementKind, SelectParams, SelectResult,
-    SignInParams, SignInResult, SignOutResult, Source, Target, TargetsParams, TargetsResult,
+    ErrorKind, Field, FieldChoicesItem, Level, LevelChosen, Method, RequirementKind, SelectParams,
+    SelectResult, SignInParams, SignInResult, SignOutResult, Source, Target, TargetsParams,
+    TargetsResult,
 };
 use runbooks_plugin_transport::{CredentialPlugin, OwnerOnly, PluginError, Prompts, shown_name};
 use serde_json::Map;
@@ -47,6 +49,9 @@ const OAUTH: &str = "oauth";
 const ADC: &str = "adc";
 const CONFIGURATION_NAME_RULE: &str =
     "a gcloud configuration name: lower case letters, digits and hyphens, starting with a letter";
+/// The `configuration` field's value for signing in with the Application
+/// Default Credentials alone.
+const NO_CONFIGURATION: &str = "";
 
 /// What `main` found in the process: its environment, read once, and the
 /// clock. The plugin reads no other global state.
@@ -319,7 +324,8 @@ impl<A: GoogleApi> GooglePlugin<A> {
 
     /// gcloud's configuration, the active one unless the field names one, with
     /// the Application Default Credentials every configuration shares. With
-    /// no configuration, the Application Default Credentials alone.
+    /// [`NO_CONFIGURATION`], or none to use, the Application Default
+    /// Credentials alone.
     async fn sign_in_gcloud(
         &self,
         fields: HashMap<String, String>,
@@ -327,34 +333,27 @@ impl<A: GoogleApi> GooglePlugin<A> {
     ) -> Result<Session, PluginError> {
         let mut fields = MethodFields::new(GCLOUD, fields, &["configuration", DEFAULT_REGION])?;
         let choice = region_field(fields.take_given(DEFAULT_REGION))?;
-        let requested = fields.take("configuration");
+        let requested = fields.take_given("configuration");
         let root = Root::resolve(&self.host.env).ok_or_else(|| {
             PluginError::new(
                 ErrorKind::NotSignedIn,
                 "There is no gcloud configuration directory: CLOUDSDK_CONFIG is set to nothing, or no home directory is set. Run: gcloud init",
             )
         })?;
-        let named = match requested {
-            Some(name) => Some((
-                ConfigurationName::parse(name).map_err(|_name| {
+        let configuration = match requested.as_deref() {
+            Some(NO_CONFIGURATION) => None,
+            Some(name) => {
+                let name = ConfigurationName::parse(name.to_owned()).map_err(|_name| {
                     invalid_params(format!(
                         "The configuration field must be {CONFIGURATION_NAME_RULE}."
                     ))
-                })?,
-                NamedBy::Field,
-            )),
-            None => active_configuration_name(&root, &self.host.env)
-                .await?
-                .map(|name| (name, NamedBy::Active)),
-        };
-        let configuration = match named {
-            Some((name, named_by)) => {
-                let Some(configuration) = read_configuration(&root, &name).await? else {
-                    return Err(missing_configuration(&root, &name, named_by).await);
-                };
-                Some(configuration)
+                })?;
+                Some(named_configuration(&root, &name, NamedBy::Field).await?)
             }
-            None => read_configuration(&root, &ConfigurationName::gcloud_default()).await?,
+            None => match active_configuration_name(&root, &self.host.env).await? {
+                Some(name) => Some(named_configuration(&root, &name, NamedBy::Active).await?),
+                None => read_configuration(&root, &ConfigurationName::gcloud_default()).await?,
+            },
         };
         let document = root.adc().await?.ok_or_else(|| {
             PluginError::new(
@@ -454,6 +453,18 @@ async fn active_configuration_name(
                 root.path().join("active_config").display()
             ))
         })
+}
+
+/// Configuration `name`, which must exist.
+async fn named_configuration(
+    root: &Root,
+    name: &ConfigurationName,
+    named_by: NamedBy,
+) -> Result<Configuration, PluginError> {
+    match read_configuration(root, name).await? {
+        Some(configuration) => Ok(configuration),
+        None => Err(missing_configuration(root, name, named_by).await),
+    }
 }
 
 /// Why configuration `name` can't be used: it doesn't exist.
@@ -720,7 +731,26 @@ async fn save_choice(
     })
 }
 
-fn methods() -> Vec<Method> {
+/// The `configuration` field's choices: [`NO_CONFIGURATION`], then each of
+/// gcloud's configurations. With more than it can list, none, so the field
+/// takes any name instead of hiding some.
+async fn configuration_choices(env: &HashMap<String, String>) -> Vec<FieldChoicesItem> {
+    let names = match Root::resolve(env) {
+        Some(root) => root.all_configuration_names().await,
+        None => Some(Vec::new()),
+    };
+    let choice = |value: &str, label: &str| FieldChoicesItem {
+        label: label.to_owned(),
+        value: value.to_owned(),
+    };
+    names.map_or_else(Vec::new, |names| {
+        iter::once(choice(NO_CONFIGURATION, "No configuration"))
+            .chain(names.iter().map(|name| choice(name, name)))
+            .collect()
+    })
+}
+
+fn methods(configurations: Vec<FieldChoicesItem>) -> Vec<Method> {
     let field = |name: &str, label: &str, secret: bool| Field {
         choices: Vec::new(),
         label: label.to_owned(),
@@ -755,7 +785,10 @@ fn methods() -> Vec<Method> {
         },
         Method {
             fields: vec![
-                field("configuration", "gcloud configuration", false),
+                Field {
+                    choices: configurations,
+                    ..field("configuration", "gcloud configuration", false)
+                },
                 field(DEFAULT_REGION, "Default Region", false),
             ],
             label: "gcloud Config".to_owned(),
@@ -889,7 +922,7 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
                 optional: None,
                 typed: None,
             }],
-            methods: methods(),
+            methods: methods(configuration_choices(&self.host.env).await),
             names: session::names(),
             protocol_version: PROTOCOL_VERSION.to_owned(),
             requirements: vec![RequirementKind::Scopes],

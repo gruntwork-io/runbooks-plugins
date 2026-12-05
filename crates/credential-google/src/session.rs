@@ -15,8 +15,7 @@ use crate::api::{GoogleApi, TokenInfo};
 use crate::credential::{
     Credential, CredentialType, Origin, access_token, api_error, denies_project,
 };
-use crate::gcloud::{ADC_LOGIN, CONFIGURATION_VAR, ConfigurationName};
-use crate::workforce::POOL_LOGIN;
+use crate::gcloud::{CONFIGURATION_VAR, ConfigurationName};
 
 /// The one target level: the project commands operate on.
 pub(crate) const PROJECT: &str = "project";
@@ -284,9 +283,9 @@ fn same_account(
     credential_type: CredentialType,
     info: &TokenInfo,
 ) -> Result<(), PluginError> {
-    let (user, login) = match credential_type {
-        CredentialType::AuthorizedUser => (info.email.as_deref(), ADC_LOGIN),
-        CredentialType::WorkforceUser => (info.subject.as_deref(), POOL_LOGIN),
+    let user = match credential_type {
+        CredentialType::AuthorizedUser => info.email.as_deref(),
+        CredentialType::WorkforceUser => info.subject.as_deref(),
         CredentialType::ServiceAccount
         | CredentialType::ExternalAccount
         | CredentialType::ImpersonatedServiceAccount
@@ -301,7 +300,7 @@ fn same_account(
             Err(PluginError::new(
                 ErrorKind::NotSignedIn,
                 format!(
-                    "gcloud configuration {} is set up for {account}, but the Application Default Credentials sign in as {user}. Choose a configuration set up for {user}, or sign in as {account} with: {login}",
+                    "gcloud configuration {} is set up for {account}, but the Application Default Credentials sign in as {user}. Choose a configuration set up for {user}, or sign in without one.",
                     configuration.name.as_str()
                 ),
             ))
