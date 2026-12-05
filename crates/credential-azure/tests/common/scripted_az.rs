@@ -48,6 +48,7 @@ case "$1" in
   login|rest) key="$1" ;;
   *) key="$1-$2" ;;
 esac
+if [ "$3" = --tenant ] && ls "$responses/$key-$4".* >/dev/null 2>&1; then key="$key-$4"; fi
 printf '%s|%s|%s|%s|%s\n' "$AZURE_CONFIG_DIR" "$AZURE_EXTENSION_DIR" "$AZURE_CORE_ONLY_SHOW_ERRORS" "$REQUESTS_CA_BUNDLE" "$*" >> "$responses/calls"
 if [ "$1" = login ]; then cat > "$responses/stdin"; fi
 if [ -f "$responses/$key.err" ]; then cat "$responses/$key.err" >&2; fi
@@ -65,7 +66,11 @@ const SCRIPT: (&str, &str) = (
 set \"key=%~1-%~2\"\r\n\
 if \"%~1\"==\"login\" set \"key=login\"\r\n\
 if \"%~1\"==\"rest\" set \"key=rest\"\r\n\
+if \"%~3\"==\"--tenant\" if exist \"%FAKE_AZ_RESPONSES%\\%key%-%~4.*\" set \"key=%key%-%~4\"\r\n\
+:lock\r\n\
+2>nul mkdir \"%FAKE_AZ_RESPONSES%\\calls.lock\" || goto lock\r\n\
 >>\"%FAKE_AZ_RESPONSES%\\calls\" echo %AZURE_CONFIG_DIR%^|%AZURE_EXTENSION_DIR%^|%AZURE_CORE_ONLY_SHOW_ERRORS%^|%REQUESTS_CA_BUNDLE%^|%*\r\n\
+rmdir \"%FAKE_AZ_RESPONSES%\\calls.lock\"\r\n\
 if not \"%~1\"==\"login\" goto respond\r\n\
 set \"stdin=\"\r\n\
 set /p \"stdin=\"\r\n\

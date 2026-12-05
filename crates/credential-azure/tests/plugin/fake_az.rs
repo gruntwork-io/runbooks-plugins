@@ -10,7 +10,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use runbooks_credential_azure::az::{
-    Accounts, Az, AzDir, DeviceCode, Interactive, Listing, Subscription, Tenant, Token,
+    Accounts, Az, AzDir, DeviceCode, Interactive, Listing, Refusal, Subscription, Tenant, Token,
+    TokenError,
 };
 use runbooks_credential_azure::claims::{Principal, PrincipalKind};
 use runbooks_credential_azure::cloud::Cloud;
@@ -97,12 +98,23 @@ pub(crate) struct World {
     pub home: TenantId,
     /// Who the login is in each tenant it can get a token for.
     pub principals: HashMap<TenantId, Principal>,
+    /// The tenants that refuse a token, and why.
+    pub refusals: HashMap<TenantId, Refusal>,
+    /// The tenants whose token request never answers.
+    pub hung: BTreeSet<TenantId>,
+    pub tokens_running: usize,
+    /// The most token requests that were running at once.
+    pub most_tokens_running: usize,
     pub domains: HashMap<String, TenantId>,
     pub accounts: Accounts,
     pub listed: Vec<Tenant>,
     /// Roles the login holds, by ARM scope.
     pub roles: HashMap<String, BTreeSet<String>>,
     pub login_error: Option<PluginError>,
+    /// Why `az account set` fails, if it does.
+    pub set_error: Option<PluginError>,
+    /// Why Azure's tenant list fails, if it does.
+    pub listing_error: Option<PluginError>,
     pub calls: Vec<Call>,
     /// The account a bare `az` uses, as `az account set` leaves it.
     pub default: Option<String>,
@@ -124,10 +136,15 @@ impl World {
                     CONTOSO,
                 )?,
             )]),
+            refusals: HashMap::new(),
+            hung: BTreeSet::new(),
+            tokens_running: 0,
+            most_tokens_running: 0,
             domains: HashMap::from([("contoso.onmicrosoft.com".to_owned(), tenant_id(CONTOSO)?)]),
             accounts: Accounts {
                 subscriptions: vec![subscription(PROD, "Prod", CONTOSO)?],
                 defaults: BTreeMap::from([(tenant_id(CONTOSO)?, subscription_id(PROD)?)]),
+                in_use: None,
             },
             listed: vec![Tenant {
                 id: tenant_id(CONTOSO)?,
@@ -135,6 +152,8 @@ impl World {
             }],
             roles: HashMap::new(),
             login_error: None,
+            set_error: None,
+            listing_error: None,
             calls: Vec::new(),
             default: None,
             expires_at: Some(now().saturating_add(Duration::HOUR)),
@@ -209,7 +228,9 @@ impl FakeAz {
     }
 
     /// Records the login, sends the device code, and signs `dir` in unless
-    /// the world says the login fails.
+    /// the world says the login fails. A login to a tenant clears its refusal
+    /// and makes its default account az's, adding a tenant-level account
+    /// where it has none.
     fn log_in(
         &self,
         dir: &AzDir,
@@ -234,6 +255,19 @@ impl FakeAz {
         }
         if let Some(error) = error {
             return Err(error);
+        }
+        if let Some(TenantRef::Id(tenant)) = tenant {
+            let tenant_level = subscription_id(tenant.as_str())
+                .map_err(|e| PluginError::new(ErrorKind::Internal, e.to_string()))?;
+            let mut world = self.world();
+            world.refusals.remove(tenant);
+            let account = world
+                .accounts
+                .defaults
+                .entry(tenant.clone())
+                .or_insert(tenant_level)
+                .to_string();
+            world.default = Some(account);
         }
         fs::write(dir.config.join("azureProfile.json"), "{}")
             .map_err(|e| PluginError::new(ErrorKind::Internal, e.to_string()))
@@ -264,13 +298,22 @@ impl FakeAz {
     }
 
     /// The login's token in `tenant`, or in its home tenant.
-    fn token_in(&self, tenant: Option<&TenantRef>) -> Result<Token, PluginError> {
+    fn token_in(&self, tenant: Option<&TenantRef>) -> Result<Token, TokenError> {
         let world = self.world();
         let id = match tenant {
             None => Some(world.home.clone()),
             Some(TenantRef::Id(id)) => Some(id.clone()),
             Some(TenantRef::Domain(domain)) => world.domains.get(domain).cloned(),
         };
+        if let Some(refusal) = id.as_ref().and_then(|id| world.refusals.get(id)) {
+            return Err(TokenError {
+                refusal: Some(*refusal),
+                error: Box::new(PluginError::new(
+                    ErrorKind::AccessDenied,
+                    format!("az could not get a token for that tenant: {refusal:?}"),
+                )),
+            });
+        }
         let token = id
             .and_then(|id| world.principals.get(&id).cloned())
             .map(|principal| Token {
@@ -279,10 +322,10 @@ impl FakeAz {
             });
         drop(world);
         token.ok_or_else(|| {
-            PluginError::new(
+            TokenError::from(PluginError::new(
                 ErrorKind::AccessDenied,
                 "az could not get a token for that tenant",
-            )
+            ))
         })
     }
 }
@@ -361,12 +404,21 @@ impl Az for FakeAz {
         future::ready(self.log_in_service_principal(dir, principal))
     }
 
-    fn token(
-        &self,
-        dir: &AzDir,
-        tenant: Option<&TenantRef>,
-    ) -> impl Future<Output = Result<Token, PluginError>> + Send {
-        future::ready(signed_in(dir).and_then(|()| self.token_in(tenant)))
+    async fn token(&self, dir: &AzDir, tenant: Option<&TenantRef>) -> Result<Token, TokenError> {
+        {
+            let mut world = self.world();
+            world.tokens_running += 1;
+            world.most_tokens_running = world.most_tokens_running.max(world.tokens_running);
+        }
+        tokio::task::yield_now().await;
+        let hung = matches!(tenant, Some(TenantRef::Id(id)) if self.world().hung.contains(id));
+        if hung {
+            future::pending::<()>().await;
+        }
+        self.world().tokens_running -= 1;
+        signed_in(dir)
+            .map_err(TokenError::from)
+            .and_then(|()| self.token_in(tenant))
     }
 
     fn accounts(
@@ -379,14 +431,26 @@ impl Az for FakeAz {
                 config: dir.config.clone(),
             });
         }
-        future::ready(signed_in(dir).map(|()| self.world().accounts.clone()))
+        future::ready(signed_in(dir).map(|()| {
+            let world = self.world();
+            Accounts {
+                in_use: world.default.as_deref().and_then(SubscriptionId::parse),
+                ..world.accounts.clone()
+            }
+        }))
     }
 
     fn tenants(
         &self,
         dir: &AzDir,
     ) -> impl Future<Output = Result<Vec<Tenant>, PluginError>> + Send {
-        future::ready(signed_in(dir).map(|()| self.world().listed.clone()))
+        future::ready(signed_in(dir).and_then(|()| {
+            let world = self.world();
+            world
+                .listing_error
+                .clone()
+                .map_or_else(|| Ok(world.listed.clone()), Err)
+        }))
     }
 
     fn set_subscription(
@@ -394,13 +458,18 @@ impl Az for FakeAz {
         dir: &AzDir,
         subscription: &SubscriptionId,
     ) -> impl Future<Output = Result<(), PluginError>> + Send {
-        future::ready(signed_in(dir).map(|()| {
+        future::ready(signed_in(dir).and_then(|()| {
             let mut world = self.world();
             world.calls.push(Call::SetSubscription {
                 config: dir.config.clone(),
                 subscription: subscription.to_string(),
             });
+            if let Some(error) = world.set_error.clone() {
+                return Err(error);
+            }
             world.default = Some(subscription.to_string());
+            drop(world);
+            Ok(())
         }))
     }
 

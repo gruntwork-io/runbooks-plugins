@@ -117,6 +117,7 @@ fn level(name: &str, label: &str) -> Level {
         label: label.to_owned(),
         name: name.to_owned(),
         optional: None,
+        reach: None,
         typed: None,
     }
 }
@@ -131,7 +132,10 @@ pub(crate) fn configure_result(az: &impl Az) -> ConfigureResult {
         cloud: Some(ConfigureResultCloud::Azure),
         driver_version: env!("CARGO_PKG_VERSION").to_owned(),
         levels: vec![
-            level(TENANT_LEVEL, "Tenant"),
+            Level {
+                reach: Some(true),
+                ..level(TENANT_LEVEL, "Tenant")
+            },
             // A tenant-level sign-in has no subscription.
             Level {
                 optional: Some(true),

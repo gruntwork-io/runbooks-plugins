@@ -256,6 +256,11 @@ async fn call<P: CredentialPlugin>(
             ),
             RpcMethod::Targets => result(method, plugin.targets(parse(method, params)?).await?),
             RpcMethod::Select => result(method, plugin.select(parse(method, params)?).await?),
+            RpcMethod::Reach => result(method, plugin.reach(parse(method, params)?).await?),
+            RpcMethod::SignInTo => result(
+                method,
+                plugin.sign_in_to(parse(method, params)?, prompts).await?,
+            ),
             RpcMethod::Env => result(method, plugin.env().await?),
             RpcMethod::SignOut => result(method, plugin.sign_out().await?),
         }

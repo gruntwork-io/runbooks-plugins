@@ -33,7 +33,8 @@ use std::sync::Arc;
 
 use ca_bundle::CaBundle;
 use id_token::IdTokens;
-pub use plugin::{AzurePlugin, Connect, Network};
+pub use params::MAX_REACH_IDS;
+pub use plugin::{AzurePlugin, Connect, Network, REACH_AT_ONCE, REACH_WITHIN};
 use process_tree::Killer;
 use runbooks_plugin_protocol::credential::ErrorKind;
 use runbooks_plugin_transport::PluginError;

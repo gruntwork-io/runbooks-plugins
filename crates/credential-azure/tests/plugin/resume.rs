@@ -61,6 +61,52 @@ async fn chose(
     Ok(values)
 }
 
+/// A sign-in that stopped with az's default on another tenant, as a
+/// signInTo stopped after its login, resumes with the chosen account az's
+/// default in the folder its runs use.
+#[tokio::test]
+async fn a_resumed_choice_is_azs_default_again() -> TestResult {
+    let state = tempfile::tempdir()?;
+    let az = FakeAz::new(World::two_tenants()?);
+    let values = chose(
+        &az,
+        state.path(),
+        json!({"tenant": CONTOSO, "subscription": DEV}),
+    )
+    .await?;
+    az.world().default = Some(SHARED.to_owned());
+
+    let mut resumed = start(&az, state.path()).await?;
+    resumed
+        .result("detect", own_values(&values, &json!({})))
+        .await?;
+    let env = saved(&resumed.result("env", json!({})).await?)?;
+    let runs_use = env
+        .get("AZURE_CONFIG_DIR")
+        .and_then(Value::as_str)
+        .ok_or("no AZURE_CONFIG_DIR")?;
+    let (default, last_set) = {
+        let world = az.world();
+        let last_set = world
+            .calls
+            .iter()
+            .rev()
+            .find(|call| matches!(call, Call::SetSubscription { .. }))
+            .cloned();
+        (world.default.clone(), last_set)
+    };
+    assert_eq!(default.as_deref(), Some(DEV));
+    assert!(
+        matches!(
+            &last_set,
+            Some(Call::SetSubscription { config, subscription })
+                if config == Path::new(runs_use) && subscription == DEV
+        ),
+        "{last_set:?}"
+    );
+    Ok(())
+}
+
 /// A resumed choice is the person's, so they may choose again.
 #[tokio::test]
 async fn a_resumed_choice_can_be_changed() -> TestResult {

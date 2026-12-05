@@ -13,20 +13,24 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::future::Future;
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use runbooks_plugin_protocol::credential::{
     ConfigureParams, ConfigureResult, DetectParams, DetectResult, EnvResult, ErrorKind,
-    SelectParams, SelectResult, SignInParams, SignInResult, SignOutResult, Source, TargetsParams,
+    ReachParams, ReachResult, ReachStatus, ReachTarget, SelectParams, SelectResult, SignInParams,
+    SignInResult, SignInToParams, SignInToResult, SignOutResult, Source, TargetsParams,
     TargetsResult,
 };
 use runbooks_plugin_transport::{CredentialPlugin, PluginError, Prompts};
 use serde_json::Map;
 use time::OffsetDateTime;
 use tokio::sync::{Mutex, oneshot};
+use tokio::task::JoinSet;
 
-use crate::az::{Az, AzDir, Interactive, Listing, Token};
+use crate::az::{Az, AzDir, Interactive, Listing, Refusal, Token, TokenError};
 use crate::choose::{self, Choice, Pins, Resolution, TenantPin};
 use crate::claims::Principal;
 use crate::cloud::Cloud;
@@ -84,6 +88,8 @@ pub struct AzurePlugin<C: Connect> {
     connect: C,
     /// The clock, for a federated sign-in's expiry.
     now: fn() -> OffsetDateTime,
+    /// How long `reach` waits for its answers.
+    reach_within: Duration,
     configured: OnceLock<Configured<C::Az>>,
     /// The block's sign-in. Every call but the interactive part of `signIn`
     /// holds it, so calls change it one at a time.
@@ -138,9 +144,17 @@ impl<C: Connect> AzurePlugin<C> {
             host,
             connect,
             now,
+            reach_within: REACH_WITHIN,
             configured: OnceLock::new(),
             session: Mutex::new(None),
         }
+    }
+
+    /// How long `reach` waits for its answers: [`REACH_WITHIN`] unless set.
+    #[must_use]
+    pub const fn reach_within(mut self, limit: Duration) -> Self {
+        self.reach_within = limit;
+        self
     }
 
     fn configured(&self) -> Result<&Configured<C::Az>, PluginError> {
@@ -454,7 +468,7 @@ async fn establish<A: Az>(
     let Token {
         principal: home,
         expires_at,
-    } = az.token(&dir, None).await?;
+    } = first_token(az, &dir).await?;
     let tenant = match &constraints.tenant {
         None => None,
         Some(TenantRef::Id(id)) => Some(TenantPin {
@@ -528,6 +542,34 @@ async fn establish<A: Az>(
     Ok(session)
 }
 
+/// The sign-in's token in az's default tenant or, where that tenant wants
+/// MFA, in another tenant the login holds.
+///
+/// # Errors
+///
+/// The default tenant's error when no tenant gives a token.
+async fn first_token<A: Az>(az: &A, dir: &AzDir) -> Result<Token, PluginError> {
+    let refused = match az.token(dir, None).await {
+        Err(failed) if failed.refusal == Some(Refusal::NeedsMfa) => failed,
+        token => return Ok(token?),
+    };
+    let accounts = match az.accounts(dir, Listing::Saved).await {
+        Ok(accounts) => accounts,
+        Err(error) => {
+            log(format_args!(
+                "no other tenant to take the sign-in from: {error}"
+            ));
+            return Err(refused.into());
+        }
+    };
+    let held: Vec<TenantId> = accounts.defaults.into_keys().collect();
+    tokens(az, dir, &held, REACH_WITHIN, Wanted::FirstToken)
+        .await?
+        .into_iter()
+        .find_map(|answer| answer?.ok())
+        .ok_or_else(|| refused.into())
+}
+
 /// Signs `principal` in to `dir` again, so its token file is read, or its
 /// token requested, afresh, and answers the new access token's expiry.
 async fn renew<A: Az>(
@@ -539,13 +581,135 @@ async fn renew<A: Az>(
     Ok(az.token(dir, None).await?.expires_at)
 }
 
+/// Most token requests one `reach` runs at once.
+pub const REACH_AT_ONCE: usize = 4;
+
+/// How long `reach`, and a sign-in looking for a tenant that gives a token,
+/// wait for token requests. A tenant whose request is still waiting its turn
+/// then has no answer either.
+pub const REACH_WITHIN: Duration = Duration::from_secs(30);
+
+/// Which answers [`tokens`] waits for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wanted {
+    Every,
+    FirstToken,
+}
+
+/// A token request in `dir` for each of `tenants`, answered in their order:
+/// `None` for one with no answer `within`, or still running once `wanted`
+/// is met.
+///
+/// # Errors
+///
+/// `internal` if a request's task panicked.
+async fn tokens<A: Az>(
+    az: &A,
+    dir: &AzDir,
+    tenants: &[TenantId],
+    within: Duration,
+    wanted: Wanted,
+) -> Result<Vec<Option<Result<Token, TokenError>>>, PluginError> {
+    let mut answers: Vec<_> = tenants.iter().map(|_| None).collect();
+    let answering = answer_tokens(az, dir, tenants, wanted, &mut answers);
+    if let Ok(answered) = tokio::time::timeout(within, answering).await {
+        answered?;
+    }
+    Ok(answers)
+}
+
+/// Puts each of `tenants`' token answers in `answers`, at its index, until
+/// all are in or `wanted` is met.
+///
+/// # Errors
+///
+/// `internal` if a request's task panicked.
+async fn answer_tokens<A: Az>(
+    az: &A,
+    dir: &AzDir,
+    tenants: &[TenantId],
+    wanted: Wanted,
+    answers: &mut [Option<Result<Token, TokenError>>],
+) -> Result<(), PluginError> {
+    let mut waiting = tenants.iter().enumerate();
+    let mut running = JoinSet::new();
+    loop {
+        while running.len() < REACH_AT_ONCE
+            && let Some((n, tenant)) = waiting.next()
+        {
+            let (az, dir, tenant) = (az.clone(), dir.clone(), TenantRef::Id(tenant.clone()));
+            running.spawn(async move { (n, az.token(&dir, Some(&tenant)).await) });
+        }
+        let Some(answer) = running.join_next().await else {
+            return Ok(());
+        };
+        let (n, answer) = answer.map_err(|error| {
+            PluginError::new(
+                ErrorKind::Internal,
+                format!("a token request stopped: {error}"),
+            )
+        })?;
+        let got_token = answer.is_ok();
+        if let Some(slot) = answers.get_mut(n) {
+            *slot = Some(answer);
+        }
+        if got_token && wanted == Wanted::FirstToken {
+            return Ok(());
+        }
+    }
+}
+
+/// Most characters of one tenant's message in a `reach` answer.
+const MAX_REACH_MESSAGE: usize = 1024;
+
+/// `text`, cut to [`MAX_REACH_MESSAGE`] characters.
+fn cut(text: &str) -> String {
+    match text.char_indices().nth(MAX_REACH_MESSAGE) {
+        Some((end, _)) => format!("{}…", text.get(..end).unwrap_or(text)),
+        None => text.to_owned(),
+    }
+}
+
+/// What `reach` says of the tenant asked as `id`, from its token request's
+/// answer, or from none `within`.
+fn reach_target(
+    id: &str,
+    name: Option<String>,
+    answer: Option<Result<Token, TokenError>>,
+    within: Duration,
+) -> ReachTarget {
+    let (status, message) = match answer {
+        None => (
+            ReachStatus::Unknown,
+            Some(format!("no answer within {within:?}")),
+        ),
+        Some(Ok(_)) => (ReachStatus::Reachable, None),
+        Some(Err(failed)) => {
+            let status = match failed.refusal {
+                Some(Refusal::NeedsMfa) => ReachStatus::NeedsMfa,
+                Some(Refusal::NeedsSignIn) => ReachStatus::NeedsSignIn,
+                Some(Refusal::NoAccess) => ReachStatus::NoAccess,
+                None => ReachStatus::Unknown,
+            };
+            (status, Some(cut(failed.error.message())))
+        }
+    };
+    ReachTarget {
+        id: id.to_owned(),
+        message,
+        name,
+        status,
+    }
+}
+
 /// Signs `session` in to `tenant`, makes `subscription`, or with none the
 /// tenant, the default for a bare `az`, and checks the required roles there.
 ///
 /// # Errors
 ///
-/// `interactionRequired` with no subscription in a tenant other than the
-/// signed-in one that the login holds no account in.
+/// `interactionRequired` in a tenant that wants MFA or a new sign-in, and
+/// with no subscription in a tenant other than the signed-in one that the
+/// login holds no account in.
 async fn commit<A: Az>(
     az: &A,
     session: &Session,
@@ -555,7 +719,15 @@ async fn commit<A: Az>(
     let account = session.default_account(tenant, subscription)?;
     let principal = az
         .token(&session.dir, Some(&TenantRef::Id(tenant.clone())))
-        .await?
+        .await
+        .map_err(|failed| match failed.refusal {
+            Some(Refusal::NeedsMfa | Refusal::NeedsSignIn) => PluginError::interaction_required(
+                TENANT_LEVEL,
+                tenant.as_str(),
+                failed.error.message(),
+            ),
+            Some(Refusal::NoAccess) | None => *failed.error,
+        })?
         .principal;
     if let Some(account) = account {
         az.set_subscription(&session.dir, account).await?;
@@ -875,6 +1047,88 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
         Ok(EnvResult { expires_at, values })
     }
 
+    async fn reach(&self, params: ReachParams) -> Result<ReachResult, PluginError> {
+        let configured = self.configured()?;
+        let asked = params::reach_ids(&params)?;
+        let held = self.session.lock().await;
+        let session = held.as_ref().ok_or_else(not_signed_in)?;
+        let tenants: Vec<TenantId> = asked.iter().flatten().cloned().collect();
+        let within = self.reach_within;
+        let mut answers = tokens(
+            &configured.az,
+            &session.dir,
+            &tenants,
+            within,
+            Wanted::Every,
+        )
+        .await?
+        .into_iter();
+        let targets = params
+            .ids
+            .iter()
+            .zip(&asked)
+            .enumerate()
+            .map(|(n, (id, tenant))| {
+                let Some(tenant) = tenant else {
+                    return ReachTarget {
+                        id: id.clone(),
+                        message: Some(format!("ids[{n}] is not a tenant id")),
+                        name: None,
+                        status: ReachStatus::Unknown,
+                    };
+                };
+                let name = session.tenant(tenant).and_then(|t| t.name.clone());
+                reach_target(id, name, answers.next().flatten(), within)
+            })
+            .collect();
+        drop(held);
+        Ok(ReachResult { targets })
+    }
+
+    async fn sign_in_to(
+        &self,
+        params: SignInToParams,
+        prompts: Prompts,
+    ) -> Result<SignInToResult, PluginError> {
+        let configured = self.configured()?;
+        let tenant = TenantRef::Id(params::sign_in_to_tenant(&params)?);
+        let mut held = self.session.lock().await;
+        let session = held.as_mut().ok_or_else(not_signed_in)?;
+        let how = match session.method {
+            SignInMethod::Cli => Interactive::Browser,
+            SignInMethod::DeviceCode => Interactive::DeviceCode,
+            SignInMethod::ServicePrincipal => {
+                return Err(PluginError::new(
+                    ErrorKind::InvalidParams,
+                    "signInTo: a service principal signs in to its own tenant, with no person to sign in again",
+                ));
+            }
+        };
+        let az = &configured.az;
+        let found = az.accounts(&session.dir, Listing::Saved).await?.in_use;
+        let stage = mem::replace(&mut session.stage, Stage::Choosing { tenant: None });
+        if let Err(error) = login(az, how, &session.dir, Some(&tenant), &prompts).await {
+            session.stage = stage;
+            return Err(error);
+        }
+        if let Some(account) = &found {
+            az.set_subscription(&session.dir, account).await?;
+            session.stage = stage;
+        }
+        let accounts = az.accounts(&session.dir, Listing::Saved).await?;
+        let listed = az.tenants(&session.dir).await.unwrap_or_else(|error| {
+            log(format_args!(
+                "keeping the tenant list from before signInTo: {error}"
+            ));
+            session.tenants.clone()
+        });
+        session.tenants = choose::visible_tenants(listed, &accounts, &session.home.tenant_id);
+        session.subscriptions = accounts.subscriptions;
+        session.defaults = accounts.defaults;
+        drop(held);
+        Ok(SignInToResult(Map::new()))
+    }
+
     async fn sign_out(&self) -> Result<SignOutResult, PluginError> {
         let configured = self.configured()?;
         let mut session = self.session.lock().await;
@@ -882,5 +1136,18 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
         configured.state.remove_all().await?;
         drop(session);
         Ok(SignOutResult(Map::new()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cut;
+
+    #[test]
+    fn cut_keeps_at_most_1024_characters() {
+        let fits = "é".repeat(1024);
+        assert_eq!(cut(""), "");
+        assert_eq!(cut(&fits), fits);
+        assert_eq!(cut(&format!("{fits}é")), format!("{fits}…"));
     }
 }

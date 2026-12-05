@@ -19,7 +19,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdout, Command};
 use tokio::time::timeout;
 
-use crate::fake_az::{CLIENT, CONTOSO, PROD};
+use crate::fake_az::{CLIENT, CONTOSO, FABRIKAM, PROD};
 use crate::hanging_az::{self, HangingAz};
 use crate::scripted_az::{self, DEVICE_LINE, ScriptedAz, token};
 use crate::support::{
@@ -448,6 +448,72 @@ async fn a_tenant_level_sign_in_makes_the_tenant_azs_default() -> TestResult {
     let args: Vec<&str> = calls.iter().map(|call| call.args.as_str()).collect();
     let set = format!("account set --subscription {CONTOSO} ");
     assert!(args.iter().any(|a| a.starts_with(&set)), "{args:?}");
+    app.close().await?;
+    Ok(())
+}
+
+/// reach asks az only for a token in each tenant, and reads why one was
+/// refused from az's error.
+#[tokio::test]
+async fn reach_asks_az_only_for_a_token_in_each_tenant() -> TestResult {
+    let (scripted, state) = (ScriptedAz::new()?, tempfile::tempdir()?);
+    scripted.respond("login.err", &format!("{DEVICE_LINE}\n"))?;
+    scripted.respond(
+        "account-get-access-token.out",
+        &json!({"accessToken": token(), "tokenType": "Bearer"}).to_string(),
+    )?;
+    let mfa = format!("account-get-access-token-{FABRIKAM}");
+    scripted.respond(
+        &format!("{mfa}.err"),
+        "ERROR: AADSTS50076: Due to a configuration change made by your administrator, or because you moved to a new location, you must use multi-factor authentication to access 'fabrikam'.\n",
+    )?;
+    scripted.respond(&format!("{mfa}.fail"), "")?;
+    scripted.respond(
+        "account-list.out",
+        &json!([{"id": PROD, "name": "Prod", "tenantId": CONTOSO, "state": "Enabled", "isDefault": true}]).to_string(),
+    )?;
+    scripted.respond(
+        "rest.out",
+        &json!({"value": [
+            {"tenantId": CONTOSO, "displayName": "Contoso"},
+            {"tenantId": FABRIKAM, "displayName": "Fabrikam"},
+        ]})
+        .to_string(),
+    )?;
+    let mut app = start(installed(&scripted), state.path()).await?;
+    app.request(
+        "signIn",
+        sign_in_params("device_code", &json!({}), &json!({})),
+    )
+    .await?;
+    app.receive().await?;
+    let signed_in = app.receive().await?;
+    assert!(signed_in.get("result").is_some(), "{signed_in}");
+    let before = scripted.calls()?.len();
+
+    let result = app
+        .result(
+            "reach",
+            json!({"level": "tenant", "ids": [CONTOSO, FABRIKAM]}),
+        )
+        .await?;
+    assert_eq!(at(&result, "/targets/0/status"), "reachable", "{result}");
+    assert_eq!(at(&result, "/targets/1/status"), "needsMfa", "{result}");
+    assert_eq!(at(&result, "/targets/1/name"), "Fabrikam", "{result}");
+    let calls = scripted.calls()?;
+    let mut asked: Vec<&str> = calls
+        .get(before..)
+        .unwrap_or_default()
+        .iter()
+        .map(|call| call.args.as_str())
+        .collect();
+    asked.sort_unstable();
+    assert_eq!(
+        asked,
+        [CONTOSO, FABRIKAM].map(|tenant| format!(
+            "account get-access-token --tenant {tenant} -o json --only-show-errors"
+        ))
+    );
     app.close().await?;
     Ok(())
 }

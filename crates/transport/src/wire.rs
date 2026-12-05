@@ -22,6 +22,8 @@ pub(crate) enum RpcMethod {
     SignIn,
     Targets,
     Select,
+    Reach,
+    SignInTo,
     Env,
     SignOut,
 }
@@ -34,6 +36,8 @@ impl RpcMethod {
             "signIn" => Some(Self::SignIn),
             "targets" => Some(Self::Targets),
             "select" => Some(Self::Select),
+            "reach" => Some(Self::Reach),
+            "signInTo" => Some(Self::SignInTo),
             "env" => Some(Self::Env),
             "signOut" => Some(Self::SignOut),
             _ => None,
@@ -47,6 +51,8 @@ impl RpcMethod {
             Self::SignIn => "signIn",
             Self::Targets => "targets",
             Self::Select => "select",
+            Self::Reach => "reach",
+            Self::SignInTo => "signInTo",
             Self::Env => "env",
             Self::SignOut => "signOut",
         }

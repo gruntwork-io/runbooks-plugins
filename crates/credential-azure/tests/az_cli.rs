@@ -15,7 +15,7 @@ use std::{fs, io};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use runbooks_credential_azure::az::{
-    Az, AzCli, AzDir, DeviceCode, Interactive, Listing, MAX_FEDERATED_TOKEN_BYTES,
+    Az, AzCli, AzDir, DeviceCode, Interactive, Listing, MAX_FEDERATED_TOKEN_BYTES, Refusal,
 };
 use runbooks_credential_azure::id_token::{IdTokens, TokenRequest};
 use runbooks_credential_azure::ids::{ClientId, ObjectId, SubscriptionId, TenantId, TenantRef};
@@ -26,6 +26,7 @@ use runbooks_credential_azure::service_principal::{
 use runbooks_credential_azure::{Connect, InstalledAz, Network};
 use runbooks_plugin_protocol::PROTOCOL_VERSION;
 use runbooks_plugin_protocol::credential::ErrorKind;
+use runbooks_plugin_transport::PluginError;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject as _;
 use rustls_native_certs::CertificateResult;
@@ -113,7 +114,10 @@ async fn without_az_every_call_is_tool_missing() -> TestResult {
                 .await
                 .err(),
             az.login_service_principal(&dir, &principal).await.err(),
-            az.token(&dir, Some(&tenant)).await.err(),
+            az.token(&dir, Some(&tenant))
+                .await
+                .err()
+                .map(PluginError::from),
             az.accounts(&dir, Listing::Saved).await.err(),
             az.tenants(&dir).await.err(),
             az.set_subscription(&dir, &subscription).await.err(),
@@ -173,7 +177,8 @@ async fn each_call_runs_az_quietly_in_the_sign_ins_config_dir() -> TestResult {
     let token = bounded(Box::pin(
         az.token(&dir, Some(&TenantRef::Id(tenant.clone()))),
     ))
-    .await??;
+    .await?
+    .map_err(PluginError::from)?;
     assert_eq!(token.principal.name, "ana@contoso.com");
     assert_eq!(token.principal.tenant_id, tenant);
     assert_eq!(
@@ -346,7 +351,7 @@ async fn output_that_is_not_what_az_documents_is_never_quoted() -> TestResult {
             .await?
             .err()
             .ok_or_else(|| format!("{answer} was accepted"))?;
-        assert_eq!(error.kind(), ErrorKind::Internal);
+        assert_eq!(error.error.kind(), ErrorKind::Internal);
         assert!(!format!("{error:?}").contains("SECRET"), "{error:?}");
     }
     Ok(())
@@ -354,7 +359,7 @@ async fn output_that_is_not_what_az_documents_is_never_quoted() -> TestResult {
 
 /// A token for a named tenant that az can't get without a new sign-in says
 /// to sign in with that tenant, and keeps az's own reason and kind. Without
-/// a tenant, az's error is passed on as it is.
+/// a tenant, az's error is passed on as it is. Both say why Azure refused.
 #[tokio::test]
 async fn a_token_az_cant_get_for_a_tenant_says_to_sign_in_with_it() -> TestResult {
     let scripted = ScriptedAz::new()?;
@@ -378,24 +383,29 @@ async fn a_token_az_cant_get_for_a_tenant_says_to_sign_in_with_it() -> TestResul
         .await?
         .err()
         .ok_or("a token was got")?;
-    assert_eq!(error.kind(), ErrorKind::AccessDenied);
+    assert_eq!(error.refusal, Some(Refusal::NeedsMfa));
+    assert_eq!(error.error.kind(), ErrorKind::AccessDenied);
     assert!(
-        error.message().starts_with(&format!(
+        error.error.message().starts_with(&format!(
             "az could not get a token for tenant {CONTOSO} without signing in again (az account get-access-token failed: AADSTS50076"
         )),
-        "{error}"
+        "{}",
+        error.error
     );
 
     let error = bounded(Box::pin(az.token(&dir, None)))
         .await?
         .err()
         .ok_or("a token was got")?;
-    assert_eq!(error.kind(), ErrorKind::AccessDenied);
+    assert_eq!(error.refusal, Some(Refusal::NeedsMfa));
+    assert_eq!(error.error.kind(), ErrorKind::AccessDenied);
     assert!(
         error
+            .error
             .message()
             .starts_with("az account get-access-token failed: AADSTS50076"),
-        "{error}"
+        "{}",
+        error.error
     );
     Ok(())
 }
