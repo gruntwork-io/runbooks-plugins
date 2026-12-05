@@ -274,7 +274,11 @@ pub(crate) fn reach_ids(params: &ReachParams) -> Result<Vec<Option<TenantId>>, P
             ),
         ));
     }
-    Ok(params.ids.iter().map(|id| TenantId::parse(id)).collect())
+    Ok(params
+        .ids
+        .iter()
+        .map(|id| TenantId::parse(id.as_str()))
+        .collect())
 }
 
 /// The tenant a `signInTo` signs in to.
