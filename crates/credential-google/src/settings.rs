@@ -57,7 +57,7 @@ impl Settings {
         let region = match choice {
             RegionChoice::Unset => self.region.clone().or(candidate.region),
             RegionChoice::Cleared => candidate.region,
-            RegionChoice::Picked(region) => Some(region.clone()),
+            RegionChoice::Picked(region) => Some(region.0.clone()),
         };
         Candidate {
             region,
@@ -70,7 +70,7 @@ impl Settings {
     /// the field with it, so that is no pick.
     pub(crate) fn kept(&self, choice: RegionChoice) -> RegionChoice {
         match choice {
-            RegionChoice::Picked(region) if self.region.as_ref() == Some(&region) => {
+            RegionChoice::Picked(region) if self.region.as_ref() == Some(&region.0) => {
                 RegionChoice::Unset
             }
             choice @ (RegionChoice::Unset | RegionChoice::Cleared | RegionChoice::Picked(_)) => {
@@ -89,8 +89,12 @@ pub(crate) enum RegionChoice {
     /// applies.
     Cleared,
     /// A region, which wins over the block's and the credential's.
-    Picked(String),
+    Picked(RegionName),
 }
+
+/// A region name that [`RegionChoice::parse`] checked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RegionName(String);
 
 /// Text that is neither empty nor a region name.
 #[derive(Debug)]
@@ -102,7 +106,7 @@ impl RegionChoice {
         match text {
             None => Ok(Self::Unset),
             Some(text) if text.is_empty() => Ok(Self::Cleared),
-            Some(text) if is_name(&text) => Ok(Self::Picked(text)),
+            Some(text) if is_name(&text) => Ok(Self::Picked(RegionName(text))),
             Some(_) => Err(NotARegion),
         }
     }
@@ -113,7 +117,7 @@ impl RegionChoice {
         match self {
             Self::Unset => None,
             Self::Cleared => Some(""),
-            Self::Picked(region) => Some(region),
+            Self::Picked(region) => Some(&region.0),
         }
     }
 }
