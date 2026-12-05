@@ -1188,6 +1188,14 @@ async fn reach_refuses_what_it_cannot_check() -> TestResult {
         assert_eq!(error_kind(&response), Some("invalidParams"), "{params}");
     }
     reach(&mut fixture, json!(vec![CONTOSO; 100])).await?;
+    let long = json!({"level": "tenant", "ids": [CONTOSO, "a".repeat(257)]});
+    let response = fixture.app.call("reach", long).await?;
+    assert_eq!(error_kind(&response), Some("invalidParams"), "{response}");
+    assert_eq!(
+        error_message(&response),
+        Some("reach: ids[1] is longer than 256 characters"),
+    );
+    reach(&mut fixture, json!([CONTOSO, "é".repeat(256)])).await?;
     Ok(())
 }
 
