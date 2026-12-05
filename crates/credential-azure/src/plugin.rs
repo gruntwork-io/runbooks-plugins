@@ -36,7 +36,7 @@ use crate::describe::{self, CLI_SOURCE, SUBSCRIPTION_LEVEL, TENANT_LEVEL};
 use crate::host::Host;
 use crate::ids::{SubscriptionId, TenantId, TenantRef};
 use crate::log;
-use crate::params::{self, Constraints};
+use crate::params::{self, Constraints, MAX_REACH_IDS};
 use crate::roles::{self, MissingRole, RoleRequirement};
 use crate::service_principal::{self, Credential, Found, ServicePrincipal};
 use crate::session::{Chosen, Session, SignInMethod, Stage};
@@ -456,7 +456,7 @@ async fn establish<A: Az>(
     let Token {
         principal: home,
         expires_at,
-    } = az.token(&dir, None).await?;
+    } = first_token(az, &dir).await?;
     let tenant = match &constraints.tenant {
         None => None,
         Some(TenantRef::Id(id)) => Some(TenantPin {
@@ -528,6 +528,34 @@ async fn establish<A: Az>(
         Resolution::Open { tenant } => Stage::Choosing { tenant },
     };
     Ok(session)
+}
+
+/// The sign-in's token in az's default tenant or, where that tenant wants
+/// MFA, in another tenant the login holds.
+///
+/// # Errors
+///
+/// The default tenant's error when no tenant gives a token.
+async fn first_token<A: Az>(az: &A, dir: &AzDir) -> Result<Token, PluginError> {
+    let refused = match az.token(dir, None).await {
+        Err(failed) if failed.refusal == Some(Refusal::NeedsMfa) => failed,
+        token => return Ok(token?),
+    };
+    let accounts = match az.accounts(dir, Listing::Saved).await {
+        Ok(accounts) => accounts,
+        Err(error) => {
+            log(format_args!(
+                "no other tenant to take the sign-in from: {error}"
+            ));
+            return Err(refused.into());
+        }
+    };
+    let held: Vec<TenantId> = accounts.defaults.into_keys().take(MAX_REACH_IDS).collect();
+    tokens(az, dir, &held)
+        .await?
+        .into_iter()
+        .find_map(Result::ok)
+        .ok_or_else(|| refused.into())
 }
 
 /// Signs `principal` in to `dir` again, so its token file is read, or its

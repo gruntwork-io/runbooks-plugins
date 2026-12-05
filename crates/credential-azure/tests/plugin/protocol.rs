@@ -799,6 +799,35 @@ async fn reach_asks_for_a_bounded_number_of_tokens_at_once() -> TestResult {
     Ok(())
 }
 
+/// A sign-in whose default tenant wants MFA takes who it is from another
+/// tenant. With none to take it from, it fails as az does.
+#[tokio::test]
+async fn a_sign_in_whose_default_tenant_wants_mfa_uses_another() -> TestResult {
+    for (refused, signs_in) in [(&[CONTOSO][..], true), (&[CONTOSO, FABRIKAM][..], false)] {
+        let mut world = World::two_tenants()?;
+        for tenant in refused {
+            world.refusals.insert(tenant_id(tenant)?, Refusal::NeedsMfa);
+        }
+        let mut fixture = Fixture::new(world).await?;
+        let id = fixture
+            .app
+            .request(
+                "signIn",
+                sign_in_params("device_code", &json!({}), &json!({})),
+            )
+            .await?;
+        fixture.app.receive().await?;
+        let response = fixture.app.receive().await?;
+        assert_eq!(at(&response, "/id"), id);
+        if signs_in {
+            assert!(response.get("result").is_some(), "{response}");
+        } else {
+            assert_eq!(error_kind(&response), Some("accessDenied"), "{response}");
+        }
+    }
+    Ok(())
+}
+
 /// signInTo signs in to the tenant through the sign-in's own prompts, and
 /// keeps the chosen account az's default, whether or not it succeeds.
 #[tokio::test]
