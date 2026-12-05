@@ -483,7 +483,15 @@ async fn establish<A: Az>(
             written: written.clone(),
         }),
     };
-    let accounts = az.accounts(&dir, listing).await?;
+    let accounts = match (az.accounts(&dir, listing).await, listing) {
+        (Err(error), Listing::Refreshed) => {
+            log(format_args!(
+                "using the subscriptions az already lists: refreshing them failed: {error}"
+            ));
+            az.accounts(&dir, Listing::Saved).await?
+        }
+        (answered, _) => answered?,
+    };
     let cloud = az.cloud(&dir).await?;
     // Azure's tenant list adds only names and tenants with no subscription:
     // the sign-in works without it, as it does today, and logs why.
