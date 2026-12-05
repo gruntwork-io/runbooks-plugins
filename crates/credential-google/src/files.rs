@@ -25,20 +25,27 @@ pub(crate) enum ReadError {
     TooLarge(usize),
     #[error("is not UTF-8 text")]
     NotText,
+    #[error("is a directory, FIFO, socket or device, not a regular file")]
+    NotAFile,
     #[error("could not be read: {0}")]
     Io(io::ErrorKind),
 }
 
-/// The file's text, if it is at most `max` bytes.
+/// The file's text, if it is a file of at most `max` bytes. Anything else,
+/// such as a FIFO whose open would wait for a writer, is not opened.
 pub(crate) async fn read_text(path: &Path, max: usize) -> Result<String, ReadError> {
-    let file = fs::File::open(path).await.map_err(|error| {
+    let not_read = |error: io::Error| {
         let kind = error.kind();
         if kind == io::ErrorKind::NotFound {
             ReadError::NotFound
         } else {
             ReadError::Io(kind)
         }
-    })?;
+    };
+    if !fs::metadata(path).await.map_err(not_read)?.is_file() {
+        return Err(ReadError::NotAFile);
+    }
+    let file = fs::File::open(path).await.map_err(not_read)?;
     let mut bytes = Vec::new();
     let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
     file.take(limit)
@@ -260,6 +267,46 @@ mod tests {
             read_text(&missing, 10).await,
             Err(ReadError::NotFound)
         ));
+        Ok(())
+    }
+
+    /// A FIFO with no writer would block the open: it is refused instead.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_read_refuses_what_isnt_a_file() -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let fifo = dir.path().join("active_config");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status()?;
+        assert!(made.success(), "mkfifo: {made}");
+        let within = std::time::Duration::from_secs(5);
+        let read = tokio::time::timeout(within, read_text(&fifo, 10)).await;
+        if read.is_err() {
+            // The open waits for a writer: be one, so a failing run ends.
+            drop(std::fs::OpenOptions::new().write(true).open(&fifo)?);
+        }
+        assert!(matches!(read, Ok(Err(ReadError::NotAFile))), "{read:?}");
+        assert!(matches!(
+            read_text(dir.path(), 10).await,
+            Err(ReadError::NotAFile)
+        ));
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&fifo, &link)?;
+        assert!(matches!(
+            read_text(&link, 10).await,
+            Err(ReadError::NotAFile)
+        ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_to_a_file_reads() -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("key.json");
+        std::fs::write(&file, "text")?;
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&file, &link)?;
+        assert_eq!(read_text(&link, 10).await?, "text");
         Ok(())
     }
 }

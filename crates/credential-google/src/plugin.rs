@@ -671,9 +671,10 @@ async fn read_document(
         .map_err(|error| {
             let kind = match error {
                 ReadError::NotFound => ErrorKind::NotSignedIn,
-                ReadError::TooLarge(_) | ReadError::NotText | ReadError::Io(_) => {
-                    ErrorKind::InvalidParams
-                }
+                ReadError::TooLarge(_)
+                | ReadError::NotText
+                | ReadError::NotAFile
+                | ReadError::Io(_) => ErrorKind::InvalidParams,
             };
             PluginError::new(kind, format!("{what} {}: the file {error}", path.display()))
         })?;
