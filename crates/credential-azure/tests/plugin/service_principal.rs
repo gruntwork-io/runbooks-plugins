@@ -483,7 +483,19 @@ async fn env_renews_a_federated_token_file_or_request_within_the_refresh_window(
     ] {
         let mut world = World::service_principal()?;
         world.expires_at = left.map(after);
-        let fixture = &mut detected_from_env(world, credential).await?;
+        let (fixture, detected) = &mut detected_from_env(world, credential).await?;
+        let federated = credential
+            .iter()
+            .all(|(name, _)| *name != "ARM_CLIENT_SECRET");
+        let shown = at(detected, "/identity/expiresAt")
+            .as_str()
+            .map(|at| OffsetDateTime::parse(at, &Rfc3339))
+            .transpose()?;
+        assert_eq!(
+            shown,
+            left.map(after).filter(|_| federated),
+            "{credential:?}"
+        );
         fixture.az.world().expires_at = Some(after(Duration::HOUR));
         let env = fixture.env().await?;
         let answered = at(&env, "/expiresAt")
@@ -505,7 +517,7 @@ async fn a_refused_renewal_is_envs_answer() -> TestResult {
         ("ARM_USE_OIDC", "true"),
         ("ARM_OIDC_TOKEN_FILE_PATH", OIDC_FILE),
     ];
-    let fixture = &mut detected_from_env(world, &file).await?;
+    let fixture = &mut detected_from_env(world, &file).await?.0;
     fixture.az.world().login_error = Some(PluginError::new(ErrorKind::AccessDenied, "refused"));
     let env = fixture.app.call("env", json!({})).await?;
     assert_eq!(error_kind(&env), Some("accessDenied"), "{env}");
@@ -517,7 +529,7 @@ async fn a_refused_renewal_is_envs_answer() -> TestResult {
 async fn detected_from_env(
     world: World,
     credential: &[(&str, &str)],
-) -> Result<Fixture, Box<dyn Error>> {
+) -> Result<(Fixture, Value), Box<dyn Error>> {
     let mut vars = vec![
         ("ARM_CLIENT_ID", CLIENT),
         ("ARM_TENANT_ID", CONTOSO),
@@ -533,7 +545,7 @@ async fn detected_from_env(
         )
         .await?;
     assert_eq!(at(&detected, "/source"), "env", "{detected}");
-    Ok(fixture)
+    Ok((fixture, detected))
 }
 
 /// A source that fails, or that lacks a required role, is passed over for
