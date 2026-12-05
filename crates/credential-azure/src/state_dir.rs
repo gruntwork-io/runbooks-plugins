@@ -121,7 +121,7 @@ impl StateDir {
     ) -> Result<PathBuf, PluginError> {
         let (from, target) = (from.to_owned(), dir.join(CERTIFICATE));
         blocking(move || {
-            File::open(&from)
+            open_file(&from)
                 .and_then(|source| copy_private(source, &target, MAX_CERTIFICATE_BYTES))
                 .map(|()| target)
                 .map_err(|error| {
@@ -255,15 +255,23 @@ fn restrict_or_remove(dir: &Path, owner_only: &OwnerOnly) -> Result<(), PluginEr
 
 fn copy_files(from: &Path, to: &Path) -> io::Result<()> {
     for name in LOGIN_FILES {
-        let source = match File::open(from.join(name)) {
+        let source = match open_file(&from.join(name)) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
+            Err(error) => return Err(io::Error::other(format!("{name}: {error}"))),
         };
         copy_private(source, &to.join(name), MAX_LOGIN_FILE_BYTES)
             .map_err(|error| io::Error::other(format!("{name}: {error}")))?;
     }
     Ok(())
+}
+
+/// `path`, opened to read if it is a regular file.
+fn open_file(path: &Path) -> io::Result<File> {
+    if !fs::metadata(path)?.is_file() {
+        return Err(io::Error::other(format!("it {}", crate::NOT_A_FILE)));
+    }
+    File::open(path)
 }
 
 /// Copies `source` to a new file at `target` that only its owner can read
@@ -439,6 +447,33 @@ mod tests {
             "{message}"
         );
         assert_eq!(fs::read_dir(state.path())?.count(), 0);
+        Ok(())
+    }
+
+    /// A FIFO, whose open would wait for a writer, is refused as a login
+    /// file or a certificate.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_fifo_is_neither_a_login_file_nor_a_certificate() -> TestResult {
+        let (home, state) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        fs::write(home.path().join("azureProfile.json"), "{}")?;
+        let fifo = home.path().join("msal_token_cache.json");
+        crate::fifo::make(&fifo)?;
+        let state = StateDir::new(state.path().to_owned(), owner_only());
+        let within = std::time::Duration::from_secs(5);
+
+        let copied = crate::fifo::answer(&fifo, within, state.copy_login(home.path())).await?;
+        assert!(
+            matches!(&copied, Some(Err(e)) if e.message().contains("msal_token_cache.json: it is a directory, FIFO")),
+            "{copied:?}"
+        );
+        let dir = state.create().await?;
+        let certificate = state.copy_certificate(&fifo, &dir);
+        let copied = crate::fifo::answer(&fifo, within, certificate).await?;
+        assert!(
+            matches!(&copied, Some(Err(e)) if e.kind() == ErrorKind::InvalidParams && e.message().contains("FIFO")),
+            "{copied:?}"
+        );
         Ok(())
     }
 
