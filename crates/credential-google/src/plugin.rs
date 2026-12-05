@@ -47,8 +47,7 @@ const SERVICE_ACCOUNT: &str = "service_account";
 const GCLOUD: &str = "gcloud";
 const OAUTH: &str = "oauth";
 const ADC: &str = "adc";
-const CONFIGURATION_NAME_RULE: &str =
-    "a gcloud configuration name: lower case letters, digits and hyphens, starting with a letter";
+const CONFIGURATION_NAME_RULE: &str = "a gcloud configuration name: up to 248 lower case letters, digits and hyphens, starting with a letter";
 /// The `configuration` field's value for signing in with the Application
 /// Default Credentials alone.
 const NO_CONFIGURATION: &str = "";

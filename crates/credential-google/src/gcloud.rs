@@ -23,6 +23,9 @@ const MAX_LISTED: usize = 50;
 /// The most configurations a field lists. The protocol allows 1000 choices,
 /// one of them no configuration.
 const MAX_CHOICES: usize = 999;
+/// The longest configuration name: `config_<name>` must fit a 255-byte file
+/// name.
+const MAX_NAME_BYTES: usize = 248;
 
 /// gcloud's configuration directory.
 #[derive(Clone, Debug)]
@@ -150,7 +153,8 @@ fn names_of(files: Vec<String>) -> Vec<String> {
 }
 
 /// A configuration's name, checked before it becomes part of a path: gcloud
-/// allows lower case letters, digits and hyphens, starting with a letter.
+/// allows lower case letters, digits and hyphens, starting with a letter, and
+/// a longer name than [`MAX_NAME_BYTES`] can't be a file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ConfigurationName(String);
 
@@ -160,7 +164,8 @@ impl ConfigurationName {
     /// The name back, if gcloud wouldn't accept it.
     pub(crate) fn parse(name: String) -> Result<Self, String> {
         let bytes = name.as_bytes();
-        let valid = bytes.first().is_some_and(u8::is_ascii_lowercase)
+        let valid = bytes.len() <= MAX_NAME_BYTES
+            && bytes.first().is_some_and(u8::is_ascii_lowercase)
             && bytes
                 .iter()
                 .all(|&byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
@@ -234,7 +239,7 @@ mod tests {
     use std::collections::HashMap;
     use std::path::PathBuf;
 
-    use super::{Configuration, ConfigurationName, Root};
+    use super::{Configuration, ConfigurationName, MAX_NAME_BYTES, Root};
 
     fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs
@@ -294,10 +299,12 @@ mod tests {
 
     #[test]
     fn a_configuration_name_cannot_leave_the_directory() -> Result<(), String> {
-        for bad in ["../x", "Dev", "a/b", "", "-x", "a b"] {
+        let too_long = "a".repeat(MAX_NAME_BYTES + 1);
+        for bad in ["../x", "Dev", "a/b", "", "-x", "1x", "a b", &too_long] {
             assert!(ConfigurationName::parse(bad.to_owned()).is_err(), "{bad}");
         }
         ConfigurationName::parse("prod-2".to_owned())?;
+        ConfigurationName::parse("a".repeat(MAX_NAME_BYTES))?;
         Ok(())
     }
 }
