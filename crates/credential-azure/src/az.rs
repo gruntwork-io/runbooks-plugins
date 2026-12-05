@@ -234,14 +234,6 @@ pub struct TokenError {
     pub error: Box<PluginError>,
 }
 
-impl fmt::Display for TokenError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.error.fmt(f)
-    }
-}
-
-impl std::error::Error for TokenError {}
-
 impl From<TokenError> for PluginError {
     fn from(failed: TokenError) -> Self {
         *failed.error

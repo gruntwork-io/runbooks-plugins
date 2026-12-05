@@ -800,13 +800,19 @@ async fn reach_asks_for_a_bounded_number_of_tokens_at_once() -> TestResult {
 }
 
 /// A sign-in whose default tenant wants MFA takes who it is from another
-/// tenant. With none to take it from, it fails as az does.
+/// tenant. With none to take it from, or a default tenant that wants a new
+/// sign-in, it fails as az does.
 #[tokio::test]
 async fn a_sign_in_whose_default_tenant_wants_mfa_uses_another() -> TestResult {
-    for (refused, signs_in) in [(&[CONTOSO][..], true), (&[CONTOSO, FABRIKAM][..], false)] {
+    let mfa = Refusal::NeedsMfa;
+    for (refused, signs_in) in [
+        (&[(CONTOSO, mfa)][..], true),
+        (&[(CONTOSO, mfa), (FABRIKAM, mfa)][..], false),
+        (&[(CONTOSO, Refusal::NeedsSignIn)][..], false),
+    ] {
         let mut world = World::two_tenants()?;
-        for tenant in refused {
-            world.refusals.insert(tenant_id(tenant)?, Refusal::NeedsMfa);
+        for (tenant, refusal) in refused {
+            world.refusals.insert(tenant_id(tenant)?, *refusal);
         }
         let mut fixture = Fixture::new(world).await?;
         let id = fixture

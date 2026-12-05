@@ -177,7 +177,8 @@ async fn each_call_runs_az_quietly_in_the_sign_ins_config_dir() -> TestResult {
     let token = bounded(Box::pin(
         az.token(&dir, Some(&TenantRef::Id(tenant.clone()))),
     ))
-    .await??;
+    .await?
+    .map_err(PluginError::from)?;
     assert_eq!(token.principal.name, "ana@contoso.com");
     assert_eq!(token.principal.tenant_id, tenant);
     assert_eq!(
@@ -388,7 +389,8 @@ async fn a_token_az_cant_get_for_a_tenant_says_to_sign_in_with_it() -> TestResul
         error.error.message().starts_with(&format!(
             "az could not get a token for tenant {CONTOSO} without signing in again (az account get-access-token failed: AADSTS50076"
         )),
-        "{error}"
+        "{}",
+        error.error
     );
 
     let error = bounded(Box::pin(az.token(&dir, None)))
@@ -402,7 +404,8 @@ async fn a_token_az_cant_get_for_a_tenant_says_to_sign_in_with_it() -> TestResul
             .error
             .message()
             .starts_with("az account get-access-token failed: AADSTS50076"),
-        "{error}"
+        "{}",
+        error.error
     );
     Ok(())
 }
