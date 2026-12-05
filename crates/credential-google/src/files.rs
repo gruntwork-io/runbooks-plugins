@@ -25,7 +25,7 @@ pub(crate) enum ReadError {
     TooLarge(usize),
     #[error("is not UTF-8 text")]
     NotText,
-    #[error("is not a file")]
+    #[error("is a directory, FIFO, socket or device, not a regular file")]
     NotAFile,
     #[error("could not be read: {0}")]
     Io(io::ErrorKind),
@@ -289,6 +289,24 @@ mod tests {
             read_text(dir.path(), 10).await,
             Err(ReadError::NotAFile)
         ));
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&fifo, &link)?;
+        assert!(matches!(
+            read_text(&link, 10).await,
+            Err(ReadError::NotAFile)
+        ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_to_a_file_reads() -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("key.json");
+        std::fs::write(&file, "text")?;
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&file, &link)?;
+        assert_eq!(read_text(&link, 10).await?, "text");
         Ok(())
     }
 }
