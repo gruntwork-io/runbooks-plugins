@@ -36,6 +36,8 @@ mod aws;
 mod credential;
 mod detect;
 mod error;
+#[cfg(all(test, unix))]
+mod fifo;
 mod identity;
 mod methods;
 mod plugin;

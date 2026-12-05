@@ -921,7 +921,7 @@ async fn configure_refuses_a_ca_bundle_or_proxy_it_cannot_use_by_name() -> TestR
         ),
         (
             vec![("caBundleFile", folder)],
-            format!("caBundleFile {folder} could not be read: "),
+            format!("caBundleFile {folder} is a directory, FIFO, socket or device"),
         ),
         (
             vec![("caBundleFile", large.as_str())],

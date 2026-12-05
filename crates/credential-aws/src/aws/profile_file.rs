@@ -10,10 +10,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error as _;
 use std::fmt;
+use std::path::{Component, Path, PathBuf};
 
 use aws_config::profile::{self, ProfileSet};
 use aws_runtime::env_config::file::EnvConfigFiles;
-use aws_types::os_shim_internal::Fs;
+use aws_runtime::fs_util::{Os, home_dir};
+use aws_types::os_shim_internal::{Env, Fs};
 
 use crate::secret::Secret;
 
@@ -118,7 +120,8 @@ pub(crate) struct InvalidProfileFile {
 }
 
 /// Reads and parses the two files where `env` says they are. A file that
-/// is missing or unreadable is empty, as it is to the SDK.
+/// is missing or unreadable is empty, as it is to the SDK, and so is one
+/// that is not a regular file: opening a FIFO would wait for a writer.
 ///
 /// # Errors
 ///
@@ -126,11 +129,18 @@ pub(crate) struct InvalidProfileFile {
 pub(crate) async fn read_profiles(
     env: HashMap<String, String>,
 ) -> Result<Profiles, InvalidProfileFile> {
-    // The default file set is the two files above. The real filesystem, and
-    // no AWS_PROFILE in `env`: the plugin names the profile itself.
+    let env = Env::from(env);
+    let mut files = HashMap::new();
+    for path in paths(&env) {
+        if let Some(bytes) = read_file(&path).await {
+            files.insert(path.into_os_string(), bytes);
+        }
+    }
+    // `files` holds the default file set at its paths. No AWS_PROFILE in
+    // `env`: the plugin names the profile itself.
     profile::load(
-        &Fs::default(),
-        &env.into(),
+        &Fs::from_raw_map(files),
+        &env,
         &EnvConfigFiles::default(),
         None,
     )
@@ -151,11 +161,51 @@ pub(crate) async fn read_profiles(
     })
 }
 
+/// The two files' paths: each variable, else its default, with a leading
+/// `~` for the home directory, or left as `~` when there is none.
+fn paths(env: &Env) -> [PathBuf; 2] {
+    let home = home_dir(env, Os::real());
+    [
+        ("AWS_CONFIG_FILE", "~/.aws/config"),
+        ("AWS_SHARED_CREDENTIALS_FILE", "~/.aws/credentials"),
+    ]
+    .map(|(variable, default)| {
+        let path = env
+            .get(variable)
+            .unwrap_or_else(|_unset| default.to_owned());
+        let path = Path::new(&path);
+        let mut components = path.components();
+        match components.next() {
+            Some(Component::Normal(first)) if first == "~" => {
+                let mut expanded = PathBuf::from(home.as_deref().unwrap_or("~"));
+                expanded.extend(components);
+                expanded
+            }
+            _ => path.to_owned(),
+        }
+    })
+}
+
+/// `path`'s bytes, if it is a regular file that can be read.
+async fn read_file(path: &Path) -> Option<Vec<u8>> {
+    match tokio::fs::metadata(path).await {
+        Ok(metadata) if metadata.is_file() => tokio::fs::read(path).await.ok(),
+        Ok(_) | Err(_) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    #[cfg(unix)]
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
 
-    use super::{ProfileSettings, Profiles};
+    use aws_types::os_shim_internal::Env;
+
+    #[cfg(unix)]
+    use super::read_profiles;
+    use super::{ProfileSettings, Profiles, paths};
     use crate::secret::Secret;
 
     #[test]
@@ -172,5 +222,44 @@ mod tests {
             ]),
         };
         assert_eq!(format!("{profiles:?}"), r#"["default", "prod"]"#);
+    }
+
+    #[test]
+    fn only_a_first_component_of_tilde_is_the_home_directory() {
+        let env = Env::from_slice(&[
+            ("HOME", "/abs/home"),
+            ("AWS_CONFIG_FILE", "~user/config"),
+            ("AWS_SHARED_CREDENTIALS_FILE", "~/credentials"),
+        ]);
+        assert_eq!(
+            paths(&env),
+            [
+                PathBuf::from("~user/config"),
+                Path::new("/abs/home").join("credentials")
+            ]
+        );
+    }
+
+    /// A FIFO, whose open would wait for a writer, is read as empty.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_profile_file_that_is_a_fifo_is_empty() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let fifo = dir.path().join("config");
+        crate::fifo::make(&fifo)?;
+        let credentials = dir.path().join("credentials");
+        std::fs::write(&credentials, "[dev]\nregion = us-west-2\n")?;
+        let env = HashMap::from([
+            ("AWS_CONFIG_FILE".to_owned(), fifo.display().to_string()),
+            (
+                "AWS_SHARED_CREDENTIALS_FILE".to_owned(),
+                credentials.display().to_string(),
+            ),
+        ]);
+        let within = std::time::Duration::from_secs(5);
+        let read = crate::fifo::answer(&fifo, within, read_profiles(env)).await?;
+        let profiles = read.ok_or("still waiting")??;
+        assert_eq!(profiles.names().collect::<Vec<_>>(), ["dev"]);
+        Ok(())
     }
 }

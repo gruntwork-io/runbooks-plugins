@@ -633,21 +633,28 @@ async fn read_web_identity_token(web: &WebIdentity) -> Result<Secret, PluginErro
     Ok(Secret::new(token))
 }
 
-/// The file's bytes, up to `limit`. A missing, unreadable or larger file is
-/// `refused` with why.
+/// The file's bytes, up to `limit`. A missing, unreadable or larger file, or
+/// one that is not a regular file, such as a FIFO whose open would wait for
+/// a writer, is `refused` with why.
 async fn read_bounded(
     path: &Path,
     limit: usize,
     refused: impl Fn(&str) -> PluginError + Send + Sync,
 ) -> Result<Vec<u8>, PluginError> {
     let unreadable = |error: io::Error| refused(&format!("could not be read: {}", error.kind()));
-    let file = fs::File::open(path).await.map_err(|error| {
+    let unopened = |error: io::Error| {
         if error.kind() == io::ErrorKind::NotFound {
             refused("does not exist")
         } else {
             unreadable(error)
         }
-    })?;
+    };
+    if !fs::metadata(path).await.map_err(unopened)?.is_file() {
+        return Err(refused(
+            "is a directory, FIFO, socket or device, not a regular file",
+        ));
+    }
+    let file = fs::File::open(path).await.map_err(unopened)?;
     let mut bytes = Vec::new();
     file.take(u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1))
         .read_to_end(&mut bytes)
@@ -940,4 +947,29 @@ fn env_values(ready: &Ready) -> Result<Vec<EnvValue>, PluginError> {
         values.push(EnvValue::new(AWS_CREDENTIAL_EXPIRATION, at, Plain, both()));
     }
     Ok(values)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::error::Error;
+    use std::time::Duration;
+
+    use runbooks_plugin_protocol::credential::ErrorKind;
+
+    use super::read_ca_bundle;
+
+    #[tokio::test]
+    async fn a_ca_bundle_that_is_a_fifo_is_refused() -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let fifo = dir.path().join("ca.pem");
+        crate::fifo::make(&fifo)?;
+        let path = fifo.to_str().ok_or("not UTF-8")?;
+        let within = Duration::from_secs(5);
+        let read = crate::fifo::answer(&fifo, within, read_ca_bundle(path)).await?;
+        assert!(
+            matches!(&read, Some(Err(e)) if e.kind() == ErrorKind::InvalidParams && e.message().contains("FIFO")),
+            "{read:?}"
+        );
+        Ok(())
+    }
 }
