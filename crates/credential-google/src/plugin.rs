@@ -27,7 +27,7 @@ use crate::oauth::{self, ClientFields, DEFAULT_SCOPES};
 use crate::session::{
     self, Candidate, ChosenConfiguration, Constraints, PROJECT, Prover, Session, invalid_params,
 };
-use crate::settings::Settings;
+use crate::settings::{DEFAULT_REGION, RegionChoice, Settings, region_field};
 use crate::sources::{self, FoundVars, Prefix, VarCredential};
 
 /// The most projects `targets` lists, as the app did.
@@ -200,16 +200,18 @@ impl<A: GoogleApi> GooglePlugin<A> {
         }
     }
 
-    /// Proves `candidate` and makes it the block's credential.
+    /// Proves `candidate` and makes it the block's credential, with the
+    /// sign-in's region `choice`.
     async fn sign_in_with(
         &self,
         candidate: Candidate,
+        choice: RegionChoice,
         constraints: &Constraints,
     ) -> Result<Session, PluginError> {
         let Configured { api, settings, .. } = self.configured()?;
         let session = self
             .prover(&api)
-            .prove(settings.apply(candidate), constraints)
+            .prove(settings.apply(candidate, &choice), constraints)
             .await?;
         self.state().session = Some(session.clone());
         Ok(session)
@@ -220,8 +222,12 @@ impl<A: GoogleApi> GooglePlugin<A> {
         fields: HashMap<String, String>,
         constraints: &Constraints,
     ) -> Result<Session, PluginError> {
-        let mut fields =
-            MethodFields::new(SERVICE_ACCOUNT, fields, &["key", "keyFile", "project"])?;
+        let mut fields = MethodFields::new(
+            SERVICE_ACCOUNT,
+            fields,
+            &["key", "keyFile", "project", DEFAULT_REGION],
+        )?;
+        let choice = region_field(fields.take_given(DEFAULT_REGION))?;
         let key = fields.take("key").map(Secret::new);
         let key_file = fields.take("keyFile");
         let project = fields.take("project");
@@ -255,7 +261,7 @@ impl<A: GoogleApi> GooglePlugin<A> {
             zone: None,
             configuration: None,
         };
-        self.sign_in_with(candidate, constraints).await
+        self.sign_in_with(candidate, choice, constraints).await
     }
 
     /// Google sign-in in the browser, asking for the block's required scopes,
@@ -266,8 +272,12 @@ impl<A: GoogleApi> GooglePlugin<A> {
         constraints: &Constraints,
         prompts: &Prompts,
     ) -> Result<Session, PluginError> {
-        let mut fields =
-            MethodFields::new(OAUTH, fields, &["clientId", "clientSecret", "clientFile"])?;
+        let mut fields = MethodFields::new(
+            OAUTH,
+            fields,
+            &["clientId", "clientSecret", "clientFile", DEFAULT_REGION],
+        )?;
+        let choice = region_field(fields.take_given(DEFAULT_REGION))?;
         let client = ClientFields {
             id: fields.take("clientId"),
             secret: fields.take("clientSecret").map(Secret::new),
@@ -289,7 +299,7 @@ impl<A: GoogleApi> GooglePlugin<A> {
             zone: None,
             configuration: None,
         };
-        self.sign_in_with(candidate, constraints).await
+        self.sign_in_with(candidate, choice, constraints).await
     }
 
     /// gcloud's configuration, the active one unless the field names one, with
@@ -300,7 +310,8 @@ impl<A: GoogleApi> GooglePlugin<A> {
         fields: HashMap<String, String>,
         constraints: &Constraints,
     ) -> Result<Session, PluginError> {
-        let mut fields = MethodFields::new(GCLOUD, fields, &["configuration"])?;
+        let mut fields = MethodFields::new(GCLOUD, fields, &["configuration", DEFAULT_REGION])?;
+        let choice = region_field(fields.take_given(DEFAULT_REGION))?;
         let requested = fields.take("configuration");
         let root = Root::resolve(&self.host.env).ok_or_else(|| {
             PluginError::new(
@@ -339,8 +350,12 @@ impl<A: GoogleApi> GooglePlugin<A> {
                 ),
             )
         })?;
-        self.sign_in_with(gcloud_candidate(document, configuration), constraints)
-            .await
+        self.sign_in_with(
+            gcloud_candidate(document, configuration),
+            choice,
+            constraints,
+        )
+        .await
     }
 
     /// Each credential a detection source holds, in the order to try them,
@@ -581,7 +596,8 @@ impl Refusals {
     }
 }
 
-/// A method's fields, refused if any is unknown. An empty field is absent.
+/// A method's fields, refused if any is unknown. An empty field is absent,
+/// except to [`MethodFields::take_given`].
 struct MethodFields(HashMap<String, String>);
 
 impl MethodFields {
@@ -608,10 +624,12 @@ impl MethodFields {
     }
 
     fn take(&mut self, name: &str) -> Option<String> {
-        self.0
-            .remove(name)
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty())
+        self.take_given(name).filter(|value| !value.is_empty())
+    }
+
+    /// The field's trimmed value, even when empty.
+    fn take_given(&mut self, name: &str) -> Option<String> {
+        self.0.remove(name).map(|value| value.trim().to_owned())
     }
 }
 
@@ -649,6 +667,7 @@ fn methods() -> Vec<Method> {
                 field("key", "Service account key (JSON)", true),
                 field("keyFile", "Key file", false),
                 field("project", "Project ID", false),
+                field(DEFAULT_REGION, "Default Region", false),
             ],
             label: "Service Account Key".to_owned(),
             name: SERVICE_ACCOUNT.to_owned(),
@@ -660,6 +679,7 @@ fn methods() -> Vec<Method> {
                 field("clientId", "OAuth client ID", false),
                 field("clientSecret", "OAuth client secret", true),
                 field("clientFile", "OAuth client file", false),
+                field(DEFAULT_REGION, "Default Region", false),
             ],
             label: "Google Sign-In".to_owned(),
             name: OAUTH.to_owned(),
@@ -667,7 +687,10 @@ fn methods() -> Vec<Method> {
             unavailable: None,
         },
         Method {
-            fields: vec![field("configuration", "gcloud configuration", false)],
+            fields: vec![
+                field("configuration", "gcloud configuration", false),
+                field(DEFAULT_REGION, "Default Region", false),
+            ],
             label: "gcloud Config".to_owned(),
             name: GCLOUD.to_owned(),
             one_of: Vec::new(),
@@ -849,7 +872,7 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
             for candidate in self.find(lookup).await {
                 let proved = match candidate {
                     Ok((var, candidate)) => self
-                        .sign_in_with(candidate, &constraints)
+                        .sign_in_with(candidate, RegionChoice::Unset, &constraints)
                         .await
                         .map_err(|error| (error, var)),
                     Err(error) => Err((error, None)),

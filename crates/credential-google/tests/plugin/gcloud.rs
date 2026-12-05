@@ -87,7 +87,10 @@ async fn configure_offers_the_gcloud_method_and_named_sources() -> TestResult {
         json!({
             "name": "gcloud",
             "label": "gcloud Config",
-            "fields": [{"name": "configuration", "label": "gcloud configuration", "required": false, "secret": false}],
+            "fields": [
+                {"name": "configuration", "label": "gcloud configuration", "required": false, "secret": false},
+                {"name": "defaultRegion", "label": "Default Region", "required": false, "secret": false},
+            ],
         })
     );
     Ok(())

@@ -24,6 +24,16 @@ async fn configure_offers_the_methods_project_level_scopes_and_every_name() -> T
         at(&offered, "/methods/0/oneOf"),
         json!([["key", "keyFile"]])
     );
+    let region = json!({"name": "defaultRegion", "label": "Default Region", "required": false, "secret": false});
+    let methods = at(&offered, "/methods");
+    for method in methods.as_array().ok_or("no methods")? {
+        assert!(
+            at(method, "/fields")
+                .as_array()
+                .is_some_and(|fields| fields.contains(&region)),
+            "{method}"
+        );
+    }
     assert_eq!(
         at(&offered, "/levels"),
         json!([{"name": "project", "label": "Project", "chosen": "afterSignIn"}])
