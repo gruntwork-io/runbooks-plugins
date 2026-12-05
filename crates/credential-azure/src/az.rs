@@ -243,18 +243,34 @@ impl Refusal {
             let code = rest.split(|c: char| !c.is_ascii_digit()).next()?;
             match code {
                 "50072" | "50074" | "50076" | "50078" | "50079" | "50158" => Some(Self::NeedsMfa),
-                "50173" | "65001" | "70043" | "700082" => Some(Self::NeedsSignIn),
-                "50020" | "50034" | "50053" | "50057" | "50128" | "53003" | "90002" | "500011" => {
-                    Some(Self::NoAccess)
+                "50132" | "50173" | "65001" | "70043" | "500133" | "700082" => {
+                    Some(Self::NeedsSignIn)
                 }
+                "50020" | "50034" | "50053" | "50057" | "50059" | "50128" | "53003" | "90002"
+                | "500011" | "530003" | "530032" => Some(Self::NoAccess),
                 _ => None,
             }
         });
         by_code.or_else(|| {
-            text.contains("interactive authentication is needed")
-                .then_some(Self::NeedsSignIn)
+            if text.contains("does not exist in tenant")
+                || text.contains("not found in the directory")
+            {
+                Some(Self::NoAccess)
+            } else if text.contains("interactive authentication is needed") || says_no_login(&text)
+            {
+                Some(Self::NeedsSignIn)
+            } else {
+                None
+            }
         })
     }
+}
+
+/// Whether lower-case `text` is az saying it holds no login at all.
+fn says_no_login(text: &str) -> bool {
+    ["please run 'az login'", "not logged in"]
+        .iter()
+        .any(|words| text.contains(words))
 }
 
 /// A token `az` did not give.
@@ -958,6 +974,8 @@ fn failure(command: &str, stderr: &[String]) -> PluginError {
             ErrorKind::Expired,
             " Azure CLI has no consent in this tenant: sign in again to consent, or ask an administrator if only they can.",
         )
+    } else if says_no_login(&text) {
+        (ErrorKind::NotSignedIn, " Sign in again.")
     } else if let Some(refusal) = Refusal::of(&text) {
         match refusal {
             Refusal::NeedsSignIn => (
@@ -984,7 +1002,7 @@ fn failure(command: &str, stderr: &[String]) -> PluginError {
         (ErrorKind::AccessDenied, "")
     } else if has(&["user canceled", "user cancelled", "canceled by the user"]) {
         (ErrorKind::Cancelled, "")
-    } else if has(&["az login", "not logged in", "no subscription found"]) {
+    } else if has(&["az login", "no subscription found"]) {
         (ErrorKind::NotSignedIn, " Sign in again.")
     } else {
         (ErrorKind::Internal, "")
@@ -1140,11 +1158,15 @@ mod tests {
                 Refusal::NeedsMfa,
                 &["50072", "50074", "50076", "50078", "50079", "50158"],
             ),
-            (Refusal::NeedsSignIn, &["50173", "65001", "70043", "700082"]),
+            (
+                Refusal::NeedsSignIn,
+                &["50132", "50173", "65001", "70043", "500133", "700082"],
+            ),
             (
                 Refusal::NoAccess,
                 &[
-                    "50020", "50034", "50053", "50057", "50128", "53003", "90002", "500011",
+                    "50020", "50034", "50053", "50057", "50059", "50128", "53003", "90002",
+                    "500011", "530003", "530032",
                 ],
             ),
         ];
@@ -1163,6 +1185,22 @@ mod tests {
             (
                 "Interactive authentication is needed. Please run:\naz login",
                 Some(Refusal::NeedsSignIn),
+            ),
+            (
+                "ERROR: Please run 'az login' to setup account.",
+                Some(Refusal::NeedsSignIn),
+            ),
+            (
+                "ERROR: You are not logged in. Run az login.",
+                Some(Refusal::NeedsSignIn),
+            ),
+            (
+                "User account 'ana@contoso.com' from identity provider 'live.com' does not exist in tenant 'Fabrikam'.",
+                Some(Refusal::NoAccess),
+            ),
+            (
+                "Application with identifier 'x' was not found in the directory 'Fabrikam'.",
+                Some(Refusal::NoAccess),
             ),
             ("AADSTS5000111: a longer code", None),
             ("AADSTS5007: a shorter code", None),
