@@ -6,7 +6,7 @@ use std::error::Error;
 use std::path::Path;
 
 use runbooks_credential_azure::AzurePlugin;
-use runbooks_credential_azure::az::Tenant;
+use runbooks_credential_azure::az::{DisplayName, Tenant};
 use runbooks_credential_azure::service_principal::{Credential, FederatedToken, Secret};
 use runbooks_plugin_protocol::credential::ErrorKind;
 use runbooks_plugin_transport::PluginError;
@@ -171,7 +171,7 @@ async fn a_resumed_choice_that_cannot_be_made_gives_way() -> TestResult {
     let mut world = World::one_subscription()?;
     world.listed.push(Tenant {
         id: tenant_id(FABRIKAM)?,
-        name: Some("Fabrikam".to_owned()),
+        name: DisplayName::new("Fabrikam"),
     });
     let az = FakeAz::new(world);
     let values = chose(
