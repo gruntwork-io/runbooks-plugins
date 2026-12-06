@@ -216,6 +216,24 @@ async fn a_service_principal_takes_one_of_a_secret_a_certificate_and_a_federated
 }
 
 #[tokio::test]
+async fn detect_goes_on_with_the_saved_subscriptions_when_a_refresh_fails() -> TestResult {
+    let mut world = World::one_subscription()?;
+    world.refresh_error = Some(runbooks_plugin_transport::PluginError::new(
+        ErrorKind::Network,
+        "az account list --all --refresh failed: Max retries exceeded.",
+    ));
+    let mut fixture = Fixture::new(world).await?;
+    fixture.log_in_locally()?;
+    let detected = fixture.app.result("detect", cli_detect()).await?;
+    assert_eq!(at(&detected, "/found"), true, "{detected}");
+    assert_eq!(
+        at(&detected, "/identity/targets/subscription"),
+        json!({"id": PROD, "name": "Prod"})
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn detect_uses_a_copy_of_the_local_login_and_its_only_subscription() -> TestResult {
     let mut fixture = Fixture::new(World::one_subscription()?).await?;
     fixture.log_in_locally()?;
@@ -658,6 +676,34 @@ async fn a_missing_role_fails_select_and_another_subscription_can_be_chosen() ->
 }
 
 #[tokio::test]
+async fn a_refused_select_leaves_the_choice_and_az_default_as_they_were() -> TestResult {
+    let mut world = World::two_tenants()?;
+    world.grant(&format!("/subscriptions/{DEV}"), "Owner");
+    let mut fixture = Fixture::new(world).await?;
+    let params = json!({"method": "device_code", "fields": {}, "pins": {"tenant": CONTOSO},
+                        "requirements": [{"kind": "roles", "roles": [{"role": "owner"}]}]});
+    fixture.app.request("signIn", params).await?;
+    fixture.app.receive().await?;
+    fixture.app.receive().await?;
+    let dev = json!({"targets": {"tenant": CONTOSO, "subscription": DEV}});
+    fixture.app.result("select", dev).await?;
+
+    let prod = json!({"targets": {"tenant": CONTOSO, "subscription": PROD}});
+    let response = fixture.app.call("select", prod).await?;
+    assert_eq!(
+        error_kind(&response),
+        Some("requirementNotMet"),
+        "{response}"
+    );
+    assert_eq!(
+        env_value(&fixture.env().await?, "AZURE_SUBSCRIPTION_ID"),
+        Some(DEV)
+    );
+    assert_eq!(fixture.az.world().default.as_deref(), Some(DEV));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_null_subscription_is_a_tenant_level_choice_that_can_be_changed() -> TestResult {
     let mut fixture = Fixture::new(World::two_tenants()?).await?;
     sign_in(&mut fixture, &json!({})).await?;
@@ -749,8 +795,45 @@ async fn a_pinned_tenant_missing_from_the_profile_needs_a_sign_in_to_it() -> Tes
     Ok(())
 }
 
-/// A tenant the login lists but holds no account in can't be az's default
-/// until the person signs in to it with signInTo.
+/// A detected login no tenant gives a token for, because its default tenant
+/// or a pinned one wants MFA, needs a sign-in to that tenant, named where
+/// the login names it.
+#[tokio::test]
+async fn a_detected_login_needs_a_sign_in_to_the_tenant_that_wants_mfa() -> TestResult {
+    const DOMAIN: &str = "fabrikam.onmicrosoft.com";
+    let cli = json!([{"kind": "named", "name": "cli"}]);
+    let contoso =
+        json!({"kind": "interactionRequired", "level": "tenant", "id": CONTOSO, "name": "Contoso"});
+    let domain = json!({"kind": "interactionRequired", "level": "tenant", "id": DOMAIN});
+    for (refused, pins, needs) in [
+        (&[CONTOSO, FABRIKAM][..], json!({}), contoso),
+        (&[FABRIKAM][..], json!({"tenant": DOMAIN}), domain),
+    ] {
+        let mut world = World::two_tenants()?;
+        world.default = Some(PROD.to_owned());
+        world.accounts.named = world.listed.clone();
+        world
+            .domains
+            .insert(DOMAIN.to_owned(), tenant_id(FABRIKAM)?);
+        for tenant in refused {
+            world.refusals.insert(tenant_id(tenant)?, Refusal::NeedsMfa);
+        }
+        let mut fixture = Fixture::new(world).await?;
+        fixture.log_in_locally()?;
+        let detected = fixture
+            .app
+            .call("detect", detect_params(&cli, &pins, &json!([])))
+            .await?;
+        let data = at(&detected, "/error/data");
+        assert_valid("interactionRequiredData", &data)?;
+        assert_eq!(data, needs, "{detected}");
+    }
+    Ok(())
+}
+
+/// A tenant the login lists but holds no account in can't list its
+/// subscriptions or be az's default until the person signs in to it with
+/// signInTo.
 #[tokio::test]
 async fn a_tenant_missing_from_the_profile_needs_a_sign_in_to_it() -> TestResult {
     let mut world = World::two_tenants()?;
@@ -762,6 +845,15 @@ async fn a_tenant_missing_from_the_profile_needs_a_sign_in_to_it() -> TestResult
         .retain(|subscription| subscription.tenant_id != fabrikam);
     let mut fixture = Fixture::new(world).await?;
     sign_in(&mut fixture, &json!({})).await?;
+    let needs_sign_in = json!({"kind": "interactionRequired", "level": "tenant", "id": FABRIKAM, "name": "Fabrikam"});
+    let listed = fixture
+        .app
+        .call(
+            "targets",
+            json!({"level": "subscription", "parent": FABRIKAM}),
+        )
+        .await?;
+    assert_eq!(at(&listed, "/error/data"), needs_sign_in, "{listed}");
     let response = fixture
         .app
         .call(
@@ -776,10 +868,7 @@ async fn a_tenant_missing_from_the_profile_needs_a_sign_in_to_it() -> TestResult
     );
     let data = at(&response, "/error/data");
     assert_valid("interactionRequiredData", &data)?;
-    assert_eq!(
-        data,
-        json!({"kind": "interactionRequired", "level": "tenant", "id": FABRIKAM})
-    );
+    assert_eq!(data, needs_sign_in);
     assert_eq!(fixture.az.world().default, None);
 
     let id = fixture
@@ -867,12 +956,12 @@ async fn reach_answers_each_id_as_asked() -> TestResult {
     let mut fixture = Fixture::new(world).await?;
     sign_in(&mut fixture, &json!({})).await?;
     let upper = LETTERED.to_uppercase();
-    let ids = json!([upper, "contoso.onmicrosoft.com", FABRIKAM]);
+    let ids = json!([upper, "not a tenant", FABRIKAM]);
     assert_eq!(
         at(&reach(&mut fixture, ids).await?, "/targets"),
         json!([
             {"id": upper, "status": "reachable"},
-            {"id": "contoso.onmicrosoft.com", "status": "unknown", "message": "ids[1] is not a tenant id"},
+            {"id": "not a tenant", "status": "unknown", "message": "ids[1] is neither a tenant id nor a domain"},
             {"id": FABRIKAM, "status": "reachable", "name": "Fabrikam"},
         ])
     );
@@ -1231,11 +1320,46 @@ async fn sign_in_to_refuses_what_it_cannot_sign_in_to() -> TestResult {
     sign_in(&mut fixture, &json!({})).await?;
     for params in [
         json!({"level": "subscription", "id": SHARED}),
-        json!({"level": "tenant", "id": "fabrikam.onmicrosoft.com"}),
+        json!({"level": "tenant", "id": "not a tenant"}),
     ] {
         let response = fixture.app.call("signInTo", params.clone()).await?;
         assert_eq!(error_kind(&response), Some("invalidParams"), "{params}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reach_and_sign_in_to_take_a_tenant_domain() -> TestResult {
+    const DOMAIN: &str = "fabrikam.onmicrosoft.com";
+    let mut world = World::two_tenants()?;
+    world
+        .domains
+        .insert(DOMAIN.to_owned(), tenant_id(FABRIKAM)?);
+    world
+        .refusals
+        .insert(tenant_id(FABRIKAM)?, Refusal::NeedsMfa);
+    let mut fixture = Fixture::new(world).await?;
+    sign_in(&mut fixture, &json!({})).await?;
+    let first = |reached: &Value| {
+        ["/id", "/name", "/status"].map(|field| at(reached, &format!("/targets/0{field}")))
+    };
+    assert_eq!(
+        first(&reach(&mut fixture, json!([DOMAIN])).await?),
+        [json!(DOMAIN), Value::Null, json!("needsMfa")]
+    );
+
+    let id = fixture
+        .app
+        .request("signInTo", json!({"level": "tenant", "id": DOMAIN}))
+        .await?;
+    fixture.app.receive().await?;
+    let response = fixture.app.receive().await?;
+    assert_eq!(at(&response, "/id"), id);
+    assert!(response.get("result").is_some(), "{response}");
+    assert_eq!(
+        first(&reach(&mut fixture, json!([DOMAIN])).await?),
+        [json!(DOMAIN), json!("Fabrikam"), json!("reachable")]
+    );
     Ok(())
 }
 
@@ -1291,7 +1415,7 @@ async fn a_tenant_that_refuses_a_token_says_whether_a_sign_in_fixes_it() -> Test
         if kind == "interactionRequired" {
             assert_eq!(
                 at(&response, "/error/data"),
-                json!({"kind": kind, "level": "tenant", "id": FABRIKAM})
+                json!({"kind": kind, "level": "tenant", "id": FABRIKAM, "name": "Fabrikam"})
             );
         }
     }

@@ -109,7 +109,7 @@ impl Session {
             }
         };
         Identity {
-            expires_at: None,
+            expires_at: self.expires_at().map(Into::into),
             kind: match principal.kind {
                 PrincipalKind::User => IdentityKind::User,
                 PrincipalKind::Guest => IdentityKind::Guest,
@@ -131,6 +131,12 @@ impl Session {
         self.tenants.iter().find(|tenant| &tenant.id == id)
     }
 
+    pub(crate) fn tenant_name(&self, id: &TenantId) -> Option<String> {
+        self.tenant(id)
+            .and_then(Tenant::name)
+            .map(ToString::to_string)
+    }
+
     /// The account that makes a choice a bare `az`'s default: the chosen
     /// subscription, else the tenant's default account, else none in the
     /// signed-in tenant.
@@ -147,13 +153,16 @@ impl Session {
         match (subscription, self.defaults.get(tenant)) {
             (Some(account), _) | (None, Some(account)) => Ok(Some(account)),
             (None, None) if *tenant == self.home.tenant_id => Ok(None),
-            (None, None) => Err(PluginError::interaction_required(
-                TENANT_LEVEL,
-                tenant.as_str(),
-                format!(
-                    "Sign in to tenant {tenant} to use it: this sign-in holds no account there."
-                ),
-            )),
+            (None, None) => {
+                let name = self.tenant_name(tenant);
+                let shown = name.clone().unwrap_or_else(|| format!("tenant {tenant}"));
+                Err(PluginError::interaction_required(
+                    TENANT_LEVEL,
+                    tenant.as_str(),
+                    name,
+                    format!("Sign in to {shown} to use it: this sign-in holds no account there."),
+                ))
+            }
         }
     }
 

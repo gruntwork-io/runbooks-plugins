@@ -170,9 +170,18 @@ pub struct Accounts {
     /// first.
     pub defaults: BTreeMap<TenantId, SubscriptionId>,
     /// The account a bare `az` uses: az's default.
-    pub in_use: Option<SubscriptionId>,
+    pub in_use: Option<Account>,
     /// Names the login gives the tenants it holds.
     pub named: Vec<Tenant>,
+}
+
+/// An account `az` holds: a subscription, or a tenant-level account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Account {
+    /// The subscription's id, or the tenant's for a tenant-level account.
+    pub id: SubscriptionId,
+    /// The tenant it belongs to.
+    pub tenant_id: TenantId,
 }
 
 /// A tenant the login can see.
@@ -372,12 +381,14 @@ pub trait Az: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), PluginError>> + Send;
 
     /// The names, in lower case, of the roles `principal` holds at `scope`:
-    /// assigned there or above it, to it or to one of its groups.
+    /// assigned there or above it, to it or to one of its groups. `az` asks
+    /// through `account`, else through its default.
     fn role_names(
         &self,
         dir: &AzDir,
         scope: &str,
         principal: &ObjectId,
+        account: Option<&SubscriptionId>,
     ) -> impl Future<Output = Result<BTreeSet<String>, PluginError>> + Send;
 }
 
@@ -783,13 +794,14 @@ impl Az for AzCli {
         dir: &AzDir,
         scope: &str,
         principal: &ObjectId,
+        account: Option<&SubscriptionId>,
     ) -> Result<BTreeSet<String>, PluginError> {
         #[derive(Deserialize)]
         struct Assignment {
             #[serde(rename = "roleDefinitionName")]
             role_definition_name: Option<String>,
         }
-        let args = [
+        let mut args = vec![
             "role",
             "assignment",
             "list",
@@ -802,6 +814,9 @@ impl Az for AzCli {
             "--fill-principal-name",
             "false",
         ];
+        if let Some(account) = account {
+            args.extend(["--subscription", account.as_str()]);
+        }
         let assignments: Vec<Assignment> =
             self.run_json(dir, "az role assignment list", &args).await?;
         Ok(assignments
@@ -862,7 +877,10 @@ fn accounts_of(raw: Vec<RawAccount>) -> Accounts {
             continue;
         };
         if account.is_default == Some(true) {
-            in_use = Some(id.clone());
+            in_use = Some(Account {
+                id: id.clone(),
+                tenant_id: tenant_id.clone(),
+            });
         }
         if !named.iter().any(|tenant| tenant.id == tenant_id) {
             named.push(Tenant {
@@ -1164,8 +1182,8 @@ mod tests {
     #[cfg(unix)]
     use super::read_federated_token;
     use super::{
-        DeviceCode, DisplayName, RawAccount, Refusal, SubscriptionId, Tail, TenantId, accounts_of,
-        failure, parse_device_code, read_capped, read_stderr,
+        DeviceCode, DisplayName, RawAccount, Refusal, Tail, TenantId, accounts_of, failure,
+        parse_device_code, read_capped, read_stderr,
     };
 
     #[test]
@@ -1490,9 +1508,10 @@ mod tests {
             .map(|sub| sub.name.as_str())
             .collect();
         assert_eq!(listed, ["Prod", "Dev", "Shared", "Ops"]);
+        let in_use = accounts.in_use.as_ref();
         assert_eq!(
-            accounts.in_use.as_ref().map(SubscriptionId::as_str),
-            Some("11111111-1111-1111-1111-111111111111")
+            in_use.map(|account| (account.id.as_str(), account.tenant_id.as_str())),
+            Some(("11111111-1111-1111-1111-111111111111", home))
         );
         Ok(())
     }

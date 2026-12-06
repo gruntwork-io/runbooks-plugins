@@ -279,6 +279,24 @@ async fn with_no_az_on_path_detecting_a_credential_is_tool_missing() -> TestResu
         .result("detect", detect_params(&nothing, &json!({}), &json!([])))
         .await?;
     assert_eq!(detected, json!({"found": false}));
+
+    let local = host([(
+        "AZURE_CONFIG_DIR".into(),
+        earlier.path().as_os_str().to_owned(),
+    )]);
+    let missing = InstalledAz::new(
+        None,
+        Vec::new(),
+        Killer::ChildOnly,
+        CertificateResult::default,
+    );
+    let mut app = App::start(AzurePlugin::new(local, missing, now))?;
+    app.configure(state.path()).await?;
+    let cli = json!([{"kind": "named", "name": "cli"}]);
+    let response = app
+        .call("detect", detect_params(&cli, &json!({}), &json!([])))
+        .await?;
+    assert_eq!(error_kind(&response), Some("toolMissing"), "{response}");
     Ok(())
 }
 

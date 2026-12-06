@@ -147,6 +147,21 @@ impl StateDir {
         blocking(move || remove_dir(&dir)).await
     }
 
+    /// Whether `dir` is one of this state directory's sign-in directories,
+    /// with a login in it.
+    ///
+    /// # Errors
+    ///
+    /// `internal` when the check cannot run.
+    pub(crate) async fn holds_login(&self, dir: &Path) -> Result<bool, PluginError> {
+        let held = dir.parent() == Some(self.path.as_path())
+            && dir
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with(PREFIX));
+        let profile = dir.join(PROFILE);
+        blocking(move || Ok(held && profile.is_file())).await
+    }
+
     /// Deletes every sign-in directory in the state directory.
     ///
     /// # Errors
@@ -297,7 +312,7 @@ mod tests {
     use runbooks_plugin_protocol::credential::ErrorKind;
     use runbooks_plugin_transport::OwnerOnly;
 
-    use super::StateDir;
+    use super::{PROFILE, StateDir};
 
     type TestResult = Result<(), Box<dyn Error>>;
 
@@ -412,6 +427,25 @@ mod tests {
         state.remove_all().await?;
         assert!(!first.exists() && !second.exists());
         assert!(temp.path().join("engine-file").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_its_own_sign_in_directory_with_a_login_is_held() -> TestResult {
+        let (temp, outside) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let state = StateDir::new(temp.path().to_owned(), owner_only());
+        let (own, empty) = (state.create().await?, state.create().await?);
+        let elsewhere = outside.path().join(own.file_name().ok_or("no name")?);
+        let engine = temp.path().join("engine-dir");
+        for dir in [&own, &elsewhere, &engine] {
+            fs::create_dir_all(dir)?;
+            fs::write(dir.join(PROFILE), "{}")?;
+        }
+        let mut held = Vec::new();
+        for dir in [&own, &empty, &elsewhere, &engine] {
+            held.push(state.holds_login(dir).await?);
+        }
+        assert_eq!(held, [true, false, false, false]);
         Ok(())
     }
 
