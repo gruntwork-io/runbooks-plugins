@@ -491,7 +491,12 @@ async fn establish<A: Az>(
             written: id.to_string(),
         }),
         Some(domain @ TenantRef::Domain(written)) => Some(TenantPin {
-            id: az.token(&dir, Some(domain)).await?.principal.tenant_id,
+            id: az
+                .token(&dir, Some(domain))
+                .await
+                .map_err(|failed| sign_in_fixes(failed, written, None))?
+                .principal
+                .tenant_id,
             written: written.clone(),
         }),
     };
@@ -579,7 +584,8 @@ enum TokenFrom {
 ///
 /// # Errors
 ///
-/// The default tenant's error when no tenant gives a token.
+/// When no tenant gives a token, `interactionRequired` for az's default
+/// tenant, else that tenant's error.
 async fn first_token<A: Az>(az: &A, dir: &AzDir) -> Result<(Token, TokenFrom), PluginError> {
     let refused = match az.token(dir, None).await {
         Err(failed) if failed.refusal == Some(Refusal::NeedsMfa) => failed,
@@ -595,12 +601,23 @@ async fn first_token<A: Az>(az: &A, dir: &AzDir) -> Result<(Token, TokenFrom), P
         }
     };
     let held: Vec<TenantRef> = accounts.defaults.into_keys().map(TenantRef::Id).collect();
-    tokens(az, dir, &held, REACH_WITHIN, Wanted::FirstToken)
+    let found = tokens(az, dir, &held, REACH_WITHIN, Wanted::FirstToken)
         .await?
         .into_iter()
-        .find_map(|answer| answer?.ok())
-        .map(|token| (token, TokenFrom::Another))
-        .ok_or_else(|| refused.into())
+        .find_map(|answer| answer?.ok());
+    match (found, accounts.in_use) {
+        (Some(token), _) => Ok((token, TokenFrom::Another)),
+        (None, Some(default)) => {
+            let name = accounts
+                .named
+                .iter()
+                .find(|tenant| tenant.id == default.tenant_id)
+                .and_then(Tenant::name)
+                .map(ToString::to_string);
+            Err(sign_in_fixes(refused, default.tenant_id.as_str(), name))
+        }
+        (None, None) => Err(refused.into()),
+    }
 }
 
 /// Read in another tenant, a person's kind in their default tenant is
@@ -623,7 +640,7 @@ fn read_elsewhere(home: &mut Principal, tenants: &[Tenant]) -> String {
 /// login moved it. Errors are logged: the login's is the one returned.
 async fn default_kept<A: Az>(az: &A, dir: &AzDir, found: Option<&SubscriptionId>) -> bool {
     let now = match az.accounts(dir, Listing::Saved).await {
-        Ok(accounts) => accounts.in_use,
+        Ok(accounts) => accounts.in_use.map(|account| account.id),
         Err(error) => {
             log(format_args!("az's default after a failed login: {error}"));
             return false;
@@ -777,6 +794,17 @@ fn reach_target(
     }
 }
 
+/// `interactionRequired` for the tenant `id` names when a sign-in to it fixes
+/// `failed`, else `failed`'s error.
+fn sign_in_fixes(failed: TokenError, id: &str, name: Option<String>) -> PluginError {
+    match failed.refusal {
+        Some(Refusal::NeedsMfa | Refusal::NeedsSignIn) => {
+            PluginError::interaction_required(TENANT_LEVEL, id, name, failed.error.message())
+        }
+        Some(Refusal::NoAccess) | None => *failed.error,
+    }
+}
+
 /// Signs `session` in to `tenant`, checks the required roles there, and only
 /// then makes `subscription`, or with none the tenant, the default for a bare
 /// `az`.
@@ -796,14 +824,7 @@ async fn commit<A: Az>(
     let principal = az
         .token(&session.dir, Some(&TenantRef::Id(tenant.clone())))
         .await
-        .map_err(|failed| match failed.refusal {
-            Some(Refusal::NeedsMfa | Refusal::NeedsSignIn) => PluginError::interaction_required(
-                TENANT_LEVEL,
-                tenant.as_str(),
-                failed.error.message(),
-            ),
-            Some(Refusal::NoAccess) | None => *failed.error,
-        })?
+        .map_err(|failed| sign_in_fixes(failed, tenant.as_str(), session.tenant_name(tenant)))?
         .principal;
     check_roles(
         az,
@@ -1078,6 +1099,8 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
                         ),
                     )
                 })?;
+                // A tenant with no account in the login lists nothing until a sign-in to it.
+                session.default_account(&tenant, None)?;
                 choose::subscription_targets(&session.subscriptions, &tenant, &session.pins)
             }
             other => {
@@ -1199,7 +1222,11 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
             }
         };
         let az = &configured.az;
-        let found = az.accounts(&session.dir, Listing::Saved).await?.in_use;
+        let found = az
+            .accounts(&session.dir, Listing::Saved)
+            .await?
+            .in_use
+            .map(|account| account.id);
         let stage = mem::replace(&mut session.stage, Stage::Choosing { tenant: None });
         if let Err(error) = login(az, how, &session.dir, Some(&tenant), &prompts).await {
             if default_kept(az, &session.dir, found.as_ref()).await {
