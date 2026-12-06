@@ -195,6 +195,30 @@ async fn the_first_configuration_choice_is_what_an_untouched_field_uses() -> Tes
     Ok(())
 }
 
+/// Without gcloud's active configuration, and with a project Google refuses,
+/// the identity shows both warnings.
+#[tokio::test]
+async fn a_missing_active_configuration_and_an_unreadable_project_both_warn() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let adc = USER_ADC.replace("quota-5678", "locked-9999");
+    let root = gcloud_root(dir.path(), Some(&adc))?;
+    std::fs::write(std::path::Path::new(&root).join("active_config"), "gone\n")?;
+    let google = google();
+    google.deny("locked-9999");
+    let mut app = App::start(&[("CLOUDSDK_CONFIG", root.as_str())], &google)?;
+    app.configure(&dir.path().join("state")).await?;
+    let signed_in = app.call("signIn", sign_in("gcloud", &json!({}))).await?;
+    assert_eq!(
+        at(&signed_in, "/result/warnings"),
+        json!([
+            {"message": "gcloud's active configuration \"gone\" doesn't exist, so this sign-in uses the Application Default Credentials with no configuration."},
+            {"message": format!("{USER_EMAIL} can't read project \"locked-9999\": commands that use it may be refused.")},
+        ]),
+        "{signed_in}"
+    );
+    Ok(())
+}
+
 /// With no gcloud directory, a missing one or an empty one, the field
 /// offers only no configuration.
 #[tokio::test]
