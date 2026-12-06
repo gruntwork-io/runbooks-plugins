@@ -592,7 +592,7 @@ fn read_elsewhere(home: &mut Principal, tenants: &[Tenant]) -> String {
     let tenant = tenants
         .iter()
         .find(|tenant| tenant.id == home.tenant_id)
-        .and_then(|tenant| tenant.name.as_ref())
+        .and_then(Tenant::name)
         .map_or_else(|| home.tenant_id.to_string(), ToString::to_string);
     format!(
         "Who you are was read in {tenant}: your default tenant wants multi-factor authentication, so whether you are a guest there is unknown."
@@ -722,12 +722,14 @@ fn cut(text: &str) -> String {
 }
 
 /// What `reach` says of the tenant asked as `id`, from its token request's
-/// answer, or from none `within`.
+/// answer, or from none `within`. A service principal can't `signInTo`, so
+/// any refusal is `noAccess`.
 fn reach_target(
     id: &str,
     name: Option<String>,
     answer: Option<Result<Token, TokenError>>,
     within: Duration,
+    method: SignInMethod,
 ) -> ReachTarget {
     let (status, message) = match answer {
         None => (
@@ -736,11 +738,13 @@ fn reach_target(
         ),
         Some(Ok(_)) => (ReachStatus::Reachable, None),
         Some(Err(failed)) => {
-            let status = match failed.refusal {
-                Some(Refusal::NeedsMfa) => ReachStatus::NeedsMfa,
-                Some(Refusal::NeedsSignIn) => ReachStatus::NeedsSignIn,
-                Some(Refusal::NoAccess) => ReachStatus::NoAccess,
-                None => ReachStatus::Unknown,
+            let status = match (failed.refusal, method) {
+                (Some(Refusal::NoAccess), _) | (Some(_), SignInMethod::ServicePrincipal) => {
+                    ReachStatus::NoAccess
+                }
+                (Some(Refusal::NeedsMfa), _) => ReachStatus::NeedsMfa,
+                (Some(Refusal::NeedsSignIn), _) => ReachStatus::NeedsSignIn,
+                (None, _) => ReachStatus::Unknown,
             };
             (status, Some(cut(failed.error.message())))
         }
@@ -786,7 +790,8 @@ async fn commit<A: Az>(
     check_roles(az, &session.dir, &principal, &session.roles, subscription).await?;
     let tenant = session.tenant(tenant).cloned().unwrap_or_else(|| Tenant {
         id: tenant.clone(),
-        name: None,
+        display_name: None,
+        domain: None,
     });
     let subscription = subscription.and_then(|id| {
         session
@@ -1127,9 +1132,15 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
                 };
                 let name = session
                     .tenant(tenant)
-                    .and_then(|t| t.name.as_ref())
+                    .and_then(Tenant::name)
                     .map(ToString::to_string);
-                reach_target(id.as_str(), name, answers.next().flatten(), within)
+                reach_target(
+                    id.as_str(),
+                    name,
+                    answers.next().flatten(),
+                    within,
+                    session.method,
+                )
             })
             .collect();
         drop(held);

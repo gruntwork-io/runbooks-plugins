@@ -244,7 +244,7 @@ impl Session {
             "AZURE_PRINCIPAL_TYPE",
             chosen.principal.kind.as_str().to_owned(),
         );
-        if let Some(name) = &chosen.tenant.name {
+        if let Some(name) = chosen.tenant.name() {
             values.output("AZURE_TENANT_NAME", name.to_string());
         }
         values.0

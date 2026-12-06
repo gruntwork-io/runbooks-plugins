@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use runbooks_credential_azure::AzurePlugin;
+use runbooks_credential_azure::az::Refusal;
 use runbooks_credential_azure::service_principal::{Credential, FederatedToken, Secret};
 use runbooks_plugin_protocol::credential::ErrorKind;
 use runbooks_plugin_transport::PluginError;
@@ -14,7 +15,7 @@ use tempfile::TempDir;
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 
-use crate::fake_az::{CLIENT, CONTOSO, Call, DEV, FABRIKAM, FakeAz, PROD, World};
+use crate::fake_az::{CLIENT, CONTOSO, Call, DEV, FABRIKAM, FakeAz, PROD, World, tenant_id};
 use crate::support::{
     App, TestResult, assert_valid, at, detect_params, env_value, error_kind, host, now,
     refresh_window, sign_in_dirs, sign_in_params,
@@ -105,8 +106,14 @@ fn sensitive(env: &Value, name: &str) -> Option<bool> {
 }
 
 #[tokio::test]
-async fn a_service_principal_refuses_sign_in_to() -> TestResult {
-    let mut fixture = Fixture::new(World::service_principal()?, &[]).await?;
+async fn a_service_principal_refuses_sign_in_to_so_a_refusal_is_no_access() -> TestResult {
+    const MFA: &str = "55555555-5555-4555-8555-555555555555";
+    let mut world = World::service_principal()?;
+    world
+        .refusals
+        .insert(tenant_id(FABRIKAM)?, Refusal::NeedsSignIn);
+    world.refusals.insert(tenant_id(MFA)?, Refusal::NeedsMfa);
+    let mut fixture = Fixture::new(world, &[]).await?;
     let typed = fields(&[
         ("clientId", CLIENT),
         ("tenantId", CONTOSO),
@@ -119,6 +126,23 @@ async fn a_service_principal_refuses_sign_in_to() -> TestResult {
             sign_in_params("service_principal", &typed, &json!({})),
         )
         .await?;
+    let reached = fixture
+        .app
+        .result(
+            "reach",
+            json!({"level": "tenant", "ids": [FABRIKAM, MFA, CONTOSO]}),
+        )
+        .await?;
+    let statuses: Vec<Value> = at(&reached, "/targets")
+        .as_array()
+        .ok_or("targets")?
+        .iter()
+        .map(|target| at(target, "/status"))
+        .collect();
+    assert_eq!(
+        statuses,
+        [json!("noAccess"), json!("noAccess"), json!("reachable")]
+    );
     let logins = fixture.az.world().calls.len();
     let response = fixture
         .app

@@ -190,7 +190,7 @@ async fn each_call_runs_az_quietly_in_the_sign_ins_config_dir() -> TestResult {
     assert_eq!(
         tenants
             .first()
-            .and_then(|t| t.name.as_ref())
+            .and_then(|t| t.name())
             .map(ToString::to_string)
             .as_deref(),
         Some("Contoso")
@@ -244,6 +244,60 @@ async fn each_call_runs_az_quietly_in_the_sign_ins_config_dir() -> TestResult {
 }
 
 #[tokio::test]
+async fn the_login_names_its_tenants_and_its_subscriptions_cleaned() -> TestResult {
+    let scripted = ScriptedAz::new()?;
+    let dev = "aaaaaaaa-0000-4000-8000-000000000002";
+    scripted.respond(
+        "account-list.out",
+        &json!([
+            {"id": PROD, "name": "\u{1b}[31mProd\n", "tenantId": CONTOSO, "state": "Enabled",
+             "tenantDisplayName": "Contoso", "tenantDefaultDomain": "contoso.com"},
+            {"id": dev, "name": "\u{1b}", "tenantId": CONTOSO, "state": "Enabled",
+             "tenantDisplayName": "Contoso", "tenantDefaultDomain": "contoso.com"},
+        ])
+        .to_string(),
+    )?;
+    let config = tempfile::tempdir()?;
+    let az = AzCli::new(
+        Some(scripted.program()),
+        scripted.env(),
+        scripted_az::killer(),
+        IdTokens::new(None, None),
+        None,
+    );
+    let accounts = bounded(Box::pin(
+        az.accounts(&az_dir(config.path(), None), Listing::Saved),
+    ))
+    .await??;
+    let subscriptions: Vec<&str> = accounts
+        .subscriptions
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    assert_eq!(subscriptions, ["[31mProd", dev]);
+    let tenants: Vec<_> = accounts
+        .named
+        .iter()
+        .map(|t| {
+            (
+                t.id.to_string(),
+                t.display_name.as_ref().map(ToString::to_string),
+                t.domain.as_ref().map(ToString::to_string),
+            )
+        })
+        .collect();
+    assert_eq!(
+        tenants,
+        [(
+            CONTOSO.to_owned(),
+            Some("Contoso".to_owned()),
+            Some("contoso.com".to_owned())
+        )]
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_tenant_name_is_cleaned_cut_and_else_its_default_domain() -> TestResult {
     let scripted = ScriptedAz::new()?;
     let hostile = format!("\u{1b}[31mFab\u{85}rikam\t{}", "x".repeat(300));
@@ -267,7 +321,7 @@ async fn a_tenant_name_is_cleaned_cut_and_else_its_default_domain() -> TestResul
     let tenants = bounded(Box::pin(az.tenants(&az_dir(config.path(), None)))).await??;
     let names: Vec<_> = tenants
         .iter()
-        .map(|t| t.name.as_ref().map(ToString::to_string))
+        .map(|t| t.name().map(ToString::to_string))
         .collect();
     assert_eq!(
         names,

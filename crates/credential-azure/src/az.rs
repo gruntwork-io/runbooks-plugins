@@ -153,7 +153,7 @@ pub struct DeviceCode {
 pub struct Subscription {
     /// Its id.
     pub id: SubscriptionId,
-    /// Its name, or its id when `az` gives none.
+    /// Its name as a [`DisplayName`], or its id when `az` gives none.
     pub name: String,
     /// The tenant it belongs to.
     pub tenant_id: TenantId,
@@ -171,6 +171,8 @@ pub struct Accounts {
     pub defaults: BTreeMap<TenantId, SubscriptionId>,
     /// The account a bare `az` uses: az's default.
     pub in_use: Option<SubscriptionId>,
+    /// Names the login gives the tenants it holds.
+    pub named: Vec<Tenant>,
 }
 
 /// A tenant the login can see.
@@ -178,8 +180,18 @@ pub struct Accounts {
 pub struct Tenant {
     /// Its id.
     pub id: TenantId,
+    /// The name its administrator gave it.
+    pub display_name: Option<DisplayName>,
+    /// Its default domain.
+    pub domain: Option<DisplayName>,
+}
+
+impl Tenant {
     /// Its display name, or else its default domain.
-    pub name: Option<DisplayName>,
+    #[must_use]
+    pub fn name(&self) -> Option<&DisplayName> {
+        self.display_name.as_ref().or(self.domain.as_ref())
+    }
 }
 
 /// Most characters in a [`DisplayName`].
@@ -243,18 +255,34 @@ impl Refusal {
             let code = rest.split(|c: char| !c.is_ascii_digit()).next()?;
             match code {
                 "50072" | "50074" | "50076" | "50078" | "50079" | "50158" => Some(Self::NeedsMfa),
-                "50173" | "65001" | "70043" | "700082" => Some(Self::NeedsSignIn),
-                "50020" | "50034" | "50053" | "50057" | "50128" | "53003" | "90002" | "500011" => {
-                    Some(Self::NoAccess)
+                "50132" | "50173" | "65001" | "70043" | "500133" | "700082" => {
+                    Some(Self::NeedsSignIn)
                 }
+                "50020" | "50034" | "50053" | "50057" | "50059" | "50128" | "53003" | "90002"
+                | "500011" | "530003" | "530032" => Some(Self::NoAccess),
                 _ => None,
             }
         });
         by_code.or_else(|| {
-            text.contains("interactive authentication is needed")
-                .then_some(Self::NeedsSignIn)
+            if text.contains("does not exist in tenant")
+                || text.contains("not found in the directory")
+            {
+                Some(Self::NoAccess)
+            } else if text.contains("interactive authentication is needed") || says_no_login(&text)
+            {
+                Some(Self::NeedsSignIn)
+            } else {
+                None
+            }
         })
     }
+}
+
+/// Whether lower-case `text` is az saying it holds no login at all.
+fn says_no_login(text: &str) -> bool {
+    ["please run 'az login'", "not logged in"]
+        .iter()
+        .any(|words| text.contains(words))
 }
 
 /// A token `az` did not give.
@@ -725,11 +753,8 @@ impl Az for AzCli {
             .filter_map(|raw| {
                 Some(Tenant {
                     id: TenantId::parse(raw.tenant_id.as_deref()?)?,
-                    name: raw
-                        .display_name
-                        .as_deref()
-                        .and_then(DisplayName::new)
-                        .or_else(|| raw.default_domain.as_deref().and_then(DisplayName::new)),
+                    display_name: raw.display_name.as_deref().and_then(DisplayName::new),
+                    domain: raw.default_domain.as_deref().and_then(DisplayName::new),
                 })
             })
             .collect())
@@ -806,6 +831,10 @@ struct RawAccount {
     state: Option<String>,
     #[serde(rename = "isDefault")]
     is_default: Option<bool>,
+    #[serde(rename = "tenantDisplayName")]
+    tenant_display_name: Option<String>,
+    #[serde(rename = "tenantDefaultDomain")]
+    tenant_default_domain: Option<String>,
 }
 
 /// `az login --allow-no-subscriptions` lists a tenant with no subscription
@@ -824,6 +853,7 @@ fn accounts_of(raw: Vec<RawAccount>) -> Accounts {
     let mut subscriptions = Vec::new();
     let mut defaults: BTreeMap<TenantId, (Rank, SubscriptionId)> = BTreeMap::new();
     let mut in_use = None;
+    let mut named: Vec<Tenant> = Vec::new();
     for account in raw {
         let Some(tenant_id) = account.tenant_id.as_deref().and_then(TenantId::parse) else {
             continue;
@@ -833,6 +863,19 @@ fn accounts_of(raw: Vec<RawAccount>) -> Accounts {
         };
         if account.is_default == Some(true) {
             in_use = Some(id.clone());
+        }
+        if !named.iter().any(|tenant| tenant.id == tenant_id) {
+            named.push(Tenant {
+                id: tenant_id.clone(),
+                display_name: account
+                    .tenant_display_name
+                    .as_deref()
+                    .and_then(DisplayName::new),
+                domain: account
+                    .tenant_default_domain
+                    .as_deref()
+                    .and_then(DisplayName::new),
+            });
         }
         let rank = if id.as_str() == tenant_id.as_str() {
             Rank::TenantLevel
@@ -851,7 +894,11 @@ fn accounts_of(raw: Vec<RawAccount>) -> Accounts {
             continue;
         }
         subscriptions.push(Subscription {
-            name: account.name.unwrap_or_else(|| id.to_string()),
+            name: account
+                .name
+                .as_deref()
+                .and_then(DisplayName::new)
+                .map_or_else(|| id.to_string(), |name| name.to_string()),
             id,
             tenant_id,
         });
@@ -863,6 +910,7 @@ fn accounts_of(raw: Vec<RawAccount>) -> Accounts {
             .map(|(tenant, (_, account))| (tenant, account))
             .collect(),
         in_use,
+        named,
     }
 }
 
@@ -958,6 +1006,8 @@ fn failure(command: &str, stderr: &[String]) -> PluginError {
             ErrorKind::Expired,
             " Azure CLI has no consent in this tenant: sign in again to consent, or ask an administrator if only they can.",
         )
+    } else if says_no_login(&text) {
+        (ErrorKind::NotSignedIn, " Sign in again.")
     } else if let Some(refusal) = Refusal::of(&text) {
         match refusal {
             Refusal::NeedsSignIn => (
@@ -984,7 +1034,7 @@ fn failure(command: &str, stderr: &[String]) -> PluginError {
         (ErrorKind::AccessDenied, "")
     } else if has(&["user canceled", "user cancelled", "canceled by the user"]) {
         (ErrorKind::Cancelled, "")
-    } else if has(&["az login", "not logged in", "no subscription found"]) {
+    } else if has(&["az login", "no subscription found"]) {
         (ErrorKind::NotSignedIn, " Sign in again.")
     } else {
         (ErrorKind::Internal, "")
@@ -1140,11 +1190,15 @@ mod tests {
                 Refusal::NeedsMfa,
                 &["50072", "50074", "50076", "50078", "50079", "50158"],
             ),
-            (Refusal::NeedsSignIn, &["50173", "65001", "70043", "700082"]),
+            (
+                Refusal::NeedsSignIn,
+                &["50132", "50173", "65001", "70043", "500133", "700082"],
+            ),
             (
                 Refusal::NoAccess,
                 &[
-                    "50020", "50034", "50053", "50057", "50128", "53003", "90002", "500011",
+                    "50020", "50034", "50053", "50057", "50059", "50128", "53003", "90002",
+                    "500011", "530003", "530032",
                 ],
             ),
         ];
@@ -1163,6 +1217,22 @@ mod tests {
             (
                 "Interactive authentication is needed. Please run:\naz login",
                 Some(Refusal::NeedsSignIn),
+            ),
+            (
+                "ERROR: Please run 'az login' to setup account.",
+                Some(Refusal::NeedsSignIn),
+            ),
+            (
+                "ERROR: You are not logged in. Run az login.",
+                Some(Refusal::NeedsSignIn),
+            ),
+            (
+                "User account 'ana@contoso.com' from identity provider 'live.com' does not exist in tenant 'Fabrikam'.",
+                Some(Refusal::NoAccess),
+            ),
+            (
+                "Application with identifier 'x' was not found in the directory 'Fabrikam'.",
+                Some(Refusal::NoAccess),
             ),
             ("AADSTS5000111: a longer code", None),
             ("AADSTS5007: a shorter code", None),

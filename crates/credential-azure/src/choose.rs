@@ -59,15 +59,19 @@ pub(crate) fn visible_tenants(
     signed_in: &TenantId,
 ) -> Vec<Tenant> {
     let mut tenants: Vec<Tenant> = Vec::new();
-    let unnamed = accounts
-        .defaults
-        .keys()
-        .chain([signed_in])
-        .map(|id| Tenant {
-            id: id.clone(),
-            name: None,
-        });
-    for tenant in listed.into_iter().chain(unnamed) {
+    let held = accounts.defaults.keys().chain([signed_in]).map(|id| {
+        accounts
+            .named
+            .iter()
+            .find(|tenant| &tenant.id == id)
+            .cloned()
+            .unwrap_or_else(|| Tenant {
+                id: id.clone(),
+                display_name: None,
+                domain: None,
+            })
+    });
+    for tenant in listed.into_iter().chain(held) {
         if !tenants.iter().any(|seen| seen.id == tenant.id) {
             tenants.push(tenant);
         }
@@ -149,12 +153,14 @@ pub(crate) fn resolve(
 /// `tenant` as a target, named by its id when it has no name.
 #[must_use]
 pub(crate) fn tenant_target(tenant: &Tenant) -> Target {
+    let name = match (&tenant.display_name, &tenant.domain) {
+        (Some(name), Some(domain)) => format!("{name} · {domain}"),
+        (Some(name), None) | (None, Some(name)) => name.to_string(),
+        (None, None) => tenant.id.to_string(),
+    };
     Target {
         id: tenant.id.to_string(),
-        name: tenant
-            .name
-            .as_ref()
-            .map_or_else(|| tenant.id.to_string(), ToString::to_string),
+        name,
     }
 }
 
@@ -259,8 +265,8 @@ mod tests {
     use runbooks_plugin_transport::PluginError;
 
     use super::{
-        Pins, Resolution, TenantPin, check_choice, resolve, subscription_targets, tenant_targets,
-        visible_tenants,
+        Pins, Resolution, TenantPin, check_choice, resolve, subscription_targets, tenant_target,
+        tenant_targets, visible_tenants,
     };
     use crate::az::{Accounts, DisplayName, Subscription, Tenant};
     use crate::ids::{SubscriptionId, TenantId};
@@ -290,7 +296,8 @@ mod tests {
             .map(|id| {
                 Ok(Tenant {
                     id: tenant(id)?,
-                    name: None,
+                    display_name: None,
+                    domain: None,
                 })
             })
             .collect()
@@ -407,23 +414,57 @@ mod tests {
     #[test]
     fn visible_tenants_merge_listed_held_and_signed_in_once_each() -> TestResult {
         let account = |id: &str| SubscriptionId::parse(id).ok_or("not a GUID");
+        let called = |id: &str, name: &str| -> Result<Tenant, Box<dyn Error>> {
+            Ok(Tenant {
+                id: tenant(id)?,
+                display_name: DisplayName::new(name),
+                domain: None,
+            })
+        };
         let accounts = Accounts {
             subscriptions: Vec::new(),
             defaults: BTreeMap::from([(tenant(T2)?, account(S2)?), (tenant(T1)?, account(S1)?)]),
             in_use: None,
+            named: vec![called(T2, "Fabrikam")?, called(T1, "Contoso in az")?],
         };
-        let listed = vec![Tenant {
-            id: tenant(T1)?,
-            name: DisplayName::new("Contoso"),
-        }];
+        let listed = vec![called(T1, "Contoso")?];
         let third = tenant("33333333-0000-0000-0000-000000000000")?;
         let merged = visible_tenants(listed, &accounts, &third);
         let ids: Vec<&str> = merged.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, [T1, T2, third.as_str()]);
+        // Azure's tenant list names a tenant before the login does.
+        let names: Vec<Option<String>> = merged
+            .iter()
+            .map(|t| t.name().map(ToString::to_string))
+            .collect();
         assert_eq!(
-            merged.first().and_then(|t| t.name.clone()),
-            DisplayName::new("Contoso")
+            names,
+            [
+                Some("Contoso".to_owned()),
+                Some("Fabrikam".to_owned()),
+                None
+            ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_tenant_shows_its_name_and_domain() -> TestResult {
+        let shown = |name: Option<&str>, domain: Option<&str>| -> Result<String, Box<dyn Error>> {
+            Ok(tenant_target(&Tenant {
+                id: tenant(T1)?,
+                display_name: name.and_then(DisplayName::new),
+                domain: domain.and_then(DisplayName::new),
+            })
+            .name)
+        };
+        assert_eq!(
+            shown(Some("Contoso"), Some("contoso.com"))?,
+            "Contoso · contoso.com"
+        );
+        assert_eq!(shown(Some("Contoso"), None)?, "Contoso");
+        assert_eq!(shown(None, Some("contoso.com"))?, "contoso.com");
+        assert_eq!(shown(None, None)?, T1);
         Ok(())
     }
 
