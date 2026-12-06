@@ -606,14 +606,16 @@ fn a_reach_id_is_at_most_256_characters() -> TestResult {
     let ids = serde_json::from_value::<credential::ReachParams>(fits)?.ids;
     let ids: Vec<&str> = ids.iter().map(ReachId::as_str).collect();
     assert_eq!(ids, ["t", astral.as_str()]);
-    let too_long = json!({"level": "tenant", "ids": ["t", "a".repeat(257)]});
-    assert_refused::<credential::ReachParams>(def, &too_long)?;
-    let refused = serde_json::from_value::<credential::ReachParams>(too_long)
-        .err()
-        .ok_or("too long a reach id was accepted")?;
-    assert!(
-        refused.to_string().contains("longer than 256 characters"),
-        "{refused}"
-    );
+    for long in ["a".repeat(257), "\u{1F600}".repeat(257)] {
+        let too_long = json!({"level": "tenant", "ids": ["t", long]});
+        assert_refused::<credential::ReachParams>(def, &too_long)?;
+        let refused = serde_json::from_value::<credential::ReachParams>(too_long)
+            .err()
+            .ok_or("too long a reach id was accepted")?;
+        assert!(
+            refused.to_string().contains("longer than 256 characters"),
+            "{refused}"
+        );
+    }
     Ok(())
 }
