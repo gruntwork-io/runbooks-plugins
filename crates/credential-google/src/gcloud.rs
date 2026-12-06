@@ -106,11 +106,14 @@ impl Root {
     /// for an error.
     pub(crate) async fn configuration_names(&self) -> Vec<String> {
         names_of(files::list_dir(&self.configurations(), MAX_LISTED).await)
+            .into_iter()
+            .map(|name| name.0)
+            .collect()
     }
 
     /// Every configuration that could be named, sorted, or `None` when the
     /// directory holds more than [`MAX_CHOICES`] files.
-    pub(crate) async fn all_configuration_names(&self) -> Option<Vec<String>> {
+    pub(crate) async fn all_configuration_names(&self) -> Option<Vec<ConfigurationName>> {
         let files = files::list_dir(&self.configurations(), MAX_CHOICES + 1).await;
         (files.len() <= MAX_CHOICES).then(|| names_of(files))
     }
@@ -142,11 +145,11 @@ impl Root {
 }
 
 /// The configurations `files` hold that could be named, sorted.
-fn names_of(files: Vec<String>) -> Vec<String> {
-    let mut names: Vec<String> = files
+fn names_of(files: Vec<String>) -> Vec<ConfigurationName> {
+    let mut names: Vec<ConfigurationName> = files
         .into_iter()
         .filter_map(|file| file.strip_prefix("config_").map(str::to_owned))
-        .filter(|name| ConfigurationName::parse(name.clone()).is_ok())
+        .filter_map(|name| ConfigurationName::parse(name).ok())
         .collect();
     names.sort_unstable();
     names
@@ -155,7 +158,7 @@ fn names_of(files: Vec<String>) -> Vec<String> {
 /// A configuration's name, checked before it becomes part of a path: gcloud
 /// allows lower case letters, digits and hyphens, starting with a letter, and
 /// a longer name than [`MAX_CONFIGURATION_NAME_BYTES`] can't be a file.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ConfigurationName(String);
 
 impl ConfigurationName {

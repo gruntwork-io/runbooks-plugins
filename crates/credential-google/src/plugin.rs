@@ -2,9 +2,10 @@ use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fmt;
 use std::future::{self, Future};
-use std::iter;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use runbooks_plugin_protocol::PROTOCOL_VERSION;
 use runbooks_plugin_protocol::credential::{
@@ -16,6 +17,7 @@ use runbooks_plugin_protocol::credential::{
 use runbooks_plugin_transport::{CredentialPlugin, OwnerOnly, PluginError, Prompts, shown_name};
 use serde_json::Map;
 use time::OffsetDateTime;
+use tokio::time::timeout;
 
 use crate::Secret;
 use crate::api::{GoogleApi, Network, NetworkError, Project};
@@ -751,16 +753,19 @@ async fn save_choice(
 
 /// The `configuration` field's choices: the configuration an absent field
 /// uses, then [`NO_CONFIGURATION`], then the rest of gcloud's
-/// configurations. With more than it can list, none, so the field takes any
-/// name instead of hiding some.
-async fn configuration_choices(env: &HashMap<String, String>) -> Vec<FieldChoicesItem> {
-    let choice = |value: &str, label: String| FieldChoicesItem {
-        label,
-        value: value.to_owned(),
+/// configurations. One set up for another account than the Application
+/// Default Credentials sign in as names it. With more than it can list,
+/// none, so the field takes any name instead of hiding some.
+async fn configuration_choices<A: GoogleApi>(
+    env: &HashMap<String, String>,
+    prover: &Prover<'_, A>,
+) -> Vec<FieldChoicesItem> {
+    let no_configuration = FieldChoicesItem {
+        label: "No configuration".to_owned(),
+        value: NO_CONFIGURATION.to_owned(),
     };
-    let no_configuration = || choice(NO_CONFIGURATION, "No configuration".to_owned());
     let Some(root) = Root::resolve(env) else {
-        return vec![no_configuration()];
+        return vec![no_configuration];
     };
     let Some(names) = root.all_configuration_names().await else {
         return Vec::new();
@@ -769,18 +774,85 @@ async fn configuration_choices(env: &HashMap<String, String>) -> Vec<FieldChoice
         Untouched::Held(name) => Some(name),
         Untouched::Missing(_) | Untouched::Unset => None,
     };
-    let untouched = untouched.as_ref().map(ConfigurationName::as_str);
-    untouched
-        .map(|name| choice(name, format!("{name} (active)")))
+    let user = adc_user(&root, prover).await;
+    let rest = names
         .into_iter()
-        .chain(iter::once(no_configuration()))
-        .chain(
-            names
-                .iter()
-                .filter(|name| Some(name.as_str()) != untouched)
-                .map(|name| choice(name, name.clone())),
-        )
-        .collect()
+        .filter(|name| Some(name) != untouched.as_ref());
+    let mut choices = Vec::new();
+    for name in untouched.iter().cloned().chain(rest) {
+        let mut notes = Vec::new();
+        if Some(&name) == untouched.as_ref() {
+            notes.push("active".to_owned());
+        }
+        if let Some(account) = set_up_for_another(&root, &name, user.as_deref()).await {
+            notes.push(format!("another account: {}", quoted(&account)));
+        }
+        let value = name.as_str().to_owned();
+        let label = if notes.is_empty() {
+            value.clone()
+        } else {
+            format!("{value} ({})", notes.join(", "))
+        };
+        choices.push(FieldChoicesItem { label, value });
+    }
+    choices.insert(usize::from(untouched.is_some()), no_configuration);
+    choices
+}
+
+/// How long `configure` waits for Google to say who the Application Default
+/// Credentials sign in as.
+const USER_WAIT: Duration = Duration::from_secs(5);
+
+/// Who the Application Default Credentials sign in as, when they are a
+/// user's login and Google says so within [`USER_WAIT`].
+async fn adc_user<A: GoogleApi>(root: &Root, prover: &Prover<'_, A>) -> Option<String> {
+    let user = async {
+        match root.adc().await? {
+            Some(document) => prover.user(&Credential::Document(document)).await,
+            None => Ok(None),
+        }
+    };
+    let unmarked = "No configuration is marked as set up for another account";
+    match timeout(USER_WAIT, user).await {
+        Ok(Ok(user)) => user,
+        Ok(Err(error)) => {
+            log(format_args!("{unmarked}: {}", error.message()));
+            None
+        }
+        Err(_elapsed) => {
+            log(format_args!(
+                "{unmarked}: Google didn't say who the Application Default Credentials sign in as within {} s.",
+                USER_WAIT.as_secs()
+            ));
+            None
+        }
+    }
+}
+
+/// The account configuration `name` was set up for, when it isn't `user`'s.
+async fn set_up_for_another(
+    root: &Root,
+    name: &ConfigurationName,
+    user: Option<&str>,
+) -> Option<String> {
+    let user = user?;
+    match read_configuration(root, name).await {
+        Ok(configuration) => configuration?
+            .account
+            .filter(|account| session::another_account(account, user)),
+        Err(error) => {
+            log(format_args!("{}", error.message()));
+            None
+        }
+    }
+}
+
+/// Writes `message` to standard error, the protocol's log.
+fn log(message: fmt::Arguments<'_>) {
+    match writeln!(io::stderr().lock(), "runbooks-credential-google: {message}") {
+        // A log line standard error cannot take has nowhere else to go.
+        Ok(()) | Err(_) => {}
+    }
 }
 
 fn methods(
@@ -939,6 +1011,7 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
             NetworkError::Proxy => invalid_params(format!("proxy {error}")),
             NetworkError::Client => PluginError::new(ErrorKind::TlsError, error.to_string()),
         })?;
+        let configurations = configuration_choices(&self.host.env, &self.prover(&api)).await;
         {
             let mut state = self.state();
             state.configured = Some(Configured {
@@ -959,10 +1032,7 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
                 reach: None,
                 typed: None,
             }],
-            methods: methods(
-                configuration_choices(&self.host.env).await,
-                oauth::unavailable(&self.host.env),
-            ),
+            methods: methods(configurations, oauth::unavailable(&self.host.env)),
             names: session::names(),
             protocol_version: PROTOCOL_VERSION.to_owned(),
             requirements: vec![RequirementKind::Scopes],

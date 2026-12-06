@@ -103,6 +103,8 @@ struct GoogleState {
     page_sizes: Vec<u32>,
     /// Every search page is empty and names another.
     endless: bool,
+    /// tokeninfo never answers.
+    stalled: bool,
 }
 
 /// Google, in memory.
@@ -146,6 +148,11 @@ impl Google {
 
     pub(crate) fn endless(&self) -> &Self {
         self.with(|state| state.endless = true);
+        self
+    }
+
+    pub(crate) fn stall(&self) -> &Self {
+        self.with(|state| state.stalled = true);
         self
     }
 
@@ -284,20 +291,26 @@ impl GoogleApi for Google {
         &self,
         access_token: &Secret,
     ) -> impl Future<Output = Result<TokenInfo, ApiError>> + Send {
-        future::ready(
-            self.grant_for(access_token)
-                .ok_or(ApiError::Refused(OAuthError::InvalidToken))
-                .map(|grant| TokenInfo {
-                    email: grant.email.map(str::to_owned),
-                    subject: Some("1234567890".to_owned()),
-                    scopes: grant
-                        .scopes
-                        .iter()
-                        .map(|scope| (*scope).to_owned())
-                        .collect(),
-                    expires_at: grant.expires_at,
-                }),
-        )
+        let stalled = self.with(|state| state.stalled);
+        let info = self
+            .grant_for(access_token)
+            .ok_or(ApiError::Refused(OAuthError::InvalidToken))
+            .map(|grant| TokenInfo {
+                email: grant.email.map(str::to_owned),
+                subject: Some("1234567890".to_owned()),
+                scopes: grant
+                    .scopes
+                    .iter()
+                    .map(|scope| (*scope).to_owned())
+                    .collect(),
+                expires_at: grant.expires_at,
+            });
+        async move {
+            if stalled {
+                future::pending::<()>().await;
+            }
+            info
+        }
     }
 
     /// Names the token's grant by its `email`, as `username`. A grant with

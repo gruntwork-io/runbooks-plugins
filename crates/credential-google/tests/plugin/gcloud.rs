@@ -210,6 +210,44 @@ async fn without_configurations_the_field_offers_only_no_configuration() -> Test
     Ok(())
 }
 
+/// A configuration set up for another account than the Application Default
+/// Credentials sign in as names it, unless Google can't say who they are in
+/// time.
+#[tokio::test(start_paused = true)]
+async fn a_configuration_set_up_for_another_account_names_it() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let root = gcloud_root(dir.path(), Some(USER_ADC))?;
+    let root = std::path::Path::new(&root);
+    std::fs::write(
+        root.join("configurations").join("config_other"),
+        "[core]\naccount = ana@example.com\n",
+    )?;
+    std::fs::write(root.join("active_config"), "other\n")?;
+    let env = [("CLOUDSDK_CONFIG", root.to_str().ok_or("utf-8")?)];
+    let stalled = google();
+    stalled.stall();
+    for (google, other) in [
+        (
+            google(),
+            r#"other (active, another account: "ana@example.com")"#,
+        ),
+        (stalled, "other (active)"),
+    ] {
+        let mut app = App::start(&env, &google)?;
+        let offered = app.configure(&dir.path().join("state")).await?;
+        assert_eq!(
+            at(&offered, "/methods/2/fields/0/choices"),
+            json!([
+                {"value": "other", "label": other},
+                {"value": "", "label": "No configuration"},
+                {"value": "default", "label": "default"},
+                {"value": "dev", "label": "dev"},
+            ])
+        );
+    }
+    Ok(())
+}
+
 fn path_str(path: &std::path::Path) -> TestResult<&str> {
     Ok(path.to_str().ok_or("not UTF-8")?)
 }

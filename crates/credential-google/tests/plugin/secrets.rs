@@ -77,7 +77,13 @@ async fn no_line_but_envs_result_carries_a_secret() -> TestResult {
     let response = app.response("signIn", id, WAIT).await?;
     assert!(response.get("result").is_some(), "{response}");
     let requests = google.token_requests();
-    let Some(TokenRequest::AuthorizationCode { code_verifier, .. }) = requests.first() else {
+    let Some(code_verifier) = requests.iter().find_map(|request| {
+        if let TokenRequest::AuthorizationCode { code_verifier, .. } = request {
+            Some(code_verifier)
+        } else {
+            None
+        }
+    }) else {
         return Err(format!("{requests:?}").into());
     };
     let mut secrets = vec![
