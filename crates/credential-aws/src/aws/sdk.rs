@@ -5,10 +5,15 @@ use std::fmt;
 use std::io;
 use std::time::{Duration, SystemTime};
 
+use aws_config::ecs::EcsCredentialsProvider;
+use aws_config::imds::credentials::ImdsCredentialsProvider;
+use aws_config::provider_config::ProviderConfig;
 use aws_sdk_account::types::RegionOptStatus;
 use aws_sdk_ssooidc::operation::create_token::CreateTokenError;
 use aws_sdk_sts::config::timeout::TimeoutConfig;
-use aws_sdk_sts::config::{BehaviorVersion, Credentials, Region as SdkRegion};
+use aws_sdk_sts::config::{
+    BehaviorVersion, Credentials, ProvideCredentials, Region as SdkRegion, SharedHttpClient,
+};
 use aws_sdk_sts::error::{ProvideErrorMetadata, SdkError};
 use aws_smithy_http_client::proxy::ProxyConfig;
 use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
@@ -22,8 +27,8 @@ use time::OffsetDateTime;
 
 use super::{
     AssumeRole, AssumeRoleWithWebIdentity, Aws, AwsCredentials, AwsError, AwsErrorKind,
-    CallerIdentity, DeviceAuthorization, Network, NetworkError, Service, SsoAccount, SsoToken,
-    TokenPoll,
+    CallerIdentity, CredentialSource, DeviceAuthorization, Network, NetworkError, Service,
+    SsoAccount, SsoToken, TokenPoll,
 };
 use crate::identity::AccountId;
 use crate::region::Region;
@@ -67,6 +72,9 @@ pub struct SdkAws {
     /// What every client is built from: the HTTPS client, the timeouts and
     /// the SDK's behaviour version.
     shared: SdkConfig,
+    /// The client for the instance's or container's own credential
+    /// endpoint, which no proxy can reach.
+    local: SharedHttpClient,
 }
 
 impl fmt::Debug for SdkAws {
@@ -99,25 +107,14 @@ impl SdkAws {
             Some(url) => ProxyConfig::all(url.as_str()).map_err(|_invalid| NetworkError::Proxy)?,
             None => ProxyConfig::disabled(),
         };
-        // As the SDK builds its default client, with this trust and proxy.
-        let http = Builder::new().build_with_connector_fn(move |settings, components| {
-            let mut connector = ConnectorBuilder::default()
-                .tls_provider(tls::Provider::Rustls(CryptoMode::AwsLc))
-                .tls_context(tls_context.clone())
-                .proxy_config(proxy.clone());
-            connector.set_connector_settings(settings.cloned());
-            if let Some(components) = components {
-                connector.set_sleep_impl(components.sleep_impl());
-            }
-            connector.build()
-        });
         Ok(Self {
             endpoint: None,
             max_pages: MAX_PAGES,
+            local: http_client(tls_context.clone(), ProxyConfig::disabled()),
             shared: SdkConfig::builder()
                 .behavior_version(BehaviorVersion::latest())
                 .timeout_config(timeouts())
-                .http_client(http)
+                .http_client(http_client(tls_context, proxy))
                 .build(),
         })
     }
@@ -137,13 +134,28 @@ impl SdkAws {
     }
 
     fn sts_client(&self, credentials: &AwsCredentials, region: &Region) -> aws_sdk_sts::Client {
-        aws_sdk_sts::Client::from_conf(
-            aws_sdk_sts::config::Builder::from(&self.shared)
-                .region(sdk_region(region))
-                .credentials_provider(sdk_credentials(credentials))
-                .build(),
-        )
+        let mut config = aws_sdk_sts::config::Builder::from(&self.shared)
+            .region(sdk_region(region))
+            .credentials_provider(sdk_credentials(credentials));
+        config.set_endpoint_url(self.endpoint.clone());
+        aws_sdk_sts::Client::from_conf(config.build())
     }
+}
+
+/// An HTTPS client built as the SDK builds its default one, with this trust
+/// and proxy.
+fn http_client(tls_context: TlsContext, proxy: ProxyConfig) -> SharedHttpClient {
+    Builder::new().build_with_connector_fn(move |settings, components| {
+        let mut connector = ConnectorBuilder::default()
+            .tls_provider(tls::Provider::Rustls(CryptoMode::AwsLc))
+            .tls_context(tls_context.clone())
+            .proxy_config(proxy.clone());
+        connector.set_connector_settings(settings.cloned());
+        if let Some(components) = components {
+            connector.set_sleep_impl(components.sleep_impl());
+        }
+        connector.build()
+    })
 }
 
 /// Checks `pem` as the HTTPS client reads it, since a PEM block that does
@@ -487,6 +499,48 @@ impl Aws for SdkAws {
             RegionOptStatus::Enabled | RegionOptStatus::EnabledByDefault
         ))
     }
+
+    /// From the endpoint and token the process environment names. A failure
+    /// is `Network`, and says only aws-config's fixed words for its kind:
+    /// its causes repeat the endpoint's URL and answer.
+    async fn source_credentials(
+        &self,
+        source: CredentialSource,
+    ) -> Result<AwsCredentials, AwsError> {
+        let config = ProviderConfig::without_region().with_http_client(self.local.clone());
+        let answer = match source {
+            CredentialSource::Ec2InstanceMetadata => {
+                ImdsCredentialsProvider::builder()
+                    .configure(&config)
+                    .build()
+                    .provide_credentials()
+                    .await
+            }
+            CredentialSource::EcsContainer => {
+                EcsCredentialsProvider::builder()
+                    .configure(&config)
+                    .build()
+                    .provide_credentials()
+                    .await
+            }
+        };
+        answer.map(|keys| held_keys(&keys)).map_err(|error| {
+            AwsError::new(
+                Service::from(source),
+                AwsErrorKind::Network,
+                error.to_string(),
+            )
+        })
+    }
+}
+
+fn held_keys(keys: &Credentials) -> AwsCredentials {
+    AwsCredentials {
+        access_key_id: keys.access_key_id().to_owned(),
+        secret_access_key: Secret::new(keys.secret_access_key()),
+        session_token: keys.session_token().map(Secret::new),
+        expires_at: keys.expiry().map(OffsetDateTime::from),
+    }
 }
 
 /// A positive count of seconds, as SSO-OIDC gives lifetimes and intervals.
@@ -673,10 +727,12 @@ mod tests {
     use rustls::{ServerConfig, ServerConnection, StreamOwned};
     use time::OffsetDateTime;
 
-    use super::{SdkAws, classify, duration_seconds, seconds};
+    use aws_sdk_sts::config::Credentials;
+
+    use super::{SdkAws, classify, duration_seconds, held_keys, seconds};
     use crate::aws::{
-        AssumeRoleWithWebIdentity, Aws, AwsCredentials, AwsError, AwsErrorKind, Network,
-        NetworkError, Service, SsoAccount, SsoToken,
+        AssumeRole, AssumeRoleWithWebIdentity, Aws, AwsCredentials, AwsError, AwsErrorKind,
+        Network, NetworkError, Service, SsoAccount, SsoToken,
     };
     use crate::identity::AccountId;
     use crate::region::Region;
@@ -1108,6 +1164,28 @@ mod tests {
         Ok(())
     }
 
+    /// Keys aws-config read from a source are held as it read them.
+    #[test]
+    fn source_keys_are_held_as_read() -> TestResult {
+        let expiry = OffsetDateTime::from_unix_timestamp(4_102_444_800)?;
+        let read = Credentials::new(
+            "test-source-key-id",
+            "test-source-secret",
+            Some("test-source-token".to_owned()),
+            Some(expiry.into()),
+            "test",
+        );
+        let held = held_keys(&read);
+        assert_eq!(held.access_key_id, "test-source-key-id");
+        assert_eq!(held.secret_access_key.expose(), "test-source-secret");
+        assert_eq!(
+            held.session_token.as_ref().map(Secret::expose),
+            Some("test-source-token")
+        );
+        assert_eq!(held.expires_at, Some(expiry));
+        Ok(())
+    }
+
     /// A role's keys expire when AWS says, in milliseconds since the epoch,
     /// and never when it says 0.
     #[tokio::test]
@@ -1202,6 +1280,78 @@ mod tests {
         );
         // No Authorization header signed it.
         assert_eq!(sts.requests(), ["/ with "]);
+        Ok(())
+    }
+
+    /// Answers every `AssumeRole` with keys, and records the session token
+    /// each request was signed with.
+    fn serve_session_tokens(listener: &TcpListener, seen: &Mutex<Vec<String>>) {
+        for stream in listener.incoming() {
+            let _served: io::Result<()> =
+                stream.and_then(|stream| note_session_token(&stream, seen));
+        }
+    }
+
+    fn note_session_token(mut stream: &TcpStream, seen: &Mutex<Vec<String>>) -> io::Result<()> {
+        let mut reader = BufReader::new(stream);
+        reader.read_line(&mut String::new())?;
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line)?;
+            let Some((name, value)) = line.trim_end().split_once(':') else {
+                break;
+            };
+            if name.eq_ignore_ascii_case("x-amz-security-token") {
+                seen.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(value.trim().to_owned());
+            }
+            if name.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().unwrap_or(0);
+            }
+        }
+        io::copy(&mut reader.take(length), &mut io::sink())?;
+        let answer = xml(
+            200,
+            "<AssumeRoleResponse><AssumeRoleResult><Credentials><AccessKeyId>ASIAROLE</AccessKeyId><SecretAccessKey>test-sdk-role-secret</SecretAccessKey><SessionToken>test-sdk-role-token</SessionToken><Expiration>2026-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleResult></AssumeRoleResponse>",
+        );
+        stream.write_all(answer.as_bytes())
+    }
+
+    /// The keys a source gave sign the call that assumes the role.
+    #[tokio::test]
+    async fn a_role_is_assumed_with_the_session_token_of_the_keys_it_is_given() -> TestResult {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        let tokens = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&tokens);
+        thread::spawn(move || serve_session_tokens(&listener, &seen));
+        let aws = SdkAws {
+            endpoint: Some(endpoint),
+            ..SdkAws::new(&Network::default())?
+        };
+        let read = Credentials::new(
+            "ASIASOURCE",
+            "test-source-secret",
+            Some("test-source-token".to_owned()),
+            None,
+            "test",
+        );
+        let request = AssumeRole {
+            role_arn: "arn:aws:iam::123456789012:role/deploy".to_owned(),
+            session_name: "run".to_owned(),
+            external_id: None,
+            duration: None,
+        };
+        let keys = aws
+            .assume_role(&held_keys(&read), &request, &Region::parse("eu-west-1")?)
+            .await?;
+        assert_eq!(keys.access_key_id, "ASIAROLE");
+        assert_eq!(
+            *tokens.lock().unwrap_or_else(PoisonError::into_inner),
+            ["test-source-token"]
+        );
         Ok(())
     }
 

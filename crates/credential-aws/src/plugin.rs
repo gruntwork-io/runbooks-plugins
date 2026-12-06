@@ -30,7 +30,7 @@ use crate::methods::{
     self, ACCESS_KEY_ID, DEFAULT_REGION, Fields, PROFILE, SECRET_ACCESS_KEY, SESSION_TOKEN,
     SSO_REGION, SignInMethod,
 };
-use crate::profile;
+use crate::profile::{self, Base};
 use crate::region::Region;
 use crate::secret::Secret;
 use crate::settings;
@@ -416,8 +416,15 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
         let configured = self.configured()?;
         let home = region.partition_home();
         let mut credentials = match plan.base {
-            Credential::Keys(keys) => keys,
-            Credential::WebIdentity(web) => self.assume_web_identity(&web, &home).await?,
+            Base::Credential(Credential::Keys(keys)) => keys,
+            Base::Credential(Credential::WebIdentity(web)) => {
+                self.assume_web_identity(&web, &home).await?
+            }
+            Base::Source { profile, source } => configured
+                .aws
+                .source_credentials(source)
+                .await
+                .map_err(|e| error::aws(&e, &format!("getting profile {profile:?}'s keys")))?,
         };
         for role in &plan.roles {
             credentials = configured

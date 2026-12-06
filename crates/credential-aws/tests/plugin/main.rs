@@ -19,8 +19,8 @@ use std::time::Duration;
 use jsonschema::{Draft, Registry, Validator};
 use runbooks_credential_aws::{
     AccountId, AssumeRole, AssumeRoleWithWebIdentity, Aws, AwsCredentials, AwsError, AwsErrorKind,
-    AwsPlugin, CallerIdentity, Clock, Connect, DeviceAuthorization, Environment, Network, Region,
-    SdkAws, Secret, Service, SsoAccount, SsoToken, TokenPoll,
+    AwsPlugin, CallerIdentity, Clock, Connect, CredentialSource, DeviceAuthorization, Environment,
+    Network, Region, SdkAws, Secret, Service, SsoAccount, SsoToken, TokenPoll,
 };
 use runbooks_plugin_protocol::PROTOCOL_VERSION;
 use runbooks_plugin_protocol::credential::{DetectParams, ErrorKind};
@@ -131,6 +131,10 @@ struct FakeAws {
     region_checks: Arc<Mutex<Vec<String>>>,
     /// The network of the last `configure` the real client accepted.
     network: Arc<Mutex<Option<Network>>>,
+    /// What each credential source answers. Unreachable when not named.
+    sources: HashMap<CredentialSource, KeysAnswer>,
+    /// The keys each `AssumeRole` was signed with.
+    signers: Arc<Mutex<Vec<AwsCredentials>>>,
 }
 
 /// Reaches `aws` once the real client has accepted the network, which it
@@ -216,6 +220,11 @@ impl FakeAws {
         self
     }
 
+    fn source(mut self, source: CredentialSource, answer: KeysAnswer) -> Self {
+        self.sources.insert(source, answer);
+        self
+    }
+
     /// `CreateToken` answers these, in order, then Pending.
     fn polls(self, polls: Vec<Result<TokenPoll, AwsError>>) -> Self {
         *lock(&self.sso.polls) = polls.into();
@@ -267,6 +276,21 @@ impl FakeAws {
 
     fn record(&self, entry: String) {
         lock(&self.sso.log).push(entry);
+    }
+
+    /// The keys each `AssumeRole` was signed with, as "<key> <secret> <token>".
+    fn assumed_with(&self) -> Vec<String> {
+        lock(&self.signers)
+            .iter()
+            .map(|keys| {
+                format!(
+                    "{} {} {}",
+                    keys.access_key_id,
+                    keys.secret_access_key.expose(),
+                    keys.session_token.as_ref().map_or("-", Secret::expose)
+                )
+            })
+            .collect()
     }
 }
 
@@ -367,6 +391,7 @@ impl Aws for FakeAws {
         let duration = request.duration.map_or_else(String::new, |duration| {
             format!(" for {}s", duration.as_secs())
         });
+        lock(&self.signers).push(credentials.clone());
         self.record(format!(
             "assume {} as {} with {} in {region}{external}{duration}",
             request.role_arn, request.session_name, credentials.access_key_id
@@ -499,6 +524,19 @@ impl Aws for FakeAws {
                 .cloned()
                 .unwrap_or(Ok(true)),
         )
+    }
+
+    fn source_credentials(
+        &self,
+        source: CredentialSource,
+    ) -> impl Future<Output = Result<AwsCredentials, AwsError>> + Send {
+        future::ready(self.sources.get(&source).cloned().unwrap_or_else(|| {
+            Err(AwsError::new(
+                Service::from(source),
+                AwsErrorKind::Network,
+                "unreachable",
+            ))
+        }))
     }
 }
 
