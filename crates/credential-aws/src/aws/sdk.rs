@@ -134,12 +134,11 @@ impl SdkAws {
     }
 
     fn sts_client(&self, credentials: &AwsCredentials, region: &Region) -> aws_sdk_sts::Client {
-        aws_sdk_sts::Client::from_conf(
-            aws_sdk_sts::config::Builder::from(&self.shared)
-                .region(sdk_region(region))
-                .credentials_provider(sdk_credentials(credentials))
-                .build(),
-        )
+        let mut config = aws_sdk_sts::config::Builder::from(&self.shared)
+            .region(sdk_region(region))
+            .credentials_provider(sdk_credentials(credentials));
+        config.set_endpoint_url(self.endpoint.clone());
+        aws_sdk_sts::Client::from_conf(config.build())
     }
 }
 
@@ -732,8 +731,8 @@ mod tests {
 
     use super::{SdkAws, classify, duration_seconds, held_keys, seconds};
     use crate::aws::{
-        AssumeRoleWithWebIdentity, Aws, AwsCredentials, AwsError, AwsErrorKind, Network,
-        NetworkError, Service, SsoAccount, SsoToken,
+        AssumeRole, AssumeRoleWithWebIdentity, Aws, AwsCredentials, AwsError, AwsErrorKind,
+        Network, NetworkError, Service, SsoAccount, SsoToken,
     };
     use crate::identity::AccountId;
     use crate::region::Region;
@@ -1281,6 +1280,78 @@ mod tests {
         );
         // No Authorization header signed it.
         assert_eq!(sts.requests(), ["/ with "]);
+        Ok(())
+    }
+
+    /// Answers every `AssumeRole` with keys, and records the session token
+    /// each request was signed with.
+    fn serve_session_tokens(listener: &TcpListener, seen: &Mutex<Vec<String>>) {
+        for stream in listener.incoming() {
+            let _served: io::Result<()> =
+                stream.and_then(|stream| note_session_token(&stream, seen));
+        }
+    }
+
+    fn note_session_token(mut stream: &TcpStream, seen: &Mutex<Vec<String>>) -> io::Result<()> {
+        let mut reader = BufReader::new(stream);
+        reader.read_line(&mut String::new())?;
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line)?;
+            let Some((name, value)) = line.trim_end().split_once(':') else {
+                break;
+            };
+            if name.eq_ignore_ascii_case("x-amz-security-token") {
+                seen.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(value.trim().to_owned());
+            }
+            if name.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().unwrap_or(0);
+            }
+        }
+        io::copy(&mut reader.take(length), &mut io::sink())?;
+        let answer = xml(
+            200,
+            "<AssumeRoleResponse><AssumeRoleResult><Credentials><AccessKeyId>ASIAROLE</AccessKeyId><SecretAccessKey>test-sdk-role-secret</SecretAccessKey><SessionToken>test-sdk-role-token</SessionToken><Expiration>2026-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleResult></AssumeRoleResponse>",
+        );
+        stream.write_all(answer.as_bytes())
+    }
+
+    /// The keys a source gave sign the call that assumes the role.
+    #[tokio::test]
+    async fn a_role_is_assumed_with_the_session_token_of_the_keys_it_is_given() -> TestResult {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        let tokens = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&tokens);
+        thread::spawn(move || serve_session_tokens(&listener, &seen));
+        let aws = SdkAws {
+            endpoint: Some(endpoint),
+            ..SdkAws::new(&Network::default())?
+        };
+        let read = Credentials::new(
+            "ASIASOURCE",
+            "test-source-secret",
+            Some("test-source-token".to_owned()),
+            None,
+            "test",
+        );
+        let request = AssumeRole {
+            role_arn: "arn:aws:iam::123456789012:role/deploy".to_owned(),
+            session_name: "run".to_owned(),
+            external_id: None,
+            duration: None,
+        };
+        let keys = aws
+            .assume_role(&held_keys(&read), &request, &Region::parse("eu-west-1")?)
+            .await?;
+        assert_eq!(keys.access_key_id, "ASIAROLE");
+        assert_eq!(
+            *tokens.lock().unwrap_or_else(PoisonError::into_inner),
+            ["test-source-token"]
+        );
         Ok(())
     }
 

@@ -133,6 +133,8 @@ struct FakeAws {
     network: Arc<Mutex<Option<Network>>>,
     /// What each credential source answers. Unreachable when not named.
     sources: HashMap<CredentialSource, KeysAnswer>,
+    /// The keys each `AssumeRole` was signed with.
+    signers: Arc<Mutex<Vec<AwsCredentials>>>,
 }
 
 /// Reaches `aws` once the real client has accepted the network, which it
@@ -275,6 +277,21 @@ impl FakeAws {
     fn record(&self, entry: String) {
         lock(&self.sso.log).push(entry);
     }
+
+    /// The keys each `AssumeRole` was signed with, as "<key> <secret> <token>".
+    fn assumed_with(&self) -> Vec<String> {
+        lock(&self.signers)
+            .iter()
+            .map(|keys| {
+                format!(
+                    "{} {} {}",
+                    keys.access_key_id,
+                    keys.secret_access_key.expose(),
+                    keys.session_token.as_ref().map_or("-", Secret::expose)
+                )
+            })
+            .collect()
+    }
 }
 
 /// What every fake device authorization is.
@@ -374,6 +391,7 @@ impl Aws for FakeAws {
         let duration = request.duration.map_or_else(String::new, |duration| {
             format!(" for {}s", duration.as_secs())
         });
+        lock(&self.signers).push(credentials.clone());
         self.record(format!(
             "assume {} as {} with {} in {region}{external}{duration}",
             request.role_arn, request.session_name, credentials.access_key_id

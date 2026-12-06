@@ -429,6 +429,14 @@ credential_source = EcsContainer
         .filter_map(|entry| Some(entry.split(" with ").nth(1)?.split(' ').next()?.to_owned()))
         .collect();
     assert_eq!(signers, ["ASIAINSTANCE", "ASIACONTAINER"]);
+    // The source's secret and session token are what signs the role's call.
+    assert_eq!(
+        aws.assumed_with(),
+        [
+            format!("ASIAINSTANCE {ASSUMED_SECRET} {ASSUMED_TOKEN}"),
+            format!("ASIACONTAINER {ASSUMED_SECRET} {ASSUMED_TOKEN}"),
+        ]
+    );
 
     let unreachable = AwsError::new(
         Service::EcsContainer,
