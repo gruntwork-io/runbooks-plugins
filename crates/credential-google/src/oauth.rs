@@ -764,6 +764,26 @@ mod tests {
             expand_home("~user/client.json", &env),
             Some(PathBuf::from("~user/client.json"))
         );
+        assert_eq!(
+            expand_home("~\\client.json", &env),
+            Some(PathBuf::from("/home/a").join("client.json"))
+        );
+
+        let windows = |home: &str| -> HashMap<String, String> {
+            [
+                ("HOME".to_owned(), home.to_owned()),
+                ("USERPROFILE".to_owned(), "/users/b".to_owned()),
+            ]
+            .into()
+        };
+        let profile = Some(PathBuf::from("/users/b").join("client.json"));
+        assert_eq!(expand_home("~/client.json", &windows(" ")), profile);
+        assert_eq!(
+            expand_home("~/client.json", &windows("/home/a")),
+            Some(PathBuf::from("/home/a").join("client.json"))
+        );
+        let blank: HashMap<String, String> = [("HOME".to_owned(), " ".to_owned())].into();
+        assert_eq!(expand_home("~/client.json", &blank), None);
     }
 
     #[test]

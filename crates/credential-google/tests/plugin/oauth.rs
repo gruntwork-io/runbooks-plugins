@@ -74,7 +74,9 @@ async fn a_browser_sign_in_ends_in_a_credential_that_refreshes_itself() -> TestR
         page.starts_with("HTTP/1.1 200") && page.contains("signed in"),
         "{page}"
     );
-    let response = app.response("signIn", id, crate::support::WAIT).await?;
+    // The plugin said `waiting` once, before the wrong states.
+    let response = app.next_message("signIn", crate::support::WAIT).await?;
+    assert_eq!(at(&response, "/id"), id, "{response}");
     let identity = &at(&response, "/result");
     crate::support::assert_valid("signInResult", identity)?;
     assert_eq!(identity["method"], "oauth");

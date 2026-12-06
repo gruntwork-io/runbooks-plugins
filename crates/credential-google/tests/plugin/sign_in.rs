@@ -217,6 +217,19 @@ async fn a_key_file_is_read_from_its_absolute_path_or_under_home() -> TestResult
         sign_in("service_account", &under_home),
     )
     .await?;
+    let mut homeless = App::start(&[], &google())?;
+    homeless.configure(&dir.path().join("state")).await?;
+    let error = homeless
+        .error(
+            "signIn",
+            sign_in("service_account", &under_home),
+            "invalidParams",
+        )
+        .await?;
+    assert_eq!(
+        at(&error, "/message"),
+        "keyFile starts with ~, but no home directory is set to expand it"
+    );
 
     let fields = json!({"keyFile": key_file.to_str().ok_or("utf-8")?, "project": "quota-5678"});
     let identity = app
