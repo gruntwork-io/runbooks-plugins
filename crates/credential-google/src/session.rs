@@ -144,13 +144,21 @@ pub(crate) struct Session {
     pub(crate) method: String,
     pub(crate) principal: String,
     pub(crate) kind: IdentityKind,
-    pub(crate) project: Option<Target>,
+    pub(crate) project: Option<ChosenProject>,
     pub(crate) pinned_project: Option<String>,
     /// Only a bare access token expires: every document refreshes itself.
     pub(crate) expires_at: Option<OffsetDateTime>,
     pub(crate) region: Option<String>,
     pub(crate) zone: Option<String>,
     pub(crate) configuration: Option<ConfigurationName>,
+    pub(crate) warning: Option<String>,
+}
+
+/// The project runs use.
+#[derive(Clone, Debug)]
+pub(crate) struct ChosenProject {
+    pub(crate) target: Target,
+    /// Set when Google refused the principal the project.
     pub(crate) warning: Option<String>,
 }
 
@@ -273,18 +281,23 @@ impl<A: GoogleApi> Prover<'_, A> {
         .map_err(|error| api_error(&error, Origin::of(credential)))
     }
 
-    /// The project as a target, named by its display name when Google says it.
+    /// The project, named by its display name when Google says it. One
+    /// Google won't show is still used, with a warning if Google refused it:
+    /// a credential without resourcemanager.projects.get still works.
     async fn project(
         &self,
         token: &crate::Secret,
         id: String,
         constraints: &Constraints,
         principal: &str,
-    ) -> Result<Target, PluginError> {
+    ) -> Result<ChosenProject, PluginError> {
         match self.api.get_project(token, &id).await {
-            Ok(project) => Ok(Target {
-                name: project.display_name.unwrap_or_else(|| id.clone()),
-                id,
+            Ok(project) => Ok(ChosenProject {
+                target: Target {
+                    name: project.display_name.unwrap_or_else(|| id.clone()),
+                    id,
+                },
+                warning: None,
             }),
             Err(error)
                 if constraints.pinned_project.as_ref() == Some(&id) && denies_project(&error) =>
@@ -296,11 +309,21 @@ impl<A: GoogleApi> Prover<'_, A> {
                     ),
                 ))
             }
-            // A credential without resourcemanager.projects.get still works.
-            Err(_) => Ok(Target {
-                name: id.clone(),
-                id,
-            }),
+            Err(error) => {
+                let warning = denies_project(&error).then(|| {
+                    format!(
+                        "{principal} can't read project {}: commands that use it may be refused.",
+                        quoted(&id, MAX_QUOTED_CHARS)
+                    )
+                });
+                Ok(ChosenProject {
+                    target: Target {
+                        name: id.clone(),
+                        id,
+                    },
+                    warning,
+                })
+            }
         }
     }
 }
@@ -423,8 +446,12 @@ impl Session {
     pub(crate) fn identity(&self) -> Identity {
         let mut targets = HashMap::new();
         if let Some(project) = &self.project {
-            targets.insert(PROJECT.to_owned(), Some(project.clone()));
+            targets.insert(PROJECT.to_owned(), Some(project.target.clone()));
         }
+        let project_warning = self
+            .project
+            .as_ref()
+            .and_then(|project| project.warning.as_ref());
         Identity {
             expires_at: self.expires_at.map(Timestamp::from),
             kind: self.kind,
@@ -434,6 +461,7 @@ impl Session {
             warnings: self
                 .warning
                 .iter()
+                .chain(project_warning)
                 .map(|message| IdentityWarningsItem {
                     message: message.clone(),
                 })
@@ -460,7 +488,7 @@ impl Session {
             (Credential::Document(_), None) => {}
         }
         if let Some(project) = &self.project {
-            set(&PROJECT_VARS, &project.id, Plain, BOTH);
+            set(&PROJECT_VARS, &project.target.id, Plain, BOTH);
         }
         if !self.principal.is_empty() {
             set(&[ACCOUNT_VAR], &self.principal, Plain, BOTH);

@@ -375,6 +375,51 @@ async fn each_failure_names_the_variable_it_came_from() -> TestResult {
     Ok(())
 }
 
+/// A project Google refuses the identity is still used, with a warning,
+/// until another is selected. One Google can't answer for has none.
+#[tokio::test]
+async fn a_project_the_identity_cannot_read_is_used_with_a_warning() -> TestResult {
+    let warnings = |identity: &Value| at(identity, "/warnings").as_array().cloned();
+    let google = google();
+    google.deny("locked-9999");
+    for (project, warned) in [("locked-9999", true), ("unknown-0002", false)] {
+        let dir = tempfile::tempdir()?;
+        let env = [
+            ("GOOGLE_CREDENTIALS", USER_ADC),
+            ("GOOGLE_CLOUD_PROJECT", project),
+        ];
+        let mut app = App::start(&env, &google)?;
+        app.configure(dir.path()).await?;
+        let found = app
+            .ok("detect", "detectResult", detect(&json!([{"kind": "env"}])))
+            .await?;
+        assert_eq!(at(&found, "/identity/targets/project/id"), project);
+        let shown = warnings(&at(&found, "/identity")).unwrap_or_default();
+        assert_eq!(
+            shown.iter().any(|warning| at(warning, "/message")
+                .as_str()
+                .is_some_and(|message| message.contains(project))),
+            warned,
+            "{found}"
+        );
+        assert_eq!(shown.len(), usize::from(warned), "{found}");
+
+        let selected = app
+            .ok(
+                "select",
+                "selectResult",
+                json!({"targets": {"project": "sandbox-1234"}}),
+            )
+            .await?;
+        assert_eq!(
+            warnings(&selected).unwrap_or_default().len(),
+            0,
+            "{selected}"
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn the_pinned_project_wins_and_one_the_identity_cannot_read_does_not_match() -> TestResult {
     let dir = tempfile::tempdir()?;
