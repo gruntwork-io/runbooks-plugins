@@ -1,1 +1,3 @@
 test_tool = "nextest"
+# A log line reaches only standard error, and tests never assert on log output.
+exclude_re = ['replace log with \(\)$']
