@@ -6,7 +6,8 @@ use std::collections::HashMap;
 use runbooks_plugin_protocol::Timestamp;
 use runbooks_plugin_protocol::credential::EnvValueKind::{self, File, Plain, Sensitive};
 use runbooks_plugin_protocol::credential::{
-    EnvValue, EnvValueToItem, ErrorKind, Identity, IdentityKind, Pins, Requirement, Target,
+    EnvValue, EnvValueToItem, ErrorKind, Identity, IdentityKind, IdentityWarningsItem, Pins,
+    Requirement, Target,
 };
 use runbooks_plugin_transport::PluginError;
 use time::OffsetDateTime;
@@ -124,6 +125,8 @@ pub(crate) struct Candidate {
     pub(crate) region: Option<String>,
     pub(crate) zone: Option<String>,
     pub(crate) configuration: Option<ChosenConfiguration>,
+    /// Shown with the identity it proves.
+    pub(crate) warning: Option<String>,
 }
 
 /// The gcloud configuration a candidate came with.
@@ -148,6 +151,7 @@ pub(crate) struct Session {
     pub(crate) region: Option<String>,
     pub(crate) zone: Option<String>,
     pub(crate) configuration: Option<ConfigurationName>,
+    pub(crate) warning: Option<String>,
 }
 
 /// What proving a credential needs from the plugin.
@@ -234,6 +238,7 @@ impl<A: GoogleApi> Prover<'_, A> {
             region: candidate.region,
             zone: candidate.zone,
             configuration: candidate.configuration.map(|chosen| chosen.name),
+            warning: candidate.warning,
         })
     }
 
@@ -313,7 +318,7 @@ fn same_account(
 const MAX_QUOTED_CHARS: usize = 256;
 
 /// `text` quoted and escaped as `{:?}` shows it, cut to [`MAX_QUOTED_CHARS`].
-fn quoted(text: &str) -> String {
+pub(crate) fn quoted(text: &str) -> String {
     let mut chars = text.escape_debug();
     let head: String = chars.by_ref().take(MAX_QUOTED_CHARS).collect();
     let cut = if chars.next().is_some() { "…" } else { "" };
@@ -371,7 +376,13 @@ impl Session {
             method: self.method.clone(),
             principal: self.principal.clone(),
             targets,
-            warnings: Vec::new(),
+            warnings: self
+                .warning
+                .iter()
+                .map(|message| IdentityWarningsItem {
+                    message: message.clone(),
+                })
+                .collect(),
         }
     }
 

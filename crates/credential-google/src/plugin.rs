@@ -28,6 +28,7 @@ use crate::gcloud::{ADC_LOGIN, Configuration, ConfigurationName, Root};
 use crate::oauth::{self, ClientFields, DEFAULT_SCOPES, expand_home};
 use crate::session::{
     self, Candidate, ChosenConfiguration, Constraints, PROJECT, Prover, Session, invalid_params,
+    quoted,
 };
 use crate::settings::{
     DEFAULT_REGION, MAX_NAME_BYTES, NotARegion, RegionChoice, Settings, region_field,
@@ -282,6 +283,7 @@ impl<A: GoogleApi> GooglePlugin<A> {
             region: None,
             zone: None,
             configuration: None,
+            warning: None,
         };
         self.sign_in_with(candidate, choice, constraints).await
     }
@@ -320,6 +322,7 @@ impl<A: GoogleApi> GooglePlugin<A> {
             region: None,
             zone: None,
             configuration: None,
+            warning: None,
         };
         self.sign_in_with(candidate, choice, constraints).await
     }
@@ -342,9 +345,10 @@ impl<A: GoogleApi> GooglePlugin<A> {
                 "There is no gcloud configuration directory: CLOUDSDK_CONFIG is set to nothing, or no home directory is set. Run: gcloud init",
             )
         })?;
-        let configuration = match requested.as_deref() {
-            Some(NO_CONFIGURATION) => None,
-            Some(name) => {
+        let untouched = untouched_configuration(&root, &self.host.env).await;
+        let configuration = match (requested.as_deref(), &untouched) {
+            (Some(NO_CONFIGURATION), _) | (None, Untouched::Missing(_) | Untouched::Unset) => None,
+            (Some(name), _) => {
                 let name = ConfigurationName::parse(name.to_owned()).map_err(|_name| {
                     invalid_params(format!(
                         "The configuration field must be {}.",
@@ -353,10 +357,14 @@ impl<A: GoogleApi> GooglePlugin<A> {
                 })?;
                 Some(named_configuration(&root, &name).await?)
             }
-            None => match untouched_configuration(&root, &self.host.env).await {
-                Some(name) => read_configuration(&root, &name).await?,
-                None => None,
-            },
+            (None, Untouched::Held(name)) => read_configuration(&root, name).await?,
+        };
+        let warning = match (&configuration, untouched) {
+            (None, Untouched::Missing(given)) => Some(format!(
+                "gcloud's active configuration {} doesn't exist, so this sign-in uses the Application Default Credentials with no configuration.",
+                quoted(&given)
+            )),
+            (Some(_), _) | (None, Untouched::Held(_) | Untouched::Unset) => None,
         };
         let document = root.adc().await?.ok_or_else(|| {
             PluginError::new(
@@ -367,12 +375,11 @@ impl<A: GoogleApi> GooglePlugin<A> {
                 ),
             )
         })?;
-        self.sign_in_with(
-            gcloud_candidate(document, configuration),
-            choice,
-            constraints,
-        )
-        .await
+        let candidate = Candidate {
+            warning,
+            ..gcloud_candidate(document, configuration)
+        };
+        self.sign_in_with(candidate, choice, constraints).await
     }
 
     /// Each credential a detection source holds, in the order to try them,
@@ -412,6 +419,7 @@ impl<A: GoogleApi> GooglePlugin<A> {
             region: None,
             zone: None,
             configuration: None,
+            warning: None,
         }))
     }
 
@@ -435,17 +443,28 @@ impl<A: GoogleApi> GooglePlugin<A> {
 }
 
 /// The configuration an absent `configuration` field uses, and so its
-/// first choice: the active one, else `default`, when a file holds it.
-async fn untouched_configuration(
-    root: &Root,
-    env: &HashMap<String, String>,
-) -> Option<ConfigurationName> {
-    let name = match root.active_name(env).await {
-        Some(name) => ConfigurationName::parse(name).ok()?,
+/// first choice.
+enum Untouched {
+    /// The active one, else `default`, which a file holds.
+    Held(ConfigurationName),
+    /// None: gcloud's active one, as given, names none a file holds.
+    Missing(String),
+    /// None: no configuration is active, and `default` doesn't exist.
+    Unset,
+}
+
+async fn untouched_configuration(root: &Root, env: &HashMap<String, String>) -> Untouched {
+    let active = root.active_name(env).await;
+    let name = match active.clone().map(ConfigurationName::parse) {
+        Some(Ok(name)) => name,
+        Some(Err(given)) => return Untouched::Missing(given),
         None => ConfigurationName::gcloud_default(),
     };
-    let held = !matches!(root.configuration(&name).await, Ok(None));
-    held.then_some(name)
+    match (root.configuration(&name).await, active) {
+        (Ok(None), Some(given)) => Untouched::Missing(given),
+        (Ok(None), None) => Untouched::Unset,
+        (Ok(Some(_)) | Err(_), _) => Untouched::Held(name),
+    }
 }
 
 async fn active_configuration_name(
@@ -514,6 +533,7 @@ fn gcloud_candidate(document: Document, configuration: Option<Configuration>) ->
         region: None,
         zone: None,
         configuration: None,
+        warning: None,
     };
     if let Some(configuration) = configuration {
         candidate.project = configuration.project;
@@ -549,6 +569,7 @@ async fn candidate_from_vars(found: FoundVars, source: &str) -> Result<Candidate
             name,
             account: None,
         }),
+        warning: None,
     })
 }
 
@@ -744,7 +765,10 @@ async fn configuration_choices(env: &HashMap<String, String>) -> Vec<FieldChoice
     let Some(names) = root.all_configuration_names().await else {
         return Vec::new();
     };
-    let untouched = untouched_configuration(&root, env).await;
+    let untouched = match untouched_configuration(&root, env).await {
+        Untouched::Held(name) => Some(name),
+        Untouched::Missing(_) | Untouched::Unset => None,
+    };
     let untouched = untouched.as_ref().map(ConfigurationName::as_str);
     untouched
         .map(|name| choice(name, format!("{name} (active)")))
