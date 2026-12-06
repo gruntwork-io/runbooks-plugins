@@ -9,9 +9,14 @@ use crate::session::{Candidate, invalid_params};
 pub(crate) const DEFAULT_REGION: &str = "defaultRegion";
 const DEFAULT_ZONE: &str = "defaultZone";
 const REGION: &str = "region, such as us-central1";
-/// Compute Engine's rule for a name, which its regions and zones follow.
-const NAME_RULE: &str = "up to 63 lower case letters, digits and hyphens, starting with a letter and ending with a letter or digit";
 pub(crate) const MAX_NAME_BYTES: usize = 63;
+
+/// Compute Engine's rule for a name, which its regions and zones follow.
+fn name_rule() -> String {
+    format!(
+        "up to {MAX_NAME_BYTES} lower case letters, digits and hyphens, starting with a letter and ending with a letter or digit"
+    )
+}
 
 /// The block's `defaultRegion` and `defaultZone`.
 #[derive(Clone, Debug, Default)]
@@ -132,7 +137,8 @@ impl RegionChoice {
 pub(crate) fn region_field(value: Option<String>) -> Result<RegionChoice, PluginError> {
     RegionChoice::parse(value).map_err(|NotARegion| {
         invalid_params(format!(
-            "The {DEFAULT_REGION} field must be empty or a Google Cloud {REGION}: {NAME_RULE}"
+            "The {DEFAULT_REGION} field must be empty or a Google Cloud {REGION}: {}",
+            name_rule()
         ))
     })
 }
@@ -154,7 +160,8 @@ fn take(
         Ok(Some(value))
     } else {
         Err(format!(
-            "settings.{name} must be a Google Cloud {what}: {NAME_RULE}"
+            "settings.{name} must be a Google Cloud {what}: {}",
+            name_rule()
         ))
     }
 }

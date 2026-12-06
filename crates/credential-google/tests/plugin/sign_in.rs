@@ -202,12 +202,34 @@ async fn env_points_a_run_at_a_private_copy_of_the_key_and_sign_out_deletes_it()
 }
 
 #[tokio::test]
-async fn a_key_file_is_read_from_its_absolute_path() -> TestResult {
+async fn a_key_file_is_read_from_its_absolute_path_or_under_home() -> TestResult {
     let dir = tempfile::tempdir()?;
     let key_file = dir.path().join("key.json");
     std::fs::write(&key_file, sa_key(&rsa_key()?))?;
-    let mut app = App::start(&[], &google())?;
+    let home = dir.path().to_str().ok_or("utf-8")?;
+    let mut app = App::start(&[("HOME", home)], &google())?;
     app.configure(&dir.path().join("state")).await?;
+
+    let under_home = json!({"keyFile": "~/key.json", "project": "quota-5678"});
+    app.ok(
+        "signIn",
+        "signInResult",
+        sign_in("service_account", &under_home),
+    )
+    .await?;
+    let mut homeless = App::start(&[], &google())?;
+    homeless.configure(&dir.path().join("state")).await?;
+    let error = homeless
+        .error(
+            "signIn",
+            sign_in("service_account", &under_home),
+            "invalidParams",
+        )
+        .await?;
+    assert_eq!(
+        at(&error, "/message"),
+        "keyFile starts with ~, but no home directory is set to expand it"
+    );
 
     let fields = json!({"keyFile": key_file.to_str().ok_or("utf-8")?, "project": "quota-5678"});
     let identity = app

@@ -790,7 +790,7 @@ pub(crate) fn gcloud_root(dir: &Path, adc: Option<&str>) -> TestResult<String> {
 pub(crate) const OAUTH_CLIENT_ID: &str = "client.apps.googleusercontent.com";
 
 /// Starts an `oauth` sign-in and returns its request id and the URL the
-/// person is asked to open.
+/// person is asked to open, after which the plugin says it is waiting.
 pub(crate) async fn start_oauth(app: &mut App, params: Value) -> TestResult<(u64, Url)> {
     let id = app.send("signIn", params).await?;
     let prompt = app.next_message("signIn", WAIT).await?;
@@ -801,6 +801,12 @@ pub(crate) async fn start_oauth(app: &mut App, params: Value) -> TestResult<(u64
         .pointer("/params/url")
         .and_then(Value::as_str)
         .ok_or("no url")?;
+    let waiting = app.next_message("signIn", WAIT).await?;
+    assert_eq!(
+        waiting.get("params"),
+        Some(&json!({"request": id, "kind": "waiting"})),
+        "{waiting}"
+    );
     Ok((id, Url::parse(url)?))
 }
 
