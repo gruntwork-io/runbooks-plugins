@@ -143,8 +143,6 @@ impl SdkAws {
     }
 }
 
-/// Checks `pem` as the HTTPS client reads it, since a PEM block that does
-/// not parse, or a certificate rustls refuses, would panic there.
 /// An HTTPS client built as the SDK builds its default one, with this trust
 /// and proxy.
 fn http_client(tls_context: TlsContext, proxy: ProxyConfig) -> SharedHttpClient {
@@ -161,6 +159,8 @@ fn http_client(tls_context: TlsContext, proxy: ProxyConfig) -> SharedHttpClient 
     })
 }
 
+/// Checks `pem` as the HTTPS client reads it, since a PEM block that does
+/// not parse, or a certificate rustls refuses, would panic there.
 fn check_bundle(pem: &[u8]) -> Result<(), NetworkError> {
     let certificates = CertificateDer::pem_slice_iter(pem)
         .collect::<Result<Vec<_>, _>>()
@@ -502,8 +502,8 @@ impl Aws for SdkAws {
     }
 
     /// From the endpoint and token the process environment names. A failure
-    /// is `Network`: aws-config's error type isn't reachable here to tell
-    /// its kinds apart.
+    /// is `Network`, and says only aws-config's fixed words for its kind:
+    /// its causes repeat the endpoint's URL and answer.
     async fn source_credentials(
         &self,
         source: CredentialSource,
@@ -525,15 +525,22 @@ impl Aws for SdkAws {
                     .await
             }
         };
-        let keys = answer.map_err(|error| {
-            AwsError::new(Service::from(source), AwsErrorKind::Network, chain(&error))
-        })?;
-        Ok(AwsCredentials {
-            access_key_id: keys.access_key_id().to_owned(),
-            secret_access_key: Secret::new(keys.secret_access_key()),
-            session_token: keys.session_token().map(Secret::new),
-            expires_at: keys.expiry().map(OffsetDateTime::from),
+        answer.map(|keys| held_keys(&keys)).map_err(|error| {
+            AwsError::new(
+                Service::from(source),
+                AwsErrorKind::Network,
+                error.to_string(),
+            )
         })
+    }
+}
+
+fn held_keys(keys: &Credentials) -> AwsCredentials {
+    AwsCredentials {
+        access_key_id: keys.access_key_id().to_owned(),
+        secret_access_key: Secret::new(keys.secret_access_key()),
+        session_token: keys.session_token().map(Secret::new),
+        expires_at: keys.expiry().map(OffsetDateTime::from),
     }
 }
 
@@ -721,7 +728,9 @@ mod tests {
     use rustls::{ServerConfig, ServerConnection, StreamOwned};
     use time::OffsetDateTime;
 
-    use super::{SdkAws, classify, duration_seconds, seconds};
+    use aws_sdk_sts::config::Credentials;
+
+    use super::{SdkAws, classify, duration_seconds, held_keys, seconds};
     use crate::aws::{
         AssumeRoleWithWebIdentity, Aws, AwsCredentials, AwsError, AwsErrorKind, Network,
         NetworkError, Service, SsoAccount, SsoToken,
@@ -1153,6 +1162,28 @@ mod tests {
                 .all(|request| request.contains("account_id=123456789012")),
             "{requests:?}"
         );
+        Ok(())
+    }
+
+    /// Keys aws-config read from a source are held as it read them.
+    #[test]
+    fn source_keys_are_held_as_read() -> TestResult {
+        let expiry = OffsetDateTime::from_unix_timestamp(4_102_444_800)?;
+        let read = Credentials::new(
+            "test-source-key-id",
+            "test-source-secret",
+            Some("test-source-token".to_owned()),
+            Some(expiry.into()),
+            "test",
+        );
+        let held = held_keys(&read);
+        assert_eq!(held.access_key_id, "test-source-key-id");
+        assert_eq!(held.secret_access_key.expose(), "test-source-secret");
+        assert_eq!(
+            held.session_token.as_ref().map(Secret::expose),
+            Some("test-source-token")
+        );
+        assert_eq!(held.expires_at, Some(expiry));
         Ok(())
     }
 
