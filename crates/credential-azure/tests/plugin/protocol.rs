@@ -658,6 +658,34 @@ async fn a_missing_role_fails_select_and_another_subscription_can_be_chosen() ->
 }
 
 #[tokio::test]
+async fn a_refused_select_leaves_the_choice_and_az_default_as_they_were() -> TestResult {
+    let mut world = World::two_tenants()?;
+    world.grant(&format!("/subscriptions/{DEV}"), "Owner");
+    let mut fixture = Fixture::new(world).await?;
+    let params = json!({"method": "device_code", "fields": {}, "pins": {"tenant": CONTOSO},
+                        "requirements": [{"kind": "roles", "roles": [{"role": "owner"}]}]});
+    fixture.app.request("signIn", params).await?;
+    fixture.app.receive().await?;
+    fixture.app.receive().await?;
+    let dev = json!({"targets": {"tenant": CONTOSO, "subscription": DEV}});
+    fixture.app.result("select", dev).await?;
+
+    let prod = json!({"targets": {"tenant": CONTOSO, "subscription": PROD}});
+    let response = fixture.app.call("select", prod).await?;
+    assert_eq!(
+        error_kind(&response),
+        Some("requirementNotMet"),
+        "{response}"
+    );
+    assert_eq!(
+        env_value(&fixture.env().await?, "AZURE_SUBSCRIPTION_ID"),
+        Some(DEV)
+    );
+    assert_eq!(fixture.az.world().default.as_deref(), Some(DEV));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_null_subscription_is_a_tenant_level_choice_that_can_be_changed() -> TestResult {
     let mut fixture = Fixture::new(World::two_tenants()?).await?;
     sign_in(&mut fixture, &json!({})).await?;

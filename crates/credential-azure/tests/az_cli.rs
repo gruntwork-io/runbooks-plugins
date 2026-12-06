@@ -121,7 +121,7 @@ async fn without_az_every_call_is_tool_missing() -> TestResult {
             az.accounts(&dir, Listing::Saved).await.err(),
             az.tenants(&dir).await.err(),
             az.set_subscription(&dir, &subscription).await.err(),
-            az.role_names(&dir, "/", &object_id).await.err(),
+            az.role_names(&dir, "/", &object_id, None).await.err(),
         ];
         for error in kinds {
             let error = error.ok_or("a call without az succeeded")?;
@@ -200,6 +200,7 @@ async fn each_call_runs_az_quietly_in_the_sign_ins_config_dir() -> TestResult {
         &dir,
         &format!("/subscriptions/{PROD}"),
         &object_id,
+        Some(&subscription),
     )))
     .await??;
     assert_eq!(roles.into_iter().collect::<Vec<_>>(), ["owner", "reader"]);
@@ -236,7 +237,7 @@ async fn each_call_runs_az_quietly_in_the_sign_ins_config_dir() -> TestResult {
     );
     assert!(
         args.iter().any(|a| a.contains(&format!(
-            "--assignee-object-id {OBJECT_ID} --scope /subscriptions/{PROD} --include-inherited --include-groups"
+            "--assignee-object-id {OBJECT_ID} --scope /subscriptions/{PROD} --include-inherited --include-groups --fill-principal-name false --subscription {PROD}"
         ))),
         "{args:?}"
     );

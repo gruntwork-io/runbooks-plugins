@@ -226,6 +226,21 @@ impl World {
             .or_default()
             .insert(role.to_lowercase());
     }
+
+    fn tenant_of(&self, account: &str) -> Option<&TenantId> {
+        self.accounts
+            .subscriptions
+            .iter()
+            .find(|sub| sub.id.as_str() == account)
+            .map(|sub| &sub.tenant_id)
+            .or_else(|| {
+                self.accounts
+                    .defaults
+                    .iter()
+                    .find(|(_, held)| held.as_str() == account)
+                    .map(|(tenant, _)| tenant)
+            })
+    }
 }
 
 #[derive(Clone)]
@@ -502,9 +517,25 @@ impl Az for FakeAz {
         dir: &AzDir,
         scope: &str,
         _principal: &ObjectId,
+        account: Option<&SubscriptionId>,
     ) -> impl Future<Output = Result<BTreeSet<String>, PluginError>> + Send {
-        future::ready(
-            signed_in(dir).map(|()| self.world().roles.get(scope).cloned().unwrap_or_default()),
-        )
+        future::ready(signed_in(dir).and_then(|()| {
+            let world = self.world();
+            // Azure refuses a token from another tenant than the subscription's.
+            let through = account
+                .map(SubscriptionId::as_str)
+                .or(world.default.as_deref())
+                .and_then(|held| world.tenant_of(held));
+            let subscription = scope
+                .strip_prefix("/subscriptions/")
+                .and_then(|rest| rest.split('/').next());
+            if subscription.is_some_and(|sub| world.tenant_of(sub) != through) {
+                return Err(PluginError::new(
+                    ErrorKind::AccessDenied,
+                    "the access token is from the wrong issuer",
+                ));
+            }
+            Ok(world.roles.get(scope).cloned().unwrap_or_default())
+        }))
     }
 }
