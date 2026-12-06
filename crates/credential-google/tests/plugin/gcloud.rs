@@ -1,9 +1,13 @@
+use std::time::Duration;
+
+use runbooks_credential_google::OAuthError;
 use serde_json::{Value, json};
+use tokio::time::Instant;
 
 use crate::support::{
-    App, BARE_TOKEN, CLOUD_PLATFORM, Google, Grant, NOW, SA_EMAIL, TestResult, USER_ACCESS_TOKEN,
-    USER_ADC, USER_EMAIL, USER_REFRESH_TOKEN, at, detect, env_value, gcloud_root, google, rsa_key,
-    sa_key, sign_in,
+    App, BARE_TOKEN, CLOUD_PLATFORM, Call, Google, Grant, NOW, SA_EMAIL, TestResult,
+    USER_ACCESS_TOKEN, USER_ADC, USER_EMAIL, USER_REFRESH_TOKEN, at, detect, env_value,
+    gcloud_root, google, rsa_key, sa_key, sign_in,
 };
 
 /// A Google whose user login's token carries `email`.
@@ -71,7 +75,8 @@ async fn a_refusal_shows_each_account_escaped_and_bounded() -> TestResult {
     let message = message.as_str().unwrap_or_default();
     assert!(message.len() < 4096, "{}", message.len());
     assert!(!message.chars().any(char::is_control), "{message:?}");
-    assert!(message.contains(r#""\"\u{1b}]0;xxx"#), "{message}");
+    let cut = format!(r#""\"\u{{1b}}]0;{}…""#, "x".repeat(245));
+    assert!(message.contains(&cut), "{message}");
     assert!(message.contains(r#""\u{1b}\u{1b}"#), "{message}");
     Ok(())
 }
@@ -111,17 +116,39 @@ async fn configure_offers_the_gcloud_method_and_named_sources() -> TestResult {
 }
 
 /// The first choice is what an untouched field signs in with: the active
-/// configuration, else `default`, when it exists, else none.
+/// configuration, else `default`, when it exists, else none. With none
+/// because gcloud's active configuration doesn't exist, the identity warns.
 #[tokio::test]
 async fn the_first_configuration_choice_is_what_an_untouched_field_uses() -> TestResult {
     let active = |name: &str| json!({"value": name, "label": format!("{name} (active)")});
     let none = json!({"value": "", "label": "No configuration"});
-    for (variable, active_config, removed, first) in [
-        (Some("default"), "dev\n", None, active("default")),
-        (None, "", None, active("default")),
-        (None, "", Some("config_default"), none.clone()),
-        (None, "gone\n", None, none.clone()),
-        (None, "dev\nfoo\n", None, none.clone()),
+    let missing = |quoted: &str| json!([{"message": format!("gcloud's active configuration {quoted} doesn't exist, so this sign-in uses the Application Default Credentials with no configuration.")}]);
+    let long = format!("{}\n", "a".repeat(300));
+    for (variable, active_config, removed, first, warnings) in [
+        (
+            Some("default"),
+            "dev\n",
+            None,
+            active("default"),
+            Value::Null,
+        ),
+        (None, "", None, active("default"), Value::Null),
+        (None, "", Some("config_default"), none.clone(), Value::Null),
+        (None, "gone\n", None, none.clone(), missing(r#""gone""#)),
+        (
+            None,
+            "dev\nfoo\n",
+            None,
+            none.clone(),
+            missing(r#""dev\nfoo""#),
+        ),
+        (
+            None,
+            long.as_str(),
+            None,
+            none.clone(),
+            missing(&format!("\"{}…\"", "a".repeat(256))),
+        ),
     ] {
         let dir = tempfile::tempdir()?;
         let root = gcloud_root(dir.path(), Some(USER_ADC))?;
@@ -149,6 +176,21 @@ async fn the_first_configuration_choice_is_what_an_untouched_field_uses() -> Tes
         let chosen = app.call("signIn", sign_in("gcloud", &chosen)).await?;
         assert!(untouched.get("result").is_some(), "{state} {untouched}");
         assert_eq!(untouched.get("result"), chosen.get("result"), "{state}");
+        assert_eq!(at(&untouched, "/result/warnings"), warnings, "{state}");
+        let selected = json!({"targets": {"project": "picked-1234"}});
+        let selected = app.call("select", selected).await?;
+        assert_eq!(at(&selected, "/result/warnings"), warnings, "{state}");
+        let no_configuration = json!({"configuration": ""});
+        let no_configuration = app
+            .call("signIn", sign_in("gcloud", &no_configuration))
+            .await?;
+        let shown = at(&no_configuration, "/result/warnings");
+        assert_eq!(shown, warnings, "{state}");
+        if removed.is_none() {
+            let named = json!({"configuration": "default"});
+            let named = app.call("signIn", sign_in("gcloud", &named)).await?;
+            assert_eq!(at(&named, "/result/warnings"), Value::Null, "{state}");
+        }
     }
     Ok(())
 }
@@ -170,6 +212,82 @@ async fn without_configurations_the_field_offers_only_no_configuration() -> Test
             "{root:?}"
         );
     }
+    Ok(())
+}
+
+/// A configuration set up for another account than the Application Default
+/// Credentials sign in as names it, escaped and cut. When Google refuses, or
+/// doesn't say who they are within 5 s, none is named. With no configuration
+/// set up for an account, Google isn't asked.
+#[tokio::test(start_paused = true)]
+async fn a_configuration_set_up_for_another_account_names_it() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let root = gcloud_root(dir.path(), Some(USER_ADC))?;
+    let root = std::path::Path::new(&root);
+    let configurations = root.join("configurations");
+    let account = format!("ana\"{}@example.com", "a".repeat(70));
+    std::fs::write(
+        configurations.join("config_other"),
+        format!("[core]\naccount = {account}\n"),
+    )?;
+    std::fs::write(root.join("active_config"), "other\n")?;
+    let env = [("CLOUDSDK_CONFIG", root.to_str().ok_or("utf-8")?)];
+    let named = format!(
+        r#"other (active, another account: "ana\"{}…")"#,
+        "a".repeat(59)
+    );
+    let refused = google();
+    refused.grant(USER_REFRESH_TOKEN, Err(OAuthError::InvalidGrant));
+    let (no_token, no_info) = (google(), google());
+    no_token.stall(Call::Token);
+    no_info.stall(Call::TokenInfo);
+    for (google, other, waited) in [
+        (google(), named.as_str(), 0),
+        (refused, "other (active)", 0),
+        (no_token, "other (active)", 5),
+        (no_info, "other (active)", 5),
+    ] {
+        let mut app = App::start(&env, &google)?;
+        let started = Instant::now();
+        let offered = app.configure(&dir.path().join("state")).await?;
+        assert_eq!(started.elapsed(), Duration::from_secs(waited), "{other}");
+        assert_eq!(
+            at(&offered, "/methods/2/fields/0/choices"),
+            json!([
+                {"value": "other", "label": other},
+                {"value": "", "label": "No configuration"},
+                {"value": "default", "label": "default"},
+                {"value": "dev", "label": "dev"},
+            ])
+        );
+    }
+
+    for name in ["config_other", "config_dev"] {
+        std::fs::write(configurations.join(name), "")?;
+    }
+    let google = google();
+    let mut app = App::start(&env, &google)?;
+    app.configure(&dir.path().join("state")).await?;
+    assert!(google.token_requests().is_empty());
+    Ok(())
+}
+
+/// The most configurations gcloud lists, with the longest names, each set up
+/// for another account, still fit in one line.
+#[tokio::test]
+async fn the_most_configurations_set_up_for_other_accounts_fit_in_a_line() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let root = gcloud_root(dir.path(), Some(USER_ADC))?;
+    let configurations = std::path::Path::new(&root).join("configurations");
+    let other = format!("[core]\naccount = {}\n", "\u{1d11e}".repeat(300));
+    for i in 0..997 {
+        std::fs::write(configurations.join(format!("config_c{i:0>247}")), &other)?;
+    }
+    let google = google();
+    let mut app = App::start(&[("CLOUDSDK_CONFIG", root.as_str())], &google)?;
+    let offered = app.configure(&dir.path().join("state")).await?;
+    let choices = at(&offered, "/methods/2/fields/0/choices");
+    assert_eq!(choices.as_array().map(Vec::len), Some(1000));
     Ok(())
 }
 

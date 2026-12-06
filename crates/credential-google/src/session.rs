@@ -6,7 +6,8 @@ use std::collections::HashMap;
 use runbooks_plugin_protocol::Timestamp;
 use runbooks_plugin_protocol::credential::EnvValueKind::{self, File, Plain, Sensitive};
 use runbooks_plugin_protocol::credential::{
-    EnvValue, EnvValueToItem, ErrorKind, Identity, IdentityKind, Pins, Requirement, Target,
+    EnvValue, EnvValueToItem, ErrorKind, Identity, IdentityKind, IdentityWarningsItem, Pins,
+    Requirement, Target,
 };
 use runbooks_plugin_transport::PluginError;
 use time::OffsetDateTime;
@@ -124,6 +125,8 @@ pub(crate) struct Candidate {
     pub(crate) region: Option<String>,
     pub(crate) zone: Option<String>,
     pub(crate) configuration: Option<ChosenConfiguration>,
+    /// Shown with the identity it proves.
+    pub(crate) warning: Option<String>,
 }
 
 /// The gcloud configuration a candidate came with.
@@ -148,6 +151,7 @@ pub(crate) struct Session {
     pub(crate) region: Option<String>,
     pub(crate) zone: Option<String>,
     pub(crate) configuration: Option<ConfigurationName>,
+    pub(crate) warning: Option<String>,
 }
 
 /// What proving a credential needs from the plugin.
@@ -173,17 +177,8 @@ impl<A: GoogleApi> Prover<'_, A> {
         constraints: &Constraints,
     ) -> Result<Session, PluginError> {
         let credential = candidate.credential;
-        let origin = Origin::of(&credential);
         let token = self.token(&credential).await?;
-        let info = match credential.workforce_login() {
-            Some(login) => {
-                self.api
-                    .introspect(&login.sts, &token, &login.client_id, &login.client_secret)
-                    .await
-            }
-            None => self.api.token_info(&token).await,
-        }
-        .map_err(|error| api_error(&error, origin))?;
+        let info = self.token_info(&credential, &token).await?;
         let credential_type = credential.credential_type();
         same_account(candidate.configuration.as_ref(), credential_type, &info)?;
         let principal = info
@@ -234,6 +229,7 @@ impl<A: GoogleApi> Prover<'_, A> {
             region: candidate.region,
             zone: candidate.zone,
             configuration: candidate.configuration.map(|chosen| chosen.name),
+            warning: candidate.warning,
         })
     }
 
@@ -242,6 +238,39 @@ impl<A: GoogleApi> Prover<'_, A> {
         credential: &Credential,
     ) -> Result<crate::Secret, PluginError> {
         access_token(self.api, self.now.unix_timestamp(), credential).await
+    }
+
+    /// Who `credential` signs in as, when it is a user's login.
+    ///
+    /// # Errors
+    ///
+    /// Minting its token or asking Google about it failed.
+    pub(crate) async fn user(
+        &self,
+        credential: &Credential,
+    ) -> Result<Option<String>, PluginError> {
+        let Some(claim) = UserClaim::of(credential.credential_type()) else {
+            return Ok(None);
+        };
+        let token = self.token(credential).await?;
+        let info = self.token_info(credential, &token).await?;
+        Ok(claim.read(&info).map(str::to_owned))
+    }
+
+    async fn token_info(
+        &self,
+        credential: &Credential,
+        token: &crate::Secret,
+    ) -> Result<TokenInfo, PluginError> {
+        match credential.workforce_login() {
+            Some(login) => {
+                self.api
+                    .introspect(&login.sts, token, &login.client_id, &login.client_secret)
+                    .await
+            }
+            None => self.api.token_info(token).await,
+        }
+        .map_err(|error| api_error(&error, Origin::of(credential)))
     }
 
     /// The project as a target, named by its display name when Google says it.
@@ -283,20 +312,16 @@ fn same_account(
     credential_type: CredentialType,
     info: &TokenInfo,
 ) -> Result<(), PluginError> {
-    let user = match credential_type {
-        CredentialType::AuthorizedUser => info.email.as_deref(),
-        CredentialType::WorkforceUser => info.subject.as_deref(),
-        CredentialType::ServiceAccount
-        | CredentialType::ExternalAccount
-        | CredentialType::ImpersonatedServiceAccount
-        | CredentialType::AccessToken => return Ok(()),
-    };
+    let user = UserClaim::of(credential_type).and_then(|claim| claim.read(info));
     let (Some(configuration), Some(user)) = (configuration, user) else {
         return Ok(());
     };
     match &configuration.account {
-        Some(account) if account.to_lowercase() != user.to_lowercase() => {
-            let (account, user) = (quoted(account), quoted(user));
+        Some(account) if another_account(account, user) => {
+            let (account, user) = (
+                quoted(account, MAX_QUOTED_CHARS),
+                quoted(user, MAX_QUOTED_CHARS),
+            );
             Err(PluginError::new(
                 ErrorKind::NotSignedIn,
                 format!(
@@ -309,13 +334,48 @@ fn same_account(
     }
 }
 
-/// The most characters a message shows of a value it quotes.
-const MAX_QUOTED_CHARS: usize = 256;
+/// Whether a gcloud configuration set up for `account` is for another
+/// account than `user`'s login.
+pub(crate) fn another_account(account: &str, user: &str) -> bool {
+    account.to_lowercase() != user.to_lowercase()
+}
 
-/// `text` quoted and escaped as `{:?}` shows it, cut to [`MAX_QUOTED_CHARS`].
-fn quoted(text: &str) -> String {
+/// What tokeninfo names a user's login by.
+#[derive(Clone, Copy)]
+enum UserClaim {
+    Email,
+    Subject,
+}
+
+impl UserClaim {
+    /// `None` for a credential that isn't a user's login.
+    const fn of(credential_type: CredentialType) -> Option<Self> {
+        match credential_type {
+            CredentialType::AuthorizedUser => Some(Self::Email),
+            CredentialType::WorkforceUser => Some(Self::Subject),
+            CredentialType::ServiceAccount
+            | CredentialType::ExternalAccount
+            | CredentialType::ImpersonatedServiceAccount
+            | CredentialType::AccessToken => None,
+        }
+    }
+
+    fn read(self, info: &TokenInfo) -> Option<&str> {
+        match self {
+            Self::Email => info.email.as_deref(),
+            Self::Subject => info.subject.as_deref(),
+        }
+    }
+}
+
+/// The most characters a message shows of a value it quotes.
+pub(crate) const MAX_QUOTED_CHARS: usize = 256;
+
+/// `text` quoted and escaped as `{:?}` shows it, cut to `max_chars` escaped
+/// characters.
+pub(crate) fn quoted(text: &str, max_chars: usize) -> String {
     let mut chars = text.escape_debug();
-    let head: String = chars.by_ref().take(MAX_QUOTED_CHARS).collect();
+    let head: String = chars.by_ref().take(max_chars).collect();
     let cut = if chars.next().is_some() { "…" } else { "" };
     format!("\"{head}{cut}\"")
 }
@@ -371,7 +431,13 @@ impl Session {
             method: self.method.clone(),
             principal: self.principal.clone(),
             targets,
-            warnings: Vec::new(),
+            warnings: self
+                .warning
+                .iter()
+                .map(|message| IdentityWarningsItem {
+                    message: message.clone(),
+                })
+                .collect(),
         }
     }
 
