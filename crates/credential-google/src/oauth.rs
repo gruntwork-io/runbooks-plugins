@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use reqwest::Url;
-use runbooks_plugin_protocol::credential::ErrorKind;
+use runbooks_plugin_protocol::credential::{ErrorKind, MethodUnavailable};
 use runbooks_plugin_transport::{PluginError, Prompts};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -47,7 +47,7 @@ pub(crate) const DEFAULT_SCOPES: [&str; 3] = [
 const CLIENT_FILE_VAR: &str = "GOOGLE_OAUTH_CLIENT_CREDENTIALS";
 const CLIENT_ID_VAR: &str = "GOOGLE_OAUTH_CLIENT_ID";
 const CLIENT_SECRET_VAR: &str = "GOOGLE_OAUTH_CLIENT_SECRET";
-const NO_CLIENT: &str = "Google sign-in needs a Desktop app OAuth client, and this build has none. Give the block's clientId and clientSecret, or clientFile, or set GOOGLE_OAUTH_CLIENT_CREDENTIALS to the client's JSON file.";
+const NO_CLIENT: &str = "Google sign-in is not set up: it needs a Desktop app OAuth client. The block can give one, or set GOOGLE_OAUTH_CLIENT_CREDENTIALS to the client's JSON file, or GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET.";
 const MISSING_SECRET: &str = "Google issues a client secret with every Desktop app client, and a credential signed in without it can't be refreshed.";
 
 /// A Desktop app OAuth client.
@@ -77,11 +77,6 @@ pub(crate) async fn resolve_client(
     fields: ClientFields,
     env: &HashMap<String, String>,
 ) -> Result<Client, PluginError> {
-    let var = |name: &str| {
-        env.get(name)
-            .map(|value| value.trim())
-            .filter(|value| !value.is_empty())
-    };
     match fields {
         ClientFields {
             file: Some(_),
@@ -114,22 +109,53 @@ pub(crate) async fn resolve_client(
             id: None,
             secret: None,
             file: None,
-        } => {
-            if let Some(file) = var(CLIENT_FILE_VAR) {
-                return read_client_file(file, CLIENT_FILE_VAR, env).await;
-            }
-            match (var(CLIENT_ID_VAR), var(CLIENT_SECRET_VAR)) {
-                (Some(id), Some(secret)) => Ok(Client {
-                    id: id.to_owned(),
-                    secret: Secret::new(secret),
-                }),
-                (Some(_), None) => Err(invalid_params(format!(
-                    "{CLIENT_ID_VAR} is set without {CLIENT_SECRET_VAR}. {MISSING_SECRET}"
-                ))),
-                (None, _) => Err(invalid_params(NO_CLIENT)),
-            }
-        }
+        } => match env_client(env) {
+            EnvClient::File(file) => read_client_file(file, CLIENT_FILE_VAR, env).await,
+            EnvClient::Pair(client) => Ok(client),
+            EnvClient::Refused(why) => Err(invalid_params(why)),
+        },
     }
+}
+
+/// Why the `oauth` method can't sign in without a client in the block, in
+/// the words [`resolve_client`] refuses it with.
+pub(crate) fn unavailable(env: &HashMap<String, String>) -> Option<MethodUnavailable> {
+    match env_client(env) {
+        EnvClient::Refused(message) => Some(MethodUnavailable {
+            kind: ErrorKind::NotConfigured,
+            message,
+        }),
+        EnvClient::File(_) | EnvClient::Pair(_) => None,
+    }
+}
+
+/// The client the environment names, its file unread.
+enum EnvClient<'a> {
+    File(&'a str),
+    Pair(Client),
+    Refused(String),
+}
+
+fn env_client(env: &HashMap<String, String>) -> EnvClient<'_> {
+    if let Some(file) = var(env, CLIENT_FILE_VAR) {
+        return EnvClient::File(file);
+    }
+    match (var(env, CLIENT_ID_VAR), var(env, CLIENT_SECRET_VAR)) {
+        (Some(id), Some(secret)) => EnvClient::Pair(Client {
+            id: id.to_owned(),
+            secret: Secret::new(secret),
+        }),
+        (Some(_), None) => EnvClient::Refused(format!(
+            "{CLIENT_ID_VAR} is set without {CLIENT_SECRET_VAR}. {MISSING_SECRET}"
+        )),
+        (None, _) => EnvClient::Refused(NO_CLIENT.to_owned()),
+    }
+}
+
+fn var<'a>(env: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
+    env.get(name)
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
 }
 
 /// Reads a client JSON file as Google Cloud Console downloads it. A leading
@@ -163,7 +189,9 @@ async fn read_client_file(
     })
 }
 
-fn expand_home(path: &str, env: &HashMap<String, String>) -> Option<PathBuf> {
+/// `path` with a leading `~` as the home directory in `env`; none when it
+/// has one and `env` names no home.
+pub(crate) fn expand_home(path: &str, env: &HashMap<String, String>) -> Option<PathBuf> {
     let rest = match path {
         "~" => "",
         _ => match path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
@@ -250,6 +278,7 @@ pub(crate) async fn sign_in<A: GoogleApi>(
     let deadline = Instant::now() + SIGN_IN_WINDOW;
     let mut callbacks = Callbacks::listen(listener, host);
     prompts.open_url(url.as_str(), None).await?;
+    prompts.waiting().await?;
     loop {
         let Some(callback) = callbacks.next(deadline).await else {
             return Err(PluginError::new(
@@ -735,6 +764,26 @@ mod tests {
             expand_home("~user/client.json", &env),
             Some(PathBuf::from("~user/client.json"))
         );
+        assert_eq!(
+            expand_home("~\\client.json", &env),
+            Some(PathBuf::from("/home/a").join("client.json"))
+        );
+
+        let windows = |home: &str| -> HashMap<String, String> {
+            [
+                ("HOME".to_owned(), home.to_owned()),
+                ("USERPROFILE".to_owned(), "/users/b".to_owned()),
+            ]
+            .into()
+        };
+        let profile = Some(PathBuf::from("/users/b").join("client.json"));
+        assert_eq!(expand_home("~/client.json", &windows(" ")), profile);
+        assert_eq!(
+            expand_home("~/client.json", &windows("/home/a")),
+            Some(PathBuf::from("/home/a").join("client.json"))
+        );
+        let blank: HashMap<String, String> = [("HOME".to_owned(), " ".to_owned())].into();
+        assert_eq!(expand_home("~/client.json", &blank), None);
     }
 
     #[test]

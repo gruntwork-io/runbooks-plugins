@@ -169,27 +169,21 @@ impl Principal {
         }
     }
 
-    /// The identity card: the ARN, the account, and the role of a role session.
+    /// The identity card: the ARN, the account, and the role of a role
+    /// session. An IAM user or root has none, settled: `role` is null.
     pub(crate) fn identity(&self, method: &str, expires_at: Option<OffsetDateTime>) -> Identity {
-        let mut targets = HashMap::from([(
-            ACCOUNT.to_owned(),
-            Some(Target {
-                id: self.account.to_string(),
-                name: self
-                    .account_name
-                    .clone()
-                    .unwrap_or_else(|| self.account.to_string()),
-            }),
-        )]);
-        if let Some(role) = &self.role {
-            targets.insert(
-                ROLE.to_owned(),
-                Some(Target {
-                    id: role.clone(),
-                    name: role.clone(),
-                }),
-            );
-        }
+        let account = Target {
+            id: self.account.to_string(),
+            name: self
+                .account_name
+                .clone()
+                .unwrap_or_else(|| self.account.to_string()),
+        };
+        let role = self.role.as_ref().map(|role| Target {
+            id: role.clone(),
+            name: role.clone(),
+        });
+        let targets = HashMap::from([(ACCOUNT.to_owned(), Some(account)), (ROLE.to_owned(), role)]);
         Identity {
             expires_at: expires_at.map(Into::into),
             kind: if self.role.is_some() {
