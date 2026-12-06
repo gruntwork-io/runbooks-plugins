@@ -109,7 +109,7 @@ impl Session {
             }
         };
         Identity {
-            expires_at: None,
+            expires_at: self.expires_at().map(Into::into),
             kind: match principal.kind {
                 PrincipalKind::User => IdentityKind::User,
                 PrincipalKind::Guest => IdentityKind::Guest,

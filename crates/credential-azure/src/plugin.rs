@@ -164,18 +164,20 @@ impl<C: Connect> AzurePlugin<C> {
     }
 
     /// Makes `session` the block's sign-in, deleting the directory of the
-    /// one it replaces.
+    /// one it replaces unless `session` uses it too.
     async fn install(&self, state: &StateDir, session: Session) -> Result<(), PluginError> {
+        let config = session.dir.config.clone();
         let old = self.session.lock().await.replace(session);
         match old {
-            Some(old) => state.remove(&old.dir.config).await,
-            None => Ok(()),
+            Some(old) if old.dir.config != config => state.remove(&old.dir.config).await,
+            Some(_) | None => Ok(()),
         }
     }
 
-    /// A copy of the `az` login in `from`, with its subscriptions read by
-    /// `listing`, if it is one the block can use.
-    async fn detect_copy(
+    /// The `az` login in `from`, with its subscriptions read by `listing`,
+    /// if it is one the block can use. A login in the block's own sign-in
+    /// directory is used where it is, and any other is copied.
+    async fn detect_login(
         &self,
         configured: &Configured<C::Az>,
         method: SignInMethod,
@@ -184,8 +186,14 @@ impl<C: Connect> AzurePlugin<C> {
         listing: Listing,
         constraints: &Constraints,
     ) -> Result<Option<Session>, PluginError> {
-        let Some(config) = configured.state.copy_login(from).await? else {
-            return Ok(None);
+        let own = configured.state.holds_login(from).await?;
+        let config = if own {
+            from.to_owned()
+        } else {
+            let Some(copy) = configured.state.copy_login(from).await? else {
+                return Ok(None);
+            };
+            copy
         };
         let extensions = match extensions {
             Some(dir) if tokio::fs::try_exists(dir).await.unwrap_or(false) => Some(dir.to_owned()),
@@ -205,7 +213,11 @@ impl<C: Connect> AzurePlugin<C> {
             .await
         }
         .await;
-        let session = keep_or_remove(&configured.state, &dir, session).await;
+        let session = if own {
+            session
+        } else {
+            keep_or_remove(&configured.state, &dir, session).await
+        };
         unusable_is_none(session, &[ErrorKind::NotSignedIn, ErrorKind::Expired])
     }
 
@@ -223,7 +235,7 @@ impl<C: Connect> AzurePlugin<C> {
         let extensions = local.extension_dir.as_deref();
         // The person's login lists the subscriptions az saw when they last
         // signed in, without any created since.
-        self.detect_copy(
+        self.detect_login(
             configured,
             SignInMethod::Cli,
             from,
@@ -320,7 +332,7 @@ impl<C: Connect> AzurePlugin<C> {
             .filter(|method| *method != SignInMethod::ServicePrincipal)
             .unwrap_or(SignInMethod::Cli);
         let extensions = values.get("AZURE_EXTENSION_DIR").map(PathBuf::from);
-        let session = self.detect_copy(
+        let session = self.detect_login(
             configured,
             method,
             &from,
@@ -483,7 +495,15 @@ async fn establish<A: Az>(
             written: written.clone(),
         }),
     };
-    let accounts = az.accounts(&dir, listing).await?;
+    let accounts = match (az.accounts(&dir, listing).await, listing) {
+        (Err(error), Listing::Refreshed) => {
+            log(format_args!(
+                "using the subscriptions az already lists: refreshing them failed: {error}"
+            ));
+            az.accounts(&dir, Listing::Saved).await?
+        }
+        (answered, _) => answered?,
+    };
     let cloud = az.cloud(&dir).await?;
     // Azure's tenant list adds only names and tenants with no subscription:
     // the sign-in works without it, as it does today, and logs why.

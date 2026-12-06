@@ -16,7 +16,9 @@ use crate::fake_az::{
     CLIENT, CONTOSO, Call, DEV, FABRIKAM, FakeAz, PROD, SHARED, World, tenant_id,
 };
 use crate::service_principal::{FEDERATED_TOKEN, OIDC_FILE};
-use crate::support::{App, TestResult, at, detect_params, error_kind, host, now, sign_in_params};
+use crate::support::{
+    App, TestResult, at, detect_params, error_kind, host, now, sign_in_dirs, sign_in_params,
+};
 
 const BLOCK: &str = "azure-auth";
 
@@ -249,6 +251,27 @@ async fn a_block_pin_still_binds_a_resumed_session() -> TestResult {
     Ok(())
 }
 
+/// Runbooks keeps a saved login a resume could not use, so the block's
+/// directory stays for the next resume.
+#[tokio::test]
+async fn a_resume_that_fails_leaves_the_login_for_the_next() -> TestResult {
+    let state = tempfile::tempdir()?;
+    let az = FakeAz::new(World::one_subscription()?);
+    let values = chose(
+        &az,
+        state.path(),
+        json!({"tenant": CONTOSO, "subscription": PROD}),
+    )
+    .await?;
+    for (pins, found) in [(json!({"tenant": FABRIKAM}), false), (json!({}), true)] {
+        let mut resumed = start(&az, state.path()).await?;
+        let detected = resumed.result("detect", own_values(&values, &pins)).await?;
+        assert_eq!(at(&detected, "/found"), found, "{pins}: {detected}");
+        resumed.close().await?;
+    }
+    Ok(())
+}
+
 /// The browser sign-in's `az` config directory is under stateDir, which the
 /// new process keeps.
 #[tokio::test]
@@ -287,6 +310,13 @@ async fn a_new_process_takes_back_the_blocks_own_login() -> TestResult {
         assert!(Path::new(path).starts_with(state.path()), "{dir}: {path}");
     }
     assert_eq!(after, before);
+    assert_eq!(sign_in_dirs(state.path())?.len(), 1);
+
+    let again = resumed
+        .result("detect", own_values(&saved(&given)?, &json!({})))
+        .await?;
+    assert_eq!(at(&again, "/source"), BLOCK);
+    assert_eq!(sign_in_dirs(state.path())?.len(), 1);
     Ok(())
 }
 

@@ -125,6 +125,8 @@ pub(crate) struct World {
     pub set_error: Option<PluginError>,
     /// Why Azure's tenant list fails, if it does.
     pub listing_error: Option<PluginError>,
+    /// Why `az account list --refresh` fails, if it does.
+    pub refresh_error: Option<PluginError>,
     pub calls: Vec<Call>,
     /// The account a bare `az` uses, as `az account set` leaves it.
     pub default: Option<String>,
@@ -167,6 +169,7 @@ impl World {
             failed_login_leaves: None,
             set_error: None,
             listing_error: None,
+            refresh_error: None,
             calls: Vec::new(),
             default: None,
             expires_at: Some(now().saturating_add(Duration::HOUR)),
@@ -471,9 +474,13 @@ impl Az for FakeAz {
         listing: Listing,
     ) -> impl Future<Output = Result<Accounts, PluginError>> + Send {
         if listing == Listing::Refreshed {
-            self.world().calls.push(Call::RefreshAccounts {
+            let mut world = self.world();
+            world.calls.push(Call::RefreshAccounts {
                 config: dir.config.clone(),
             });
+            if let Some(error) = world.refresh_error.clone() {
+                return future::ready(Err(error));
+            }
         }
         future::ready(signed_in(dir).map(|()| {
             let world = self.world();

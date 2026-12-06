@@ -216,6 +216,24 @@ async fn a_service_principal_takes_one_of_a_secret_a_certificate_and_a_federated
 }
 
 #[tokio::test]
+async fn detect_goes_on_with_the_saved_subscriptions_when_a_refresh_fails() -> TestResult {
+    let mut world = World::one_subscription()?;
+    world.refresh_error = Some(runbooks_plugin_transport::PluginError::new(
+        ErrorKind::Network,
+        "az account list --all --refresh failed: Max retries exceeded.",
+    ));
+    let mut fixture = Fixture::new(world).await?;
+    fixture.log_in_locally()?;
+    let detected = fixture.app.result("detect", cli_detect()).await?;
+    assert_eq!(at(&detected, "/found"), true, "{detected}");
+    assert_eq!(
+        at(&detected, "/identity/targets/subscription"),
+        json!({"id": PROD, "name": "Prod"})
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn detect_uses_a_copy_of_the_local_login_and_its_only_subscription() -> TestResult {
     let mut fixture = Fixture::new(World::one_subscription()?).await?;
     fixture.log_in_locally()?;
