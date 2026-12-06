@@ -49,10 +49,11 @@ impl PluginError {
     }
 
     /// Kind `interactionRequired`, with the target at `level` the person must
-    /// sign in to again.
+    /// sign in to again, and its name if known.
     pub fn interaction_required(
         level: impl Into<String>,
         id: impl Into<String>,
+        name: Option<String>,
         message: impl Into<String>,
     ) -> Self {
         let kind = ErrorKind::InteractionRequired;
@@ -63,7 +64,7 @@ impl PluginError {
                 id: id.into(),
                 kind: kind.to_string().into(),
                 level: level.into(),
-                name: None,
+                name,
             })),
         }
     }
@@ -161,11 +162,21 @@ mod tests {
 
     #[test]
     fn interaction_required_names_the_level_and_target() -> serde_json::Result<()> {
-        let error = PluginError::interaction_required("tenant", "t-1", "Sign in to t-1.");
+        let error = PluginError::interaction_required("tenant", "t-1", None, "Sign in to t-1.");
         assert_eq!(error.message(), "Sign in to t-1.");
         assert_eq!(
             serde_json::to_value(error.data()?)?,
             json!({"kind": "interactionRequired", "level": "tenant", "id": "t-1"})
+        );
+        let named = PluginError::interaction_required(
+            "tenant",
+            "t-1",
+            Some("Contoso".to_owned()),
+            "Sign in to Contoso.",
+        );
+        assert_eq!(
+            serde_json::to_value(named.data()?)?,
+            json!({"kind": "interactionRequired", "level": "tenant", "id": "t-1", "name": "Contoso"})
         );
         Ok(())
     }

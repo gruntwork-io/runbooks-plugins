@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use runbooks_credential_azure::az::{
-    Accounts, Az, AzDir, DeviceCode, DisplayName, Interactive, Listing, Refusal, Subscription,
-    Tenant, Token, TokenError,
+    Account, Accounts, Az, AzDir, DeviceCode, DisplayName, Interactive, Listing, Refusal,
+    Subscription, Tenant, Token, TokenError,
 };
 use runbooks_credential_azure::claims::{Principal, PrincipalKind};
 use runbooks_credential_azure::cloud::Cloud;
@@ -242,6 +242,13 @@ impl World {
                     .iter()
                     .find(|(_, held)| held.as_str() == account)
                     .map(|(tenant, _)| tenant)
+            })
+            // A tenant-level account's id is its tenant's.
+            .or_else(|| {
+                self.accounts
+                    .defaults
+                    .keys()
+                    .find(|tenant| tenant.as_str() == account)
             })
     }
 }
@@ -484,8 +491,14 @@ impl Az for FakeAz {
         }
         future::ready(signed_in(dir).map(|()| {
             let world = self.world();
+            let in_use = world.default.as_deref().and_then(|account| {
+                Some(Account {
+                    id: SubscriptionId::parse(account)?,
+                    tenant_id: world.tenant_of(account)?.clone(),
+                })
+            });
             Accounts {
-                in_use: world.default.as_deref().and_then(SubscriptionId::parse),
+                in_use,
                 ..world.accounts.clone()
             }
         }))
