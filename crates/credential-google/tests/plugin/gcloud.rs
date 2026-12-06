@@ -118,6 +118,7 @@ async fn the_first_configuration_choice_is_what_an_untouched_field_uses() -> Tes
     let active = |name: &str| json!({"value": name, "label": format!("{name} (active)")});
     let none = json!({"value": "", "label": "No configuration"});
     let missing = |quoted: &str| json!([{"message": format!("gcloud's active configuration {quoted} doesn't exist, so this sign-in uses the Application Default Credentials with no configuration.")}]);
+    let long = format!("{}\n", "a".repeat(300));
     for (variable, active_config, removed, first, warnings) in [
         (
             Some("default"),
@@ -135,6 +136,13 @@ async fn the_first_configuration_choice_is_what_an_untouched_field_uses() -> Tes
             None,
             none.clone(),
             missing(r#""dev\nfoo""#),
+        ),
+        (
+            None,
+            long.as_str(),
+            None,
+            none.clone(),
+            missing(&format!("\"{}…\"", "a".repeat(256))),
         ),
     ] {
         let dir = tempfile::tempdir()?;
@@ -164,6 +172,15 @@ async fn the_first_configuration_choice_is_what_an_untouched_field_uses() -> Tes
         assert!(untouched.get("result").is_some(), "{state} {untouched}");
         assert_eq!(untouched.get("result"), chosen.get("result"), "{state}");
         assert_eq!(at(&untouched, "/result/warnings"), warnings, "{state}");
+        let selected = json!({"targets": {"project": "picked-1234"}});
+        let selected = app.call("select", selected).await?;
+        assert_eq!(at(&selected, "/result/warnings"), warnings, "{state}");
+        let no_configuration = json!({"configuration": ""});
+        let no_configuration = app
+            .call("signIn", sign_in("gcloud", &no_configuration))
+            .await?;
+        let shown = at(&no_configuration, "/result/warnings");
+        assert_eq!(shown, warnings, "{state}");
         if removed.is_none() {
             let named = json!({"configuration": "default"});
             let named = app.call("signIn", sign_in("gcloud", &named)).await?;
