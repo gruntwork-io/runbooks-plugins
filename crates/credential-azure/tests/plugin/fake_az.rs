@@ -295,7 +295,12 @@ impl FakeAz {
         if let Some(error) = error {
             return Err(error);
         }
-        if let Some(TenantRef::Id(tenant)) = tenant {
+        let tenant = match tenant {
+            Some(TenantRef::Id(id)) => Some(id.clone()),
+            Some(TenantRef::Domain(domain)) => self.world().domains.get(domain).cloned(),
+            None => None,
+        };
+        if let Some(tenant) = &tenant {
             let tenant_level = subscription_id(tenant.as_str())
                 .map_err(|e| PluginError::new(ErrorKind::Internal, e.to_string()))?;
             let mut world = self.world();

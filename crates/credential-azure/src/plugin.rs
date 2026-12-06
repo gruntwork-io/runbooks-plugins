@@ -574,7 +574,7 @@ async fn first_token<A: Az>(az: &A, dir: &AzDir) -> Result<(Token, TokenFrom), P
             return Err(refused.into());
         }
     };
-    let held: Vec<TenantId> = accounts.defaults.into_keys().collect();
+    let held: Vec<TenantRef> = accounts.defaults.into_keys().map(TenantRef::Id).collect();
     tokens(az, dir, &held, REACH_WITHIN, Wanted::FirstToken)
         .await?
         .into_iter()
@@ -657,7 +657,7 @@ enum Wanted {
 async fn tokens<A: Az>(
     az: &A,
     dir: &AzDir,
-    tenants: &[TenantId],
+    tenants: &[TenantRef],
     within: Duration,
     wanted: Wanted,
 ) -> Result<Vec<Option<Result<Token, TokenError>>>, PluginError> {
@@ -678,7 +678,7 @@ async fn tokens<A: Az>(
 async fn answer_tokens<A: Az>(
     az: &A,
     dir: &AzDir,
-    tenants: &[TenantId],
+    tenants: &[TenantRef],
     wanted: Wanted,
     answers: &mut [Option<Result<Token, TokenError>>],
 ) -> Result<(), PluginError> {
@@ -688,7 +688,7 @@ async fn answer_tokens<A: Az>(
         while running.len() < REACH_AT_ONCE
             && let Some((n, tenant)) = waiting.next()
         {
-            let (az, dir, tenant) = (az.clone(), dir.clone(), TenantRef::Id(tenant.clone()));
+            let (az, dir, tenant) = (az.clone(), dir.clone(), tenant.clone());
             running.spawn(async move { (n, az.token(&dir, Some(&tenant)).await) });
         }
         let Some(answer) = running.join_next().await else {
@@ -1117,7 +1117,7 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
         let asked = params::reach_ids(&params)?;
         let held = self.session.lock().await;
         let session = held.as_ref().ok_or_else(not_signed_in)?;
-        let tenants: Vec<TenantId> = asked.iter().flatten().cloned().collect();
+        let tenants: Vec<TenantRef> = asked.iter().flatten().cloned().collect();
         let within = self.reach_within;
         let mut answers = tokens(
             &configured.az,
@@ -1137,22 +1137,22 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
                 let Some(tenant) = tenant else {
                     return ReachTarget {
                         id: id.as_str().to_owned(),
-                        message: Some(format!("ids[{n}] is not a tenant id")),
+                        message: Some(format!("ids[{n}] is neither a tenant id nor a domain")),
                         name: None,
                         status: ReachStatus::Unknown,
                     };
                 };
-                let name = session
-                    .tenant(tenant)
+                let answer = answers.next().flatten();
+                let named = match (tenant, &answer) {
+                    (TenantRef::Id(id), _) => Some(id),
+                    (TenantRef::Domain(_), Some(Ok(token))) => Some(&token.principal.tenant_id),
+                    (TenantRef::Domain(_), _) => None,
+                };
+                let name = named
+                    .and_then(|id| session.tenant(id))
                     .and_then(Tenant::name)
                     .map(ToString::to_string);
-                reach_target(
-                    id.as_str(),
-                    name,
-                    answers.next().flatten(),
-                    within,
-                    session.method,
-                )
+                reach_target(id.as_str(), name, answer, within, session.method)
             })
             .collect();
         drop(held);
@@ -1165,7 +1165,7 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
         prompts: Prompts,
     ) -> Result<SignInToResult, PluginError> {
         let configured = self.configured()?;
-        let tenant = TenantRef::Id(params::sign_in_to_tenant(&params)?);
+        let tenant = params::sign_in_to_tenant(&params)?;
         let mut held = self.session.lock().await;
         let session = held.as_mut().ok_or_else(not_signed_in)?;
         let how = match session.method {

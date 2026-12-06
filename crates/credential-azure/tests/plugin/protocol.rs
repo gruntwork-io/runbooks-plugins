@@ -895,12 +895,12 @@ async fn reach_answers_each_id_as_asked() -> TestResult {
     let mut fixture = Fixture::new(world).await?;
     sign_in(&mut fixture, &json!({})).await?;
     let upper = LETTERED.to_uppercase();
-    let ids = json!([upper, "contoso.onmicrosoft.com", FABRIKAM]);
+    let ids = json!([upper, "not a tenant", FABRIKAM]);
     assert_eq!(
         at(&reach(&mut fixture, ids).await?, "/targets"),
         json!([
             {"id": upper, "status": "reachable"},
-            {"id": "contoso.onmicrosoft.com", "status": "unknown", "message": "ids[1] is not a tenant id"},
+            {"id": "not a tenant", "status": "unknown", "message": "ids[1] is neither a tenant id nor a domain"},
             {"id": FABRIKAM, "status": "reachable", "name": "Fabrikam"},
         ])
     );
@@ -1259,11 +1259,46 @@ async fn sign_in_to_refuses_what_it_cannot_sign_in_to() -> TestResult {
     sign_in(&mut fixture, &json!({})).await?;
     for params in [
         json!({"level": "subscription", "id": SHARED}),
-        json!({"level": "tenant", "id": "fabrikam.onmicrosoft.com"}),
+        json!({"level": "tenant", "id": "not a tenant"}),
     ] {
         let response = fixture.app.call("signInTo", params.clone()).await?;
         assert_eq!(error_kind(&response), Some("invalidParams"), "{params}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reach_and_sign_in_to_take_a_tenant_domain() -> TestResult {
+    const DOMAIN: &str = "fabrikam.onmicrosoft.com";
+    let mut world = World::two_tenants()?;
+    world
+        .domains
+        .insert(DOMAIN.to_owned(), tenant_id(FABRIKAM)?);
+    world
+        .refusals
+        .insert(tenant_id(FABRIKAM)?, Refusal::NeedsMfa);
+    let mut fixture = Fixture::new(world).await?;
+    sign_in(&mut fixture, &json!({})).await?;
+    let first = |reached: &Value| {
+        ["/id", "/name", "/status"].map(|field| at(reached, &format!("/targets/0{field}")))
+    };
+    assert_eq!(
+        first(&reach(&mut fixture, json!([DOMAIN])).await?),
+        [json!(DOMAIN), Value::Null, json!("needsMfa")]
+    );
+
+    let id = fixture
+        .app
+        .request("signInTo", json!({"level": "tenant", "id": DOMAIN}))
+        .await?;
+    fixture.app.receive().await?;
+    let response = fixture.app.receive().await?;
+    assert_eq!(at(&response, "/id"), id);
+    assert!(response.get("result").is_some(), "{response}");
+    assert_eq!(
+        first(&reach(&mut fixture, json!([DOMAIN])).await?),
+        [json!(DOMAIN), json!("Fabrikam"), json!("reachable")]
+    );
     Ok(())
 }
 
