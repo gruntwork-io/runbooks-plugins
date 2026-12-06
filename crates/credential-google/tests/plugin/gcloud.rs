@@ -102,7 +102,7 @@ async fn configure_offers_the_gcloud_method_and_named_sources() -> TestResult {
 }
 
 /// The first choice is what an untouched field signs in with: the active
-/// configuration, else `default`, else none.
+/// configuration, else `default`, when it exists, else none.
 #[tokio::test]
 async fn the_first_configuration_choice_is_what_an_untouched_field_uses() -> TestResult {
     let active = |name: &str| json!({"value": name, "label": format!("{name} (active)")});
@@ -115,9 +115,12 @@ async fn the_first_configuration_choice_is_what_an_untouched_field_uses() -> Tes
         (None, "dev\nfoo\n", None, none.clone()),
     ] {
         let dir = tempfile::tempdir()?;
-        let root = gcloud_root(dir.path(), None)?;
+        let root = gcloud_root(dir.path(), Some(USER_ADC))?;
         let path = std::path::Path::new(&root);
         std::fs::write(path.join("active_config"), active_config)?;
+        // Not the ADC's quota project, so `default` and none sign in apart.
+        let default = path.join("configurations").join("config_default");
+        std::fs::write(default, "[core]\nproject = sandbox-1234\n")?;
         if let Some(file) = removed {
             std::fs::remove_file(path.join("configurations").join(file))?;
         }
@@ -125,11 +128,18 @@ async fn the_first_configuration_choice_is_what_an_untouched_field_uses() -> Tes
         env.extend(variable.map(|name| ("CLOUDSDK_ACTIVE_CONFIG_NAME", name)));
         let mut app = App::start(&env, &google())?;
         let offered = app.configure(&dir.path().join("state")).await?;
+        let state = format!("{variable:?} {active_config:?} {removed:?}");
         assert_eq!(
             at(&offered, "/methods/2/fields/0/choices/0"),
             first,
-            "{variable:?} {active_config:?} {removed:?}"
+            "{state}"
         );
+
+        let untouched = app.call("signIn", sign_in("gcloud", &json!({}))).await?;
+        let chosen = json!({"configuration": at(&first, "/value")});
+        let chosen = app.call("signIn", sign_in("gcloud", &chosen)).await?;
+        assert!(untouched.get("result").is_some(), "{state} {untouched}");
+        assert_eq!(untouched.get("result"), chosen.get("result"), "{state}");
     }
     Ok(())
 }
@@ -587,20 +597,5 @@ async fn the_gcloud_method_says_what_to_run_when_gcloud_has_nothing() -> TestRes
         message.contains("gcloud auth application-default login"),
         "{message}"
     );
-
-    let env = [
-        ("CLOUDSDK_CONFIG", bare.as_str()),
-        ("CLOUDSDK_ACTIVE_CONFIG_NAME", "staging"),
-    ];
-    let mut app = App::start(&env, &google())?;
-    app.configure(&state).await?;
-    let error = app
-        .error("signIn", sign_in("gcloud", &json!({})), "notSignedIn")
-        .await?;
-    let message = error
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    assert!(message.contains("staging doesn't exist"), "{message}");
     Ok(())
 }
