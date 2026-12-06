@@ -351,11 +351,11 @@ impl<A: GoogleApi> GooglePlugin<A> {
                         ConfigurationName::rule()
                     ))
                 })?;
-                Some(named_configuration(&root, &name, NamedBy::Field).await?)
+                Some(named_configuration(&root, &name).await?)
             }
-            None => match active_configuration_name(&root, &self.host.env).await? {
-                Some(name) => Some(named_configuration(&root, &name, NamedBy::Active).await?),
-                None => read_configuration(&root, &ConfigurationName::gcloud_default()).await?,
+            None => match untouched_configuration(&root, &self.host.env).await {
+                Some(name) => read_configuration(&root, &name).await?,
+                None => None,
             },
         };
         let document = root.adc().await?.ok_or_else(|| {
@@ -434,13 +434,18 @@ impl<A: GoogleApi> GooglePlugin<A> {
     }
 }
 
-/// What named the configuration a gcloud sign-in uses.
-#[derive(Clone, Copy)]
-enum NamedBy {
-    /// The method's `configuration` field.
-    Field,
-    /// `CLOUDSDK_ACTIVE_CONFIG_NAME` or gcloud's `active_config` file.
-    Active,
+/// The configuration an absent `configuration` field uses, and so its
+/// first choice: the active one, else `default`, when a file holds it.
+async fn untouched_configuration(
+    root: &Root,
+    env: &HashMap<String, String>,
+) -> Option<ConfigurationName> {
+    let name = match root.active_name(env).await {
+        Some(name) => ConfigurationName::parse(name).ok()?,
+        None => ConfigurationName::gcloud_default(),
+    };
+    let held = !matches!(root.configuration(&name).await, Ok(None));
+    held.then_some(name)
 }
 
 async fn active_configuration_name(
@@ -464,20 +469,15 @@ async fn active_configuration_name(
 async fn named_configuration(
     root: &Root,
     name: &ConfigurationName,
-    named_by: NamedBy,
 ) -> Result<Configuration, PluginError> {
     match read_configuration(root, name).await? {
         Some(configuration) => Ok(configuration),
-        None => Err(missing_configuration(root, name, named_by).await),
+        None => Err(missing_configuration(root, name).await),
     }
 }
 
 /// Why configuration `name` can't be used: it doesn't exist.
-async fn missing_configuration(
-    root: &Root,
-    name: &ConfigurationName,
-    named_by: NamedBy,
-) -> PluginError {
+async fn missing_configuration(root: &Root, name: &ConfigurationName) -> PluginError {
     let names = root.configuration_names().await;
     let listed = if names.is_empty() {
         format!(
@@ -487,19 +487,10 @@ async fn missing_configuration(
     } else {
         format!("its configurations are {}", names.join(", "))
     };
-    match named_by {
-        NamedBy::Field => invalid_params(format!(
-            "gcloud has no configuration {}; {listed}",
-            name.as_str()
-        )),
-        NamedBy::Active => PluginError::new(
-            ErrorKind::NotSignedIn,
-            format!(
-                "gcloud's active configuration {} doesn't exist; {listed}",
-                name.as_str()
-            ),
-        ),
-    }
+    invalid_params(format!(
+        "gcloud has no configuration {}; {listed}",
+        name.as_str()
+    ))
 }
 
 async fn read_configuration(
@@ -739,9 +730,8 @@ async fn save_choice(
 
 /// The `configuration` field's choices: the configuration an absent field
 /// uses, then [`NO_CONFIGURATION`], then the rest of gcloud's
-/// configurations, so the first is what an untouched field signs in with.
-/// With more than it can list, none, so the field takes any name instead of
-/// hiding some.
+/// configurations. With more than it can list, none, so the field takes any
+/// name instead of hiding some.
 async fn configuration_choices(env: &HashMap<String, String>) -> Vec<FieldChoicesItem> {
     let choice = |value: &str, label: String| FieldChoicesItem {
         label,
@@ -754,15 +744,18 @@ async fn configuration_choices(env: &HashMap<String, String>) -> Vec<FieldChoice
     let Some(names) = root.all_configuration_names().await else {
         return Vec::new();
     };
-    let used = root
-        .active_name(env)
-        .await
-        .unwrap_or_else(|| ConfigurationName::gcloud_default().as_str().to_owned());
-    let (used, rest): (Vec<&String>, Vec<&String>) = names.iter().partition(|name| **name == used);
-    used.into_iter()
+    let untouched = untouched_configuration(&root, env).await;
+    let untouched = untouched.as_ref().map(ConfigurationName::as_str);
+    untouched
         .map(|name| choice(name, format!("{name} (active)")))
+        .into_iter()
         .chain(iter::once(no_configuration()))
-        .chain(rest.into_iter().map(|name| choice(name, name.clone())))
+        .chain(
+            names
+                .iter()
+                .filter(|name| Some(name.as_str()) != untouched)
+                .map(|name| choice(name, name.clone())),
+        )
         .collect()
 }
 

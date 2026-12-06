@@ -2,9 +2,11 @@
 //! the JSON Schemas in `schema/`. [`base`] is the transport every plugin
 //! kind shares; [`credential`] is the credential kind.
 
+mod reach_id;
 mod timestamp;
 mod typed_target;
 
+pub use reach_id::{ReachId, ReachIdTooLong};
 pub use timestamp::Timestamp;
 pub use typed_target::{TypedTarget, TypedTargetTooLong};
 

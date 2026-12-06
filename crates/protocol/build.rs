@@ -87,10 +87,15 @@ fn settings() -> Result<TypeSpaceSettings, serde_json::Error> {
         iter::empty(),
     );
     // typify's own newtype for a maxLength string fails the workspace's lints.
-    // Every string schema with this shape becomes TypedTarget.
+    // Every string schema with one of these shapes becomes the type named.
     settings.with_conversion(
         serde_json::from_value(json!({ "type": "string", "maxLength": 1024 }))?,
         "crate::TypedTarget",
+        iter::empty(),
+    );
+    settings.with_conversion(
+        serde_json::from_value(json!({ "type": "string", "maxLength": 256 }))?,
+        "crate::ReachId",
         iter::empty(),
     );
     Ok(settings)

@@ -1253,22 +1253,16 @@ async fn reach_refuses_what_it_cannot_check() -> TestResult {
     let response = fixture.app.call("reach", tenant.clone()).await?;
     assert_eq!(error_kind(&response), Some("notSignedIn"), "{response}");
     sign_in(&mut fixture, &json!({})).await?;
-    // The schema's reachParams allow at most 100 ids.
+    // The schema's reachParams allow at most 100 ids of 256 characters.
     for params in [
         json!({"level": "subscription", "ids": [PROD]}),
         json!({"level": "tenant", "ids": vec![CONTOSO; 101]}),
+        json!({"level": "tenant", "ids": [CONTOSO, "a".repeat(257)]}),
     ] {
         let response = fixture.app.call("reach", params.clone()).await?;
         assert_eq!(error_kind(&response), Some("invalidParams"), "{params}");
     }
     reach(&mut fixture, json!(vec![CONTOSO; 100])).await?;
-    let long = json!({"level": "tenant", "ids": [CONTOSO, "a".repeat(257)]});
-    let response = fixture.app.call("reach", long).await?;
-    assert_eq!(error_kind(&response), Some("invalidParams"), "{response}");
-    assert_eq!(
-        error_message(&response),
-        Some("reach: ids[1] is longer than 256 characters"),
-    );
     reach(&mut fixture, json!([CONTOSO, "é".repeat(256)])).await?;
     Ok(())
 }

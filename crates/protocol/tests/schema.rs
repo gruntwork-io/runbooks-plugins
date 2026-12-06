@@ -7,7 +7,7 @@ use std::fs;
 use std::path::Path;
 
 use jsonschema::{Draft, Registry, Validator};
-use runbooks_plugin_protocol::{base, credential};
+use runbooks_plugin_protocol::{ReachId, base, credential};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -581,4 +581,41 @@ fn a_typed_target_is_at_most_1024_characters() -> TestResult {
         &json!({"name": "instance", "label": "Instance", "chosen": "beforeSignIn",
                 "typed": {"placeholder": "gitlab.example.com"}}),
     )
+}
+
+#[test]
+fn an_interaction_required_error_may_name_its_target() -> TestResult {
+    let def = "credential.schema.json#/$defs/interactionRequiredData";
+    round_trip::<credential::InteractionRequiredData>(
+        def,
+        &json!({"kind": "interactionRequired", "level": "tenant", "id": "t"}),
+    )?;
+    round_trip::<credential::InteractionRequiredData>(
+        def,
+        &json!({"kind": "interactionRequired", "level": "tenant", "id": "t", "name": "Contoso"}),
+    )
+}
+
+#[test]
+fn a_reach_id_is_at_most_256_characters() -> TestResult {
+    let def = "credential.schema.json#/$defs/reachParams";
+    // Four bytes and two UTF-16 units each: the cap counts neither.
+    let astral = "\u{1F600}".repeat(256);
+    let fits = json!({"level": "tenant", "ids": ["t", astral]});
+    round_trip::<credential::ReachParams>(def, &fits)?;
+    let ids = serde_json::from_value::<credential::ReachParams>(fits)?.ids;
+    let ids: Vec<&str> = ids.iter().map(ReachId::as_str).collect();
+    assert_eq!(ids, ["t", astral.as_str()]);
+    for long in ["a".repeat(257), "\u{1F600}".repeat(257)] {
+        let too_long = json!({"level": "tenant", "ids": ["t", long]});
+        assert_refused::<credential::ReachParams>(def, &too_long)?;
+        let refused = serde_json::from_value::<credential::ReachParams>(too_long)
+            .err()
+            .ok_or("too long a reach id was accepted")?;
+        assert!(
+            refused.to_string().contains("longer than 256 characters"),
+            "{refused}"
+        );
+    }
+    Ok(())
 }
