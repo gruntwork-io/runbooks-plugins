@@ -111,17 +111,39 @@ async fn configure_offers_the_gcloud_method_and_named_sources() -> TestResult {
 }
 
 /// The first choice is what an untouched field signs in with: the active
-/// configuration, else `default`, when it exists, else none.
+/// configuration, else `default`, when it exists, else none. With none
+/// because gcloud's active configuration doesn't exist, the identity warns.
 #[tokio::test]
 async fn the_first_configuration_choice_is_what_an_untouched_field_uses() -> TestResult {
     let active = |name: &str| json!({"value": name, "label": format!("{name} (active)")});
     let none = json!({"value": "", "label": "No configuration"});
-    for (variable, active_config, removed, first) in [
-        (Some("default"), "dev\n", None, active("default")),
-        (None, "", None, active("default")),
-        (None, "", Some("config_default"), none.clone()),
-        (None, "gone\n", None, none.clone()),
-        (None, "dev\nfoo\n", None, none.clone()),
+    let missing = |quoted: &str| json!([{"message": format!("gcloud's active configuration {quoted} doesn't exist, so this sign-in uses the Application Default Credentials with no configuration.")}]);
+    let long = format!("{}\n", "a".repeat(300));
+    for (variable, active_config, removed, first, warnings) in [
+        (
+            Some("default"),
+            "dev\n",
+            None,
+            active("default"),
+            Value::Null,
+        ),
+        (None, "", None, active("default"), Value::Null),
+        (None, "", Some("config_default"), none.clone(), Value::Null),
+        (None, "gone\n", None, none.clone(), missing(r#""gone""#)),
+        (
+            None,
+            "dev\nfoo\n",
+            None,
+            none.clone(),
+            missing(r#""dev\nfoo""#),
+        ),
+        (
+            None,
+            long.as_str(),
+            None,
+            none.clone(),
+            missing(&format!("\"{}…\"", "a".repeat(256))),
+        ),
     ] {
         let dir = tempfile::tempdir()?;
         let root = gcloud_root(dir.path(), Some(USER_ADC))?;
@@ -149,6 +171,21 @@ async fn the_first_configuration_choice_is_what_an_untouched_field_uses() -> Tes
         let chosen = app.call("signIn", sign_in("gcloud", &chosen)).await?;
         assert!(untouched.get("result").is_some(), "{state} {untouched}");
         assert_eq!(untouched.get("result"), chosen.get("result"), "{state}");
+        assert_eq!(at(&untouched, "/result/warnings"), warnings, "{state}");
+        let selected = json!({"targets": {"project": "picked-1234"}});
+        let selected = app.call("select", selected).await?;
+        assert_eq!(at(&selected, "/result/warnings"), warnings, "{state}");
+        let no_configuration = json!({"configuration": ""});
+        let no_configuration = app
+            .call("signIn", sign_in("gcloud", &no_configuration))
+            .await?;
+        let shown = at(&no_configuration, "/result/warnings");
+        assert_eq!(shown, warnings, "{state}");
+        if removed.is_none() {
+            let named = json!({"configuration": "default"});
+            let named = app.call("signIn", sign_in("gcloud", &named)).await?;
+            assert_eq!(at(&named, "/result/warnings"), Value::Null, "{state}");
+        }
     }
     Ok(())
 }
