@@ -318,7 +318,10 @@ fn same_account(
     };
     match &configuration.account {
         Some(account) if another_account(account, user) => {
-            let (account, user) = (quoted(account), quoted(user));
+            let (account, user) = (
+                quoted(account, MAX_QUOTED_CHARS),
+                quoted(user, MAX_QUOTED_CHARS),
+            );
             Err(PluginError::new(
                 ErrorKind::NotSignedIn,
                 format!(
@@ -366,12 +369,13 @@ impl UserClaim {
 }
 
 /// The most characters a message shows of a value it quotes.
-const MAX_QUOTED_CHARS: usize = 256;
+pub(crate) const MAX_QUOTED_CHARS: usize = 256;
 
-/// `text` quoted and escaped as `{:?}` shows it, cut to [`MAX_QUOTED_CHARS`].
-pub(crate) fn quoted(text: &str) -> String {
+/// `text` quoted and escaped as `{:?}` shows it, cut to `max_chars` escaped
+/// characters.
+pub(crate) fn quoted(text: &str, max_chars: usize) -> String {
     let mut chars = text.escape_debug();
-    let head: String = chars.by_ref().take(MAX_QUOTED_CHARS).collect();
+    let head: String = chars.by_ref().take(max_chars).collect();
     let cut = if chars.next().is_some() { "…" } else { "" };
     format!("\"{head}{cut}\"")
 }

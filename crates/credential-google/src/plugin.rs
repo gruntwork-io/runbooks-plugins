@@ -29,8 +29,8 @@ use crate::files::{self, CREDENTIALS_FILE, REGION_FILE, ReadError};
 use crate::gcloud::{ADC_LOGIN, Configuration, ConfigurationName, Root};
 use crate::oauth::{self, ClientFields, DEFAULT_SCOPES, expand_home};
 use crate::session::{
-    self, Candidate, ChosenConfiguration, Constraints, PROJECT, Prover, Session, invalid_params,
-    quoted,
+    self, Candidate, ChosenConfiguration, Constraints, MAX_QUOTED_CHARS, PROJECT, Prover, Session,
+    invalid_params, quoted,
 };
 use crate::settings::{
     DEFAULT_REGION, MAX_NAME_BYTES, NotARegion, RegionChoice, Settings, region_field,
@@ -364,7 +364,7 @@ impl<A: GoogleApi> GooglePlugin<A> {
         let warning = match (&configuration, untouched) {
             (None, Untouched::Missing(given)) => Some(format!(
                 "gcloud's active configuration {} doesn't exist, so this sign-in uses the Application Default Credentials with no configuration.",
-                quoted(&given)
+                quoted(&given, MAX_QUOTED_CHARS)
             )),
             (Some(_), _) | (None, Untouched::Held(_) | Untouched::Unset) => None,
         };
@@ -774,18 +774,32 @@ async fn configuration_choices<A: GoogleApi>(
         Untouched::Held(name) => Some(name),
         Untouched::Missing(_) | Untouched::Unset => None,
     };
-    let user = adc_user(&root, prover).await;
     let rest = names
         .into_iter()
         .filter(|name| Some(name) != untouched.as_ref());
-    let mut choices = Vec::new();
+    let mut listed = Vec::new();
     for name in untouched.iter().cloned().chain(rest) {
+        let account = account_of(&root, &name).await;
+        listed.push((name, account));
+    }
+    let user = if listed.iter().any(|(_, account)| account.is_some()) {
+        adc_user(&root, prover).await
+    } else {
+        None
+    };
+    let mut choices = Vec::new();
+    for (name, account) in listed {
         let mut notes = Vec::new();
         if Some(&name) == untouched.as_ref() {
             notes.push("active".to_owned());
         }
-        if let Some(account) = set_up_for_another(&root, &name, user.as_deref()).await {
-            notes.push(format!("another account: {}", quoted(&account)));
+        let another = account.filter(|account| {
+            user.as_deref()
+                .is_some_and(|user| session::another_account(account, user))
+        });
+        if let Some(account) = another {
+            let shown = quoted(&account, MAX_LABEL_ACCOUNT_CHARS);
+            notes.push(format!("another account: {shown}"));
         }
         let value = name.as_str().to_owned();
         let label = if notes.is_empty() {
@@ -798,6 +812,10 @@ async fn configuration_choices<A: GoogleApi>(
     choices.insert(usize::from(untouched.is_some()), no_configuration);
     choices
 }
+
+/// The most characters a label shows of an account, so that the most
+/// configurations gcloud lists, with the longest names, fit in one line.
+const MAX_LABEL_ACCOUNT_CHARS: usize = 64;
 
 /// How long `configure` waits for Google to say who the Application Default
 /// Credentials sign in as.
@@ -813,33 +831,19 @@ async fn adc_user<A: GoogleApi>(root: &Root, prover: &Prover<'_, A>) -> Option<S
         }
     };
     let unmarked = "No configuration is marked as set up for another account";
-    match timeout(USER_WAIT, user).await {
-        Ok(Ok(user)) => user,
-        Ok(Err(error)) => {
-            log(format_args!("{unmarked}: {}", error.message()));
-            None
-        }
-        Err(_elapsed) => {
-            log(format_args!(
-                "{unmarked}: Google didn't say who the Application Default Credentials sign in as within {} s.",
-                USER_WAIT.as_secs()
-            ));
-            None
-        }
-    }
+    let kind = match timeout(USER_WAIT, user).await {
+        Ok(Ok(user)) => return user,
+        Ok(Err(error)) => error.kind(),
+        Err(_elapsed) => ErrorKind::TimedOut,
+    };
+    log(format_args!("{unmarked}: {kind}"));
+    None
 }
 
-/// The account configuration `name` was set up for, when it isn't `user`'s.
-async fn set_up_for_another(
-    root: &Root,
-    name: &ConfigurationName,
-    user: Option<&str>,
-) -> Option<String> {
-    let user = user?;
+/// The account gcloud's configuration `name` was set up for.
+async fn account_of(root: &Root, name: &ConfigurationName) -> Option<String> {
     match read_configuration(root, name).await {
-        Ok(configuration) => configuration?
-            .account
-            .filter(|account| session::another_account(account, user)),
+        Ok(configuration) => configuration?.account,
         Err(error) => {
             log(format_args!("{}", error.message()));
             None
