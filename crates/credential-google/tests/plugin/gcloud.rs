@@ -75,7 +75,8 @@ async fn a_refusal_shows_each_account_escaped_and_bounded() -> TestResult {
     let message = message.as_str().unwrap_or_default();
     assert!(message.len() < 4096, "{}", message.len());
     assert!(!message.chars().any(char::is_control), "{message:?}");
-    assert!(message.contains(r#""\"\u{1b}]0;xxx"#), "{message}");
+    let cut = format!(r#""\"\u{{1b}}]0;{}…""#, "x".repeat(245));
+    assert!(message.contains(&cut), "{message}");
     assert!(message.contains(r#""\u{1b}\u{1b}"#), "{message}");
     Ok(())
 }
