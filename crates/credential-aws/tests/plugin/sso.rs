@@ -67,11 +67,12 @@ async fn sso_shows_the_url_and_code_polls_at_awss_pace_and_takes_the_only_role()
         .ok("signIn", sso_sign_in(&json!({})), "signInResult")
         .await?;
 
-    // One prompt, for the signIn request: the page and the code to check.
+    // For the signIn request: the page and the code to check, then that it waits.
     assert_eq!(
         app.notifications,
         [
-            json!({"request": app.next_id, "kind": "openUrl", "url": VERIFICATION_URL, "code": USER_CODE})
+            json!({"request": app.next_id, "kind": "openUrl", "url": VERIFICATION_URL, "code": USER_CODE}),
+            json!({"request": app.next_id, "kind": "waiting"})
         ]
     );
     // AWS's 5-second interval, 5 more after slow_down, and every SSO call in

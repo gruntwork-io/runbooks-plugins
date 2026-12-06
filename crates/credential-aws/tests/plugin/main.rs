@@ -1577,8 +1577,14 @@ async fn targets_and_select_have_nothing_to_choose_for_static_keys() -> TestResu
     let mut app = App::start(aws, Environment::default()).await?;
     app.fails("targets", json!({"level": "account"}), "notSignedIn")
         .await?;
-    app.ok("signIn", keys_sign_in("AKIAKEYS", &[])?, "signInResult")
+    let signed_in = app
+        .ok("signIn", keys_sign_in("AKIAKEYS", &[])?, "signInResult")
         .await?;
+    // An IAM user has no role, settled, so Runbooks asks no targets for it.
+    assert_eq!(
+        at(&signed_in, "/targets"),
+        json!({"account": {"id": OTHER_ACCOUNT, "name": "sandbox"}, "role": null})
+    );
     app.fails("targets", json!({"level": "account"}), "invalidParams")
         .await?;
     let error = app
