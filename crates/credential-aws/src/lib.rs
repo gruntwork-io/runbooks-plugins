@@ -36,6 +36,8 @@ mod aws;
 mod credential;
 mod detect;
 mod error;
+#[cfg(all(test, unix))]
+mod fifo;
 mod identity;
 mod methods;
 mod plugin;
@@ -50,8 +52,8 @@ mod test_tls;
 
 pub use aws::{
     AssumeRole, AssumeRoleWithWebIdentity, Aws, AwsCredentials, AwsError, AwsErrorKind,
-    CallerIdentity, DeviceAuthorization, Network, NetworkError, SdkAws, Service, SsoAccount,
-    SsoToken, TokenPoll,
+    CallerIdentity, CredentialSource, DeviceAuthorization, Network, NetworkError, SdkAws, Service,
+    SsoAccount, SsoToken, TokenPoll,
 };
 pub use detect::Environment;
 pub use identity::{AccountId, InvalidAccountId};

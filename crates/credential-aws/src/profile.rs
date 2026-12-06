@@ -1,7 +1,7 @@
 //! The `profile` method: a named profile from the shared AWS files, with
 //! static keys, or a role it assumes with another profile's keys, the
-//! environment's, or an OIDC token, as the AWS CLI resolves `role_arn` with
-//! `source_profile`, `credential_source = Environment` and
+//! environment's, the instance's or container's, or an OIDC token, as the
+//! AWS CLI resolves `role_arn` with `source_profile`, `credential_source` and
 //! `web_identity_token_file`.
 
 use std::collections::HashMap;
@@ -11,7 +11,9 @@ use std::time::Duration;
 use runbooks_plugin_protocol::credential::FieldChoicesItem;
 use time::OffsetDateTime;
 
-use crate::aws::{AssumeRole, AwsCredentials, PROFILE_FILE_VARIABLES, ProfileSettings, Profiles};
+use crate::aws::{
+    AssumeRole, AwsCredentials, CredentialSource, PROFILE_FILE_VARIABLES, ProfileSettings, Profiles,
+};
 use crate::credential::{Credential, WebIdentity, default_session_name};
 use crate::detect::{AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN, Environment};
 use crate::secret::Secret;
@@ -23,12 +25,24 @@ pub(crate) const METHOD: &str = "profile";
 #[derive(Clone, Debug)]
 pub(crate) struct Plan {
     /// Where the chain's first keys come from.
-    pub base: Credential,
+    pub base: Base,
     /// The roles to assume, each with the keys the one before it gave,
     /// starting from `base`'s.
     pub roles: Vec<AssumeRole>,
     /// The named profile's own region.
     pub region: Option<String>,
+}
+
+/// Where a profile chain's first keys come from.
+#[derive(Clone, Debug)]
+pub(crate) enum Base {
+    Credential(Credential),
+    /// AWS gives them to the instance or container, for `profile`'s
+    /// `credential_source`.
+    Source {
+        profile: String,
+        source: CredentialSource,
+    },
 }
 
 /// Where a role's profile says its keys come from.
@@ -79,7 +93,7 @@ pub(crate) enum ProfileError {
     )]
     NoRole { name: String },
     #[error(
-        "profile {name:?} takes its keys from credential_source {from:?}, which this block cannot reach: use credential_source = Environment, or source_profile"
+        "profile {name:?} takes its keys from credential_source {from:?}, which the AWS CLI does not know: use Environment, Ec2InstanceMetadata or EcsContainer"
     )]
     CredentialSource { name: String, from: String },
     #[error(
@@ -188,7 +202,7 @@ pub(crate) fn plan<'a>(
         // The AWS CLI's order: a role first, then static keys.
         let Some(role_arn) = &settings.role_arn else {
             if let Some(keys) = static_keys(current, settings)? {
-                break Credential::Keys(keys);
+                break Base::Credential(Credential::Keys(keys));
             }
             if settings.web_identity_token_file.is_some() {
                 return Err(ProfileError::NoRole { name: at() });
@@ -227,31 +241,25 @@ pub(crate) fn plan<'a>(
         match role_source(current, settings)? {
             // AssumeRoleWithWebIdentity takes no external ID.
             RoleSource::WebIdentity(file) => {
-                break Credential::WebIdentity(WebIdentity::new(
+                break Base::Credential(Credential::WebIdentity(WebIdentity::new(
                     format!("profile {current:?}'s web_identity_token_file"),
                     file,
                     role.role_arn,
                     role.session_name,
                     role.duration,
-                ));
+                )));
             }
-            RoleSource::CredentialSource("Environment") => {
+            RoleSource::CredentialSource(setting) => {
                 roles.push(role);
-                break Credential::Keys(environment_keys(current, env)?);
-            }
-            RoleSource::CredentialSource(source) => {
-                return Err(ProfileError::CredentialSource {
-                    name: at(),
-                    from: source.chars().take(64).collect(),
-                });
+                break credential_source(current, setting, env)?;
             }
             // A profile may name itself to assume its role with its own keys.
             RoleSource::Profile(source) if source == current => {
                 roles.push(role);
-                break Credential::Keys(
+                break Base::Credential(Credential::Keys(
                     static_keys(current, settings)?
                         .ok_or_else(|| ProfileError::NoKeys { name: at() })?,
-                );
+                ));
             }
             RoleSource::Profile(source) => {
                 roles.push(role);
@@ -271,6 +279,24 @@ pub(crate) fn plan<'a>(
         base,
         roles,
         region: start.region.clone(),
+    })
+}
+
+/// Where profile `name`'s `credential_source` gets its keys.
+fn credential_source(name: &str, setting: &str, env: &Environment) -> Result<Base, ProfileError> {
+    if setting == "Environment" {
+        return Ok(Base::Credential(Credential::Keys(environment_keys(
+            name, env,
+        )?)));
+    }
+    let source =
+        CredentialSource::parse(setting).ok_or_else(|| ProfileError::CredentialSource {
+            name: name.to_owned(),
+            from: setting.chars().take(64).collect(),
+        })?;
+    Ok(Base::Source {
+        profile: name.to_owned(),
+        source,
     })
 }
 

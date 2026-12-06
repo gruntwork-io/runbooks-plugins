@@ -179,7 +179,37 @@ pub struct Tenant {
     /// Its id.
     pub id: TenantId,
     /// Its display name, or else its default domain.
-    pub name: Option<String>,
+    pub name: Option<DisplayName>,
+}
+
+/// Most characters in a [`DisplayName`].
+pub const MAX_NAME_CHARS: usize = 256;
+
+/// A name a tenant's administrator chose, fit to show: no control
+/// characters, and at most [`MAX_NAME_CHARS`] characters, ending in `…` when
+/// cut.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisplayName(String);
+
+impl DisplayName {
+    /// `raw` fit to show, or `None` when it holds nothing but control
+    /// characters.
+    #[must_use]
+    pub fn new(raw: &str) -> Option<Self> {
+        let mut shown = raw.chars().filter(|c| !c.is_control());
+        let mut name: String = shown.by_ref().take(MAX_NAME_CHARS).collect();
+        if shown.next().is_some() {
+            name.pop();
+            name.push('…');
+        }
+        (!name.is_empty()).then_some(Self(name))
+    }
+}
+
+impl fmt::Display for DisplayName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 /// What an access token from `az account get-access-token` says.
@@ -697,8 +727,9 @@ impl Az for AzCli {
                     id: TenantId::parse(raw.tenant_id.as_deref()?)?,
                     name: raw
                         .display_name
-                        .filter(|name| !name.is_empty())
-                        .or(raw.default_domain),
+                        .as_deref()
+                        .and_then(DisplayName::new)
+                        .or_else(|| raw.default_domain.as_deref().and_then(DisplayName::new)),
                 })
             })
             .collect())
@@ -869,6 +900,13 @@ async fn read_federated_token(path: &Path) -> Result<Secret, PluginError> {
         )
     };
     let unreadable = |error: std::io::Error| unusable(&format!("could not be read ({error})"));
+    if !tokio::fs::metadata(path)
+        .await
+        .map_err(unreadable)?
+        .is_file()
+    {
+        return Err(unusable(crate::NOT_A_FILE));
+    }
     let file = tokio::fs::File::open(path).await.map_err(unreadable)?;
     let mut bytes = Vec::new();
     let read = tokio::io::copy(&mut file.take(MAX_FEDERATED_TOKEN_BYTES + 1), &mut bytes)
@@ -914,6 +952,11 @@ fn failure(command: &str, stderr: &[String]) -> PluginError {
         (
             ErrorKind::Expired,
             " The service principal's client secret has expired: create a new one.",
+        )
+    } else if has(&["aadsts65001"]) {
+        (
+            ErrorKind::Expired,
+            " Azure CLI has no consent in this tenant: sign in again to consent, or ask an administrator if only they can.",
         )
     } else if let Some(refusal) = Refusal::of(&text) {
         match refusal {
@@ -1066,10 +1109,29 @@ mod tests {
     use runbooks_plugin_protocol::credential::ErrorKind;
     use serde_json::json;
 
+    use std::error::Error;
+
+    #[cfg(unix)]
+    use super::read_federated_token;
     use super::{
-        DeviceCode, RawAccount, Refusal, SubscriptionId, Tail, TenantId, accounts_of, failure,
-        parse_device_code, read_capped, read_stderr,
+        DeviceCode, DisplayName, RawAccount, Refusal, SubscriptionId, Tail, TenantId, accounts_of,
+        failure, parse_device_code, read_capped, read_stderr,
     };
+
+    #[test]
+    fn a_display_name_drops_control_characters_and_is_cut_to_fit() {
+        let shown = |raw: &str| DisplayName::new(raw).map(|name| name.to_string());
+        let fits = "é".repeat(256);
+        let cut = format!("{}…", "é".repeat(255));
+        assert_eq!(
+            shown("Con\u{1b}[31mto\u{85}so\n").as_deref(),
+            Some("Con[31mtoso")
+        );
+        assert_eq!(shown(&fits), Some(fits.clone()));
+        assert_eq!(shown(&format!("{fits}é")), Some(cut));
+        assert_eq!(shown("\u{1b}\n"), None);
+        assert_eq!(shown(""), None);
+    }
 
     #[test]
     fn a_refusal_is_named_by_its_aadsts_code_or_its_words() {
@@ -1217,6 +1279,24 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_consent_says_how_to_give_it() {
+        let error = failure(
+            "az account get-access-token",
+            &stderr(&[
+                "ERROR: AADSTS65001: The user or administrator has not consented to use the application with ID '04b07795-8ddb-461a-bbee-02f9e1bf7b46' named 'Microsoft Azure CLI'. Send an interactive authorization request for this user and resource.",
+            ]),
+        );
+        assert_eq!(error.kind(), ErrorKind::Expired);
+        assert!(
+            error.message().ends_with(
+                ". Azure CLI has no consent in this tenant: sign in again to consent, or ask an administrator if only they can."
+            ),
+            "{}",
+            error.message()
+        );
+    }
+
+    #[test]
     fn the_error_line_wins_over_warnings() {
         let error = failure(
             "az login",
@@ -1303,7 +1383,7 @@ mod tests {
     /// the list.
     #[test]
     fn a_tenants_default_account_is_its_tenant_level_entry_then_an_enabled_subscription()
-    -> Result<(), Box<dyn std::error::Error>> {
+    -> Result<(), Box<dyn Error>> {
         let home = "72f988bf-86f1-41af-91ab-2d7cd011db47";
         let guest = "f8cdef31-a31e-4b4a-93e4-5f571e91255a";
         let lapsed = "0d3f9c2a-5b1e-4c7d-8e6f-9a0b1c2d3e4f";
@@ -1404,5 +1484,27 @@ mod tests {
         assert_eq!(kept(&tail), "bc");
         push(&mut tail, b'd', half);
         assert_eq!(kept(&tail), "cd");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_federated_token_file_must_be_or_link_to_a_regular_file() -> Result<(), Box<dyn Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let fifo = dir.path().join("token");
+        crate::fifo::make(&fifo)?;
+        let within = std::time::Duration::from_secs(5);
+        let read = crate::fifo::answer(&fifo, within, read_federated_token(&fifo)).await?;
+        assert!(
+            matches!(&read, Some(Err(e)) if e.kind() == ErrorKind::InvalidParams && e.message().contains("FIFO")),
+            "{read:?}"
+        );
+
+        let file = dir.path().join("projected");
+        std::fs::write(&file, "jwt")?;
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&file, &link)?;
+        read_federated_token(&link).await?;
+        Ok(())
     }
 }

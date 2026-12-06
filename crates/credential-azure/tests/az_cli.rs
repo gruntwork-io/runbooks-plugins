@@ -188,7 +188,11 @@ async fn each_call_runs_az_quietly_in_the_sign_ins_config_dir() -> TestResult {
     );
     let tenants = bounded(Box::pin(az.tenants(&dir))).await??;
     assert_eq!(
-        tenants.first().and_then(|t| t.name.as_deref()),
+        tenants
+            .first()
+            .and_then(|t| t.name.as_ref())
+            .map(ToString::to_string)
+            .as_deref(),
         Some("Contoso")
     );
     bounded(Box::pin(az.set_subscription(&dir, &subscription))).await??;
@@ -235,6 +239,42 @@ async fn each_call_runs_az_quietly_in_the_sign_ins_config_dir() -> TestResult {
             "--assignee-object-id {OBJECT_ID} --scope /subscriptions/{PROD} --include-inherited --include-groups"
         ))),
         "{args:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_tenant_name_is_cleaned_cut_and_else_its_default_domain() -> TestResult {
+    let scripted = ScriptedAz::new()?;
+    let hostile = format!("\u{1b}[31mFab\u{85}rikam\t{}", "x".repeat(300));
+    scripted.respond(
+        "rest.out",
+        &json!({"value": [
+            {"tenantId": CONTOSO, "displayName": hostile},
+            {"tenantId": "44444444-4444-4444-8444-444444444444", "displayName": "\u{1b}\n",
+             "defaultDomain": "woodgrove.onmicrosoft.com"},
+        ]})
+        .to_string(),
+    )?;
+    let config = tempfile::tempdir()?;
+    let az = AzCli::new(
+        Some(scripted.program()),
+        scripted.env(),
+        scripted_az::killer(),
+        IdTokens::new(None, None),
+        None,
+    );
+    let tenants = bounded(Box::pin(az.tenants(&az_dir(config.path(), None)))).await??;
+    let names: Vec<_> = tenants
+        .iter()
+        .map(|t| t.name.as_ref().map(ToString::to_string))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            Some(format!("[31mFabrikam{}…", "x".repeat(243))),
+            Some("woodgrove.onmicrosoft.com".to_owned()),
+        ]
     );
     Ok(())
 }

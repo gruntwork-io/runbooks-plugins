@@ -38,6 +38,13 @@ impl CaBundle {
             )
         };
         let unreadable = |error: io::Error| unusable(&format!("could not be read ({error})"));
+        if !tokio::fs::metadata(path)
+            .await
+            .map_err(unreadable)?
+            .is_file()
+        {
+            return Err(unusable(crate::NOT_A_FILE));
+        }
         let file = tokio::fs::File::open(path).await.map_err(unreadable)?;
         let mut pem = Vec::new();
         let read = tokio::io::copy(&mut file.take(MAX_CA_BUNDLE_BYTES + 1), &mut pem)
@@ -70,4 +77,34 @@ pub(crate) fn after_roots(roots: &[impl AsRef<[u8]>], pem: &[u8]) -> Vec<u8> {
     }
     out.extend_from_slice(pem);
     out
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::error::Error;
+
+    use runbooks_plugin_protocol::credential::ErrorKind;
+
+    use super::CaBundle;
+
+    #[tokio::test]
+    async fn a_ca_bundle_must_be_or_link_to_a_regular_file() -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let fifo = dir.path().join("ca.pem");
+        crate::fifo::make(&fifo)?;
+        let within = std::time::Duration::from_secs(5);
+        let read = crate::fifo::answer(&fifo, within, CaBundle::read(&fifo)).await?;
+        assert!(
+            matches!(&read, Some(Err(e)) if e.kind() == ErrorKind::InvalidParams && e.message().contains("FIFO"))
+        );
+
+        // Read through the link, the file holds no certificate.
+        let file = dir.path().join("bundle");
+        std::fs::write(&file, "pem")?;
+        let link = dir.path().join("link.pem");
+        std::os::unix::fs::symlink(&file, &link)?;
+        let read = CaBundle::read(&link).await;
+        assert!(matches!(&read, Err(e) if e.message().ends_with("holds no PEM certificate")));
+        Ok(())
+    }
 }

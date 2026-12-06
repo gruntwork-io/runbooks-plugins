@@ -259,6 +259,10 @@ async fn a_key_file_is_read_from_its_absolute_path_or_under_home() -> TestResult
             .is_some_and(|m| m.contains("gone.json")),
         "{error}"
     );
+
+    let directory = json!({"keyFile": dir.path().to_str().ok_or("utf-8")?});
+    let refused = sign_in("service_account", &directory);
+    app.error("signIn", refused, "invalidParams").await?;
     Ok(())
 }
 
