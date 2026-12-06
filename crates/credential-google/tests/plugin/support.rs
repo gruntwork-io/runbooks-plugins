@@ -103,6 +103,16 @@ struct GoogleState {
     page_sizes: Vec<u32>,
     /// Every search page is empty and names another.
     endless: bool,
+    /// The call that never answers.
+    stalled: Option<Call>,
+}
+
+/// A call to Google the fake can leave unanswered.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Call {
+    /// Any request for an access token.
+    Token,
+    TokenInfo,
 }
 
 /// Google, in memory.
@@ -149,6 +159,11 @@ impl Google {
         self
     }
 
+    pub(crate) fn stall(&self, call: Call) -> &Self {
+        self.with(|state| state.stalled = Some(call));
+        self
+    }
+
     pub(crate) fn deny(&self, project: &str) -> &Self {
         self.with(|state| state.denied.push(project.to_owned()));
         self
@@ -164,6 +179,52 @@ impl Google {
 
     pub(crate) fn page_sizes(&self) -> Vec<u32> {
         self.with(|state| state.page_sizes.clone())
+    }
+
+    fn answer_token(&self, request: TokenRequest) -> Result<Token, ApiError> {
+        let key = match &request {
+            TokenRequest::Refresh { refresh_token, .. } => refresh_token.expose().to_owned(),
+            TokenRequest::WorkforceRefresh {
+                sts,
+                client_id,
+                refresh_token,
+                ..
+            } => {
+                self.with(|state| {
+                    state
+                        .federation
+                        .push(format!("refresh at {} for {client_id}", sts.host()));
+                });
+                refresh_token.expose().to_owned()
+            }
+            TokenRequest::JwtBearer { .. } => "jwt".to_owned(),
+            TokenRequest::AuthorizationCode { code, .. } => {
+                let exchanged = self.with(|state| {
+                    state.token_requests.push(request.clone());
+                    state.codes.get(code.expose()).copied()
+                });
+                return match exchanged {
+                    Some(Ok(refresh_token)) => Ok(Token {
+                        access_token: Secret::new("ya29.from-code"),
+                        refresh_token: refresh_token.map(Secret::new),
+                    }),
+                    Some(Err(error)) => Err(ApiError::Refused(error)),
+                    None => Err(ApiError::Refused(OAuthError::InvalidGrant)),
+                };
+            }
+        };
+        let answer = self.with(|state| {
+            state.token_requests.push(request);
+            state.tokens.get(&key).cloned()
+        });
+        match answer {
+            Some(Ok(grant)) => Ok(Token {
+                access_token: Secret::new(grant.access_token),
+                refresh_token: None,
+            }),
+            Some(Err(error)) => Err(ApiError::Refused(error)),
+            None => Err(ApiError::Refused(OAuthError::InvalidGrant)),
+        }
     }
 
     fn grant_for(&self, access_token: &Secret) -> Option<Grant> {
@@ -235,69 +296,40 @@ impl Google {
 
 impl GoogleApi for Google {
     fn token(&self, request: TokenRequest) -> impl Future<Output = Result<Token, ApiError>> + Send {
-        let key = match &request {
-            TokenRequest::Refresh { refresh_token, .. } => refresh_token.expose().to_owned(),
-            TokenRequest::WorkforceRefresh {
-                sts,
-                client_id,
-                refresh_token,
-                ..
-            } => {
-                self.with(|state| {
-                    state
-                        .federation
-                        .push(format!("refresh at {} for {client_id}", sts.host()));
-                });
-                refresh_token.expose().to_owned()
+        let stalled = self.with(|state| state.stalled == Some(Call::Token));
+        let token = self.answer_token(request);
+        async move {
+            if stalled {
+                future::pending::<()>().await;
             }
-            TokenRequest::JwtBearer { .. } => "jwt".to_owned(),
-            TokenRequest::AuthorizationCode { code, .. } => {
-                let exchanged = self.with(|state| {
-                    state.token_requests.push(request.clone());
-                    state.codes.get(code.expose()).copied()
-                });
-                return future::ready(match exchanged {
-                    Some(Ok(refresh_token)) => Ok(Token {
-                        access_token: Secret::new("ya29.from-code"),
-                        refresh_token: refresh_token.map(Secret::new),
-                    }),
-                    Some(Err(error)) => Err(ApiError::Refused(error)),
-                    None => Err(ApiError::Refused(OAuthError::InvalidGrant)),
-                });
-            }
-        };
-        let answer = self.with(|state| {
-            state.token_requests.push(request);
-            state.tokens.get(&key).cloned()
-        });
-        future::ready(match answer {
-            Some(Ok(grant)) => Ok(Token {
-                access_token: Secret::new(grant.access_token),
-                refresh_token: None,
-            }),
-            Some(Err(error)) => Err(ApiError::Refused(error)),
-            None => Err(ApiError::Refused(OAuthError::InvalidGrant)),
-        })
+            token
+        }
     }
 
     fn token_info(
         &self,
         access_token: &Secret,
     ) -> impl Future<Output = Result<TokenInfo, ApiError>> + Send {
-        future::ready(
-            self.grant_for(access_token)
-                .ok_or(ApiError::Refused(OAuthError::InvalidToken))
-                .map(|grant| TokenInfo {
-                    email: grant.email.map(str::to_owned),
-                    subject: Some("1234567890".to_owned()),
-                    scopes: grant
-                        .scopes
-                        .iter()
-                        .map(|scope| (*scope).to_owned())
-                        .collect(),
-                    expires_at: grant.expires_at,
-                }),
-        )
+        let stalled = self.with(|state| state.stalled == Some(Call::TokenInfo));
+        let info = self
+            .grant_for(access_token)
+            .ok_or(ApiError::Refused(OAuthError::InvalidToken))
+            .map(|grant| TokenInfo {
+                email: grant.email.map(str::to_owned),
+                subject: Some("1234567890".to_owned()),
+                scopes: grant
+                    .scopes
+                    .iter()
+                    .map(|scope| (*scope).to_owned())
+                    .collect(),
+                expires_at: grant.expires_at,
+            });
+        async move {
+            if stalled {
+                future::pending::<()>().await;
+            }
+            info
+        }
     }
 
     /// Names the token's grant by its `email`, as `username`. A grant with

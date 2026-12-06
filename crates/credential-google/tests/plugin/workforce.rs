@@ -72,15 +72,14 @@ async fn a_workforce_login_signs_in_as_its_pool_principal() -> TestResult {
         "quota-5678",
         "{found}"
     );
-    assert_eq!(
-        google.federation(),
-        [
-            "refresh at sts.googleapis.com for client.apps.googleusercontent.com".to_owned(),
-            format!(
-                "introspect {WORKFORCE_TOKEN} at sts.googleapis.com for client.apps.googleusercontent.com"
-            ),
-        ]
-    );
+    // Once for configure's labels, once for detect.
+    let asked = [
+        "refresh at sts.googleapis.com for client.apps.googleusercontent.com".to_owned(),
+        format!(
+            "introspect {WORKFORCE_TOKEN} at sts.googleapis.com for client.apps.googleusercontent.com"
+        ),
+    ];
+    assert_eq!(google.federation(), [asked.clone(), asked].concat());
 
     let env = app.ok("env", "envResult", json!({})).await?;
     let (copy, _, _) = env_value(&env, "GOOGLE_APPLICATION_CREDENTIALS").ok_or("no file")?;
@@ -122,16 +121,14 @@ async fn a_regional_workforce_login_is_refreshed_and_introspected_there() -> Tes
         json!(PRINCIPAL),
         "{found}"
     );
-    assert_eq!(
-        google.federation(),
-        [
-            "refresh at sts.us-east1.rep.googleapis.com for client.apps.googleusercontent.com"
-                .to_owned(),
-            format!(
-                "introspect {WORKFORCE_TOKEN} at sts.us-east1.rep.googleapis.com for client.apps.googleusercontent.com"
-            ),
-        ]
-    );
+    let asked = [
+        "refresh at sts.us-east1.rep.googleapis.com for client.apps.googleusercontent.com"
+            .to_owned(),
+        format!(
+            "introspect {WORKFORCE_TOKEN} at sts.us-east1.rep.googleapis.com for client.apps.googleusercontent.com"
+        ),
+    ];
+    assert_eq!(google.federation(), [asked.clone(), asked].concat());
     Ok(())
 }
 

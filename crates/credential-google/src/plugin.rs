@@ -2,9 +2,10 @@ use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fmt;
 use std::future::{self, Future};
-use std::iter;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use runbooks_plugin_protocol::PROTOCOL_VERSION;
 use runbooks_plugin_protocol::credential::{
@@ -16,6 +17,7 @@ use runbooks_plugin_protocol::credential::{
 use runbooks_plugin_transport::{CredentialPlugin, OwnerOnly, PluginError, Prompts, shown_name};
 use serde_json::Map;
 use time::OffsetDateTime;
+use tokio::time::timeout;
 
 use crate::Secret;
 use crate::api::{GoogleApi, Network, NetworkError, Project};
@@ -27,8 +29,8 @@ use crate::files::{self, CREDENTIALS_FILE, REGION_FILE, ReadError};
 use crate::gcloud::{ADC_LOGIN, Configuration, ConfigurationName, Root};
 use crate::oauth::{self, ClientFields, DEFAULT_SCOPES, expand_home};
 use crate::session::{
-    self, Candidate, ChosenConfiguration, Constraints, PROJECT, Prover, Session, invalid_params,
-    quoted,
+    self, Candidate, ChosenConfiguration, Constraints, MAX_QUOTED_CHARS, PROJECT, Prover, Session,
+    invalid_params, quoted,
 };
 use crate::settings::{
     DEFAULT_REGION, MAX_NAME_BYTES, NotARegion, RegionChoice, Settings, region_field,
@@ -362,7 +364,7 @@ impl<A: GoogleApi> GooglePlugin<A> {
         let warning = match (&configuration, untouched) {
             (None, Untouched::Missing(given)) => Some(format!(
                 "gcloud's active configuration {} doesn't exist, so this sign-in uses the Application Default Credentials with no configuration.",
-                quoted(&given)
+                quoted(&given, MAX_QUOTED_CHARS)
             )),
             (Some(_), _) | (None, Untouched::Held(_) | Untouched::Unset) => None,
         };
@@ -751,16 +753,19 @@ async fn save_choice(
 
 /// The `configuration` field's choices: the configuration an absent field
 /// uses, then [`NO_CONFIGURATION`], then the rest of gcloud's
-/// configurations. With more than it can list, none, so the field takes any
-/// name instead of hiding some.
-async fn configuration_choices(env: &HashMap<String, String>) -> Vec<FieldChoicesItem> {
-    let choice = |value: &str, label: String| FieldChoicesItem {
-        label,
-        value: value.to_owned(),
+/// configurations. One set up for another account than the Application
+/// Default Credentials sign in as names it. With more than it can list,
+/// none, so the field takes any name instead of hiding some.
+async fn configuration_choices<A: GoogleApi>(
+    env: &HashMap<String, String>,
+    prover: &Prover<'_, A>,
+) -> Vec<FieldChoicesItem> {
+    let no_configuration = FieldChoicesItem {
+        label: "No configuration".to_owned(),
+        value: NO_CONFIGURATION.to_owned(),
     };
-    let no_configuration = || choice(NO_CONFIGURATION, "No configuration".to_owned());
     let Some(root) = Root::resolve(env) else {
-        return vec![no_configuration()];
+        return vec![no_configuration];
     };
     let Some(names) = root.all_configuration_names().await else {
         return Vec::new();
@@ -769,18 +774,89 @@ async fn configuration_choices(env: &HashMap<String, String>) -> Vec<FieldChoice
         Untouched::Held(name) => Some(name),
         Untouched::Missing(_) | Untouched::Unset => None,
     };
-    let untouched = untouched.as_ref().map(ConfigurationName::as_str);
-    untouched
-        .map(|name| choice(name, format!("{name} (active)")))
+    let rest = names
         .into_iter()
-        .chain(iter::once(no_configuration()))
-        .chain(
-            names
-                .iter()
-                .filter(|name| Some(name.as_str()) != untouched)
-                .map(|name| choice(name, name.clone())),
-        )
-        .collect()
+        .filter(|name| Some(name) != untouched.as_ref());
+    let mut listed = Vec::new();
+    for name in untouched.iter().cloned().chain(rest) {
+        let account = account_of(&root, &name).await;
+        listed.push((name, account));
+    }
+    let user = if listed.iter().any(|(_, account)| account.is_some()) {
+        adc_user(&root, prover).await
+    } else {
+        None
+    };
+    let mut choices = Vec::new();
+    for (name, account) in listed {
+        let mut notes = Vec::new();
+        if Some(&name) == untouched.as_ref() {
+            notes.push("active".to_owned());
+        }
+        let another = account.filter(|account| {
+            user.as_deref()
+                .is_some_and(|user| session::another_account(account, user))
+        });
+        if let Some(account) = another {
+            let shown = quoted(&account, MAX_LABEL_ACCOUNT_CHARS);
+            notes.push(format!("another account: {shown}"));
+        }
+        let value = name.as_str().to_owned();
+        let label = if notes.is_empty() {
+            value.clone()
+        } else {
+            format!("{value} ({})", notes.join(", "))
+        };
+        choices.push(FieldChoicesItem { label, value });
+    }
+    choices.insert(usize::from(untouched.is_some()), no_configuration);
+    choices
+}
+
+/// The most characters a label shows of an account, so that the most
+/// configurations gcloud lists, with the longest names, fit in one line.
+const MAX_LABEL_ACCOUNT_CHARS: usize = 64;
+
+/// How long `configure` waits for Google to say who the Application Default
+/// Credentials sign in as.
+const USER_WAIT: Duration = Duration::from_secs(5);
+
+/// Who the Application Default Credentials sign in as, when they are a
+/// user's login and Google says so within [`USER_WAIT`].
+async fn adc_user<A: GoogleApi>(root: &Root, prover: &Prover<'_, A>) -> Option<String> {
+    let user = async {
+        match root.adc().await? {
+            Some(document) => prover.user(&Credential::Document(document)).await,
+            None => Ok(None),
+        }
+    };
+    let unmarked = "No configuration is marked as set up for another account";
+    let kind = match timeout(USER_WAIT, user).await {
+        Ok(Ok(user)) => return user,
+        Ok(Err(error)) => error.kind(),
+        Err(_elapsed) => ErrorKind::TimedOut,
+    };
+    log(format_args!("{unmarked}: {kind}"));
+    None
+}
+
+/// The account gcloud's configuration `name` was set up for.
+async fn account_of(root: &Root, name: &ConfigurationName) -> Option<String> {
+    match read_configuration(root, name).await {
+        Ok(configuration) => configuration?.account,
+        Err(error) => {
+            log(format_args!("{}", error.message()));
+            None
+        }
+    }
+}
+
+/// Writes `message` to standard error, the protocol's log.
+fn log(message: fmt::Arguments<'_>) {
+    match writeln!(io::stderr().lock(), "runbooks-credential-google: {message}") {
+        // A log line standard error cannot take has nowhere else to go.
+        Ok(()) | Err(_) => {}
+    }
 }
 
 fn methods(
@@ -939,6 +1015,7 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
             NetworkError::Proxy => invalid_params(format!("proxy {error}")),
             NetworkError::Client => PluginError::new(ErrorKind::TlsError, error.to_string()),
         })?;
+        let configurations = configuration_choices(&self.host.env, &self.prover(&api)).await;
         {
             let mut state = self.state();
             state.configured = Some(Configured {
@@ -959,10 +1036,7 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
                 reach: None,
                 typed: None,
             }],
-            methods: methods(
-                configuration_choices(&self.host.env).await,
-                oauth::unavailable(&self.host.env),
-            ),
+            methods: methods(configurations, oauth::unavailable(&self.host.env)),
             names: session::names(),
             protocol_version: PROTOCOL_VERSION.to_owned(),
             requirements: vec![RequirementKind::Scopes],
