@@ -251,6 +251,15 @@ async fn without_a_whole_client_sign_in_says_how_to_give_one() -> TestResult {
     assert!(at(&error, "/message").as_str().is_some_and(|m| {
         m.starts_with("GOOGLE_OAUTH_CLIENT_ID is set without GOOGLE_OAUTH_CLIENT_SECRET.")
     }));
+
+    let blank = [
+        ("GOOGLE_OAUTH_CLIENT_ID", " "),
+        ("GOOGLE_OAUTH_CLIENT_SECRET", ""),
+    ];
+    let mut app = App::start(&blank, &google())?;
+    let offered = app.configure(&dir.path().join("state")).await?;
+    let unset = oauth_unavailable(&offered).ok_or("oauth is available with a blank client")?;
+    assert_eq!(at(unset, "/message"), no_client);
     Ok(())
 }
 
