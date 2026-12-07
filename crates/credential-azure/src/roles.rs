@@ -165,4 +165,21 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn the_unmet_error_names_the_first_10_roles_and_counts_the_rest() {
+        let missing: Vec<MissingRole> = (1..=12)
+            .map(|n| MissingRole {
+                role: format!("Role {n}"),
+                scope: "/".to_owned(),
+            })
+            .collect();
+        let error = unmet(&missing, "ana@contoso.com");
+        let message = error.message();
+        assert!(
+            message.contains("\"Role 10\" at \"/\" and 2 more. Ask"),
+            "{message}"
+        );
+        assert!(!message.contains("Role 11"), "{message}");
+    }
 }
