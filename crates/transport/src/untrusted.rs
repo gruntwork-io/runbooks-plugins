@@ -1,17 +1,28 @@
-use std::fmt;
+use std::{fmt, iter};
 
 /// The most characters a message shows of a value it quotes.
 pub const MAX_QUOTED_CHARS: usize = 256;
 
-/// `text` quoted and escaped as [`str::escape_debug`] escapes it, cut to
-/// `max_chars` escaped characters, ending in `…` when cut. For a value
-/// from outside the plugin inside a message.
+/// `text` as `{:?}` shows it. Past `max_chars` characters between the
+/// quotes, the rest is cut and `…` added. For a value from outside the
+/// plugin inside a message.
 #[must_use]
 pub fn quoted(text: &str, max_chars: usize) -> String {
-    let mut chars = text.escape_debug();
-    let head: String = chars.by_ref().take(max_chars).collect();
-    let cut = if chars.next().is_some() { "…" } else { "" };
-    format!("\"{head}{cut}\"")
+    let mut shown = text.chars().flat_map(escaped);
+    let mut quoted: String = iter::once('"')
+        .chain(shown.by_ref().take(max_chars))
+        .collect();
+    if shown.next().is_some() {
+        quoted.push('…');
+    }
+    quoted.push('"');
+    quoted
+}
+
+/// `c` as `{:?}` shows it in a string: as [`char::escape_debug`] does, but
+/// `'` without its backslash.
+fn escaped(c: char) -> impl Iterator<Item = char> {
+    c.escape_debug().skip(usize::from(c == '\''))
 }
 
 /// Most characters in a [`DisplayName`].
@@ -53,6 +64,8 @@ mod tests {
     #[test]
     fn a_quoted_value_escapes_what_a_terminal_acts_on_and_is_cut_to_fit() {
         assert_eq!(quoted("", 8), "\"\"");
+        assert_eq!(quoted("run 'az login'", 64), "\"run 'az login'\"");
+        assert_eq!(quoted("o'brien", 64), "\"o'brien\"");
         assert_eq!(
             quoted("a\u{1b}[31m\n\u{202e}\"\\", 64),
             r#""a\u{1b}[31m\n\u{202e}\"\\""#
@@ -60,6 +73,13 @@ mod tests {
         assert_eq!(quoted("résumé", 6), "\"résumé\"");
         assert_eq!(quoted("résumés", 6), "\"résumé…\"");
         assert_eq!(quoted("\n", 1), "\"\\…\"");
+        for text in [
+            "\u{301}e\u{301}",
+            "\r\t\0\u{7f}\u{85}\u{200b}\u{feff}\u{e000}\u{378}\u{10ffff}",
+            "\u{ff9e}日本語🙂",
+        ] {
+            assert_eq!(quoted(text, usize::MAX), format!("{text:?}"));
+        }
     }
 
     #[test]
