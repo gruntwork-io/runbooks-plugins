@@ -410,7 +410,9 @@ async fn a_failure_is_answered_with_its_error_line_and_kind() -> TestResult {
         .ok_or("login succeeded")?;
     assert_eq!(login.kind(), ErrorKind::AccessDenied);
     assert!(
-        login.message().starts_with("az login failed: AADSTS50076"),
+        login
+            .message()
+            .starts_with("az login failed: \"AADSTS50076"),
         "{login}"
     );
 
@@ -482,7 +484,7 @@ async fn a_token_az_cant_get_for_a_tenant_says_to_sign_in_with_it() -> TestResul
     assert_eq!(error.error.kind(), ErrorKind::AccessDenied);
     assert!(
         error.error.message().starts_with(&format!(
-            "az could not get a token for tenant {CONTOSO} without signing in again (az account get-access-token failed: AADSTS50076"
+            "az could not get a token for tenant {CONTOSO} without signing in again (az account get-access-token failed: \"AADSTS50076"
         )),
         "{}",
         error.error
@@ -498,7 +500,7 @@ async fn a_token_az_cant_get_for_a_tenant_says_to_sign_in_with_it() -> TestResul
         error
             .error
             .message()
-            .starts_with("az account get-access-token failed: AADSTS50076"),
+            .starts_with("az account get-access-token failed: \"AADSTS50076"),
         "{}",
         error.error
     );

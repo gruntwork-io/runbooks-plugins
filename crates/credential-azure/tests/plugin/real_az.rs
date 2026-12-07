@@ -160,7 +160,7 @@ async fn the_binary_logs_a_tenant_list_az_refuses_and_signs_in_without_it() -> T
     let log = String::from_utf8(ended.stderr)?;
     assert!(
         log.contains(
-            "signing in without Azure's tenant list: internal: az rest /tenants failed: Insufficient privileges to complete the operation."
+            "signing in without Azure's tenant list: internal: az rest /tenants failed: \"Insufficient privileges to complete the operation\"."
         ),
         "{log}"
     );
@@ -815,7 +815,7 @@ async fn a_failing_az_answers_with_its_error_line_and_kind() -> TestResult {
     assert_eq!(error_kind(&response), Some("accessDenied"), "{response}");
     let message = error_message(&response).unwrap_or_default();
     assert!(
-        message.starts_with("az login failed: AADSTS50076"),
+        message.starts_with("az login failed: \"AADSTS50076"),
         "{message}"
     );
     assert_eq!(sign_in_dirs(state.path())?, Vec::<String>::new());

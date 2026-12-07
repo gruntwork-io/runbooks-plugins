@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use runbooks_plugin_protocol::credential::ErrorKind;
-use runbooks_plugin_transport::{DisplayName, PluginError};
+use runbooks_plugin_transport::{DisplayName, MAX_QUOTED_CHARS, PluginError, quoted};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use time::OffsetDateTime;
@@ -1027,32 +1027,28 @@ fn failure(command: &str, stderr: &[String]) -> PluginError {
     } else {
         (ErrorKind::Internal, "")
     };
-    PluginError::new(
-        kind,
-        format!(
-            "{command} failed: {}.{hint}",
-            error_line(stderr).trim_end_matches('.')
-        ),
-    )
+    let said = error_line(stderr).map_or_else(
+        || "az exited with an error".to_owned(),
+        |line| quoted(line.trim_end_matches('.'), MAX_QUOTED_CHARS),
+    );
+    PluginError::new(kind, format!("{command} failed: {said}.{hint}"))
 }
 
 /// The line that says what went wrong: `az`'s `ERROR:` line, else the first
 /// `<name> ERROR` line of a wrapper such as a mise shim, else the last line
 /// that is not a warning.
-fn error_line(stderr: &[String]) -> &str {
+fn error_line(stderr: &[String]) -> Option<&str> {
     let mut lines = stderr
         .iter()
         .map(|line| line.trim())
         .filter(|line| !line.is_empty());
     if let Some(error) = lines.clone().find_map(|line| line.strip_prefix("ERROR:")) {
-        return error.trim();
+        return Some(error.trim());
     }
     if let Some(error) = lines.clone().find(|line| is_wrapper_error(line)) {
-        return error;
+        return Some(error);
     }
-    lines
-        .rfind(|line| !line.starts_with("WARNING:") && !line.contains("Warning:"))
-        .unwrap_or("az exited with an error")
+    lines.rfind(|line| !line.starts_with("WARNING:") && !line.contains("Warning:"))
 }
 
 /// `<name> ERROR <text>`, where `<name>` is ASCII letters, digits, `_` or `-`.
@@ -1349,9 +1345,17 @@ mod tests {
                 "WARNING: later",
             ]),
         );
-        assert_eq!(error.message(), "az login failed: Something broke.");
+        assert_eq!(error.message(), "az login failed: \"Something broke\".");
         let error = failure("az login", &stderr(&["WARNING: only a warning"]));
         assert_eq!(error.message(), "az login failed: az exited with an error.");
+        let error = failure("az login", &stderr(&["ERROR: Bad\u{1b}[2J\u{202e}news"]));
+        assert_eq!(
+            error.message(),
+            r#"az login failed: "Bad\u{1b}[2J\u{202e}news"."#
+        );
+        let long = format!("ERROR: {}", "x".repeat(1_000_000));
+        let error = failure("az login", &stderr(&[&long]));
+        assert!(error.message().len() < 300, "{}", error.message().len());
         // Without an ERROR: line, the last line that is no Python warning.
         let error = failure(
             "az login",
@@ -1360,7 +1364,10 @@ mod tests {
                 "/opt/az/lib/python3.12/site-packages/x.py:1: UserWarning: deprecated",
             ]),
         );
-        assert_eq!(error.message(), "az login failed: The token is not valid.");
+        assert_eq!(
+            error.message(),
+            "az login failed: \"The token is not valid\"."
+        );
     }
 
     #[test]
@@ -1376,7 +1383,7 @@ mod tests {
         );
         assert_eq!(
             error.message(),
-            "az login failed: mise ERROR No version is set for shim: az."
+            "az login failed: \"mise ERROR No version is set for shim: az\"."
         );
     }
 
@@ -1393,7 +1400,7 @@ mod tests {
         );
         assert_eq!(
             error.message(),
-            "az account list failed: az_wrap-2 ERROR No az installed."
+            "az account list failed: \"az_wrap-2 ERROR No az installed\"."
         );
     }
 
