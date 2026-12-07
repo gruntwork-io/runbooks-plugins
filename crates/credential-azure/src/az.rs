@@ -248,19 +248,7 @@ impl Refusal {
     #[must_use]
     pub fn of(text: &str) -> Option<Self> {
         let text = text.to_lowercase();
-        let by_code = text.split("aadsts").skip(1).find_map(|rest| {
-            let code = rest.split(|c: char| !c.is_ascii_digit()).next()?;
-            match code {
-                "50072" | "50074" | "50076" | "50078" | "50079" | "50158" => Some(Self::NeedsMfa),
-                "50132" | "50173" | "65001" | "70043" | "500133" | "700082" => {
-                    Some(Self::NeedsSignIn)
-                }
-                "50020" | "50034" | "50053" | "50057" | "50059" | "50128" | "53003" | "90002"
-                | "500011" | "530003" | "530032" => Some(Self::NoAccess),
-                _ => None,
-            }
-        });
-        by_code.or_else(|| {
+        Self::by_code(&text).or_else(|| {
             if text.contains("does not exist in tenant")
                 || text.contains("not found in the directory")
             {
@@ -272,6 +260,33 @@ impl Refusal {
                 None
             }
         })
+    }
+
+    /// The refusal lower-case `text` names by its AADSTS code.
+    fn by_code(text: &str) -> Option<Self> {
+        text.split("aadsts").skip(1).find_map(|rest| {
+            let code = rest.split(|c: char| !c.is_ascii_digit()).next()?;
+            match code {
+                "50072" | "50074" | "50076" | "50078" | "50079" | "50158" => Some(Self::NeedsMfa),
+                "50132" | "50173" | "65001" | "70043" | "500133" | "700082" => {
+                    Some(Self::NeedsSignIn)
+                }
+                "50020" | "50034" | "50053" | "50057" | "50059" | "50128" | "53003" | "90002"
+                | "500011" | "530003" | "530032" => Some(Self::NoAccess),
+                _ => None,
+            }
+        })
+    }
+
+    /// An error's kind for this refusal, and what it adds to say.
+    const fn kind(self) -> (ErrorKind, &'static str) {
+        match self {
+            Self::NeedsSignIn => (
+                ErrorKind::Expired,
+                " The Azure CLI sign-in has expired: sign in again.",
+            ),
+            Self::NeedsMfa | Self::NoAccess => (ErrorKind::AccessDenied, ""),
+        }
     }
 }
 
@@ -1125,16 +1140,12 @@ fn failure(command: &str, stderr: &[String]) -> PluginError {
             ErrorKind::Expired,
             " Azure CLI has no consent in this tenant: sign in again to consent, or ask an administrator if only they can.",
         )
+    } else if let Some(refusal) = Refusal::by_code(&text) {
+        refusal.kind()
     } else if says_no_login(&text) {
         (ErrorKind::NotSignedIn, " Sign in again.")
     } else if let Some(refusal) = Refusal::of(&text) {
-        match refusal {
-            Refusal::NeedsSignIn => (
-                ErrorKind::Expired,
-                " The Azure CLI sign-in has expired: sign in again.",
-            ),
-            Refusal::NeedsMfa | Refusal::NoAccess => (ErrorKind::AccessDenied, ""),
-        }
+        refusal.kind()
     } else if has(&["refresh token has expired"]) {
         (
             ErrorKind::Expired,

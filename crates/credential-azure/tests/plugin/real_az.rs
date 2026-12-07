@@ -581,10 +581,11 @@ async fn detect_fetches_the_subscriptions_of_the_persons_login_again() -> TestRe
     Ok(())
 }
 
-/// A local login az says is signed out is not found, one it says expired
-/// answers `expired`, and neither leaves a copy.
+/// A login az says is signed out is not found, and one it says expired
+/// answers `expired` with Azure's code, whether it is the person's own or
+/// an earlier block's. Neither leaves a copy.
 #[tokio::test]
-async fn a_signed_out_local_login_is_not_found_and_an_expired_one_answers() -> TestResult {
+async fn a_signed_out_login_is_not_found_and_an_expired_one_answers() -> TestResult {
     let (scripted, state, local) = (
         ScriptedAz::new()?,
         tempfile::tempdir()?,
@@ -598,25 +599,30 @@ async fn a_signed_out_local_login_is_not_found_and_an_expired_one_answers() -> T
     )]);
     let mut app = App::start(AzurePlugin::new(host, installed(&scripted), now))?;
     app.configure(state.path()).await?;
-    let cli = detect_params(
-        &json!([{"kind": "named", "name": "cli"}]),
-        &json!({}),
-        &json!([]),
-    );
-    for (error, kind) in [
-        ("ERROR: Please run 'az login' to setup account.", None),
-        (
-            "ERROR: AADSTS700082: The refresh token has expired due to inactivity.",
-            Some("expired"),
-        ),
-    ] {
-        scripted.respond("account-get-access-token.err", &format!("{error}\n"))?;
-        let detected = app.call("detect", cli.clone()).await?;
-        assert_eq!(error_kind(&detected), kind, "{error}: {detected}");
-        if kind.is_none() {
-            assert_eq!(at(&detected, "/result/found"), false, "{detected}");
+    let cli = json!({"kind": "named", "name": "cli"});
+    let earlier = json!({"kind": "values", "from": "earlier", "values": {
+        "AZURE_CONFIG_DIR": local.path().to_str().ok_or("not UTF-8")?,
+    }});
+    let signed_out = "ERROR: Please run 'az login' to setup account.";
+    let expired = "ERROR: AADSTS700082: The refresh token has expired due to inactivity.";
+    let both = format!("{expired}\n{}", "Please run 'az login' to setup account.");
+    for source in [cli, earlier] {
+        let detect = detect_params(&json!([source]), &json!({}), &json!([]));
+        for (error, kind) in [
+            (signed_out, None),
+            (expired, Some("expired")),
+            (both.as_str(), Some("expired")),
+        ] {
+            scripted.respond("account-get-access-token.err", &format!("{error}\n"))?;
+            let detected = app.call("detect", detect.clone()).await?;
+            assert_eq!(error_kind(&detected), kind, "{error}: {detected}");
+            let shown = error_message(&detected).map_or_else(
+                || at(&detected, "/result/found") == false,
+                |message| message.contains("AADSTS700082"),
+            );
+            assert!(shown, "{detected}");
+            assert_eq!(sign_in_dirs(state.path())?, Vec::<String>::new());
         }
-        assert_eq!(sign_in_dirs(state.path())?, Vec::<String>::new());
     }
     Ok(())
 }
