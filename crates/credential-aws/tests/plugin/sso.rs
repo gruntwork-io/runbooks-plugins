@@ -740,6 +740,16 @@ async fn env_gets_a_role_fresh_keys_before_its_keys_expire() -> TestResult {
         .filter(|call| call.starts_with("keys"))
         .count();
     assert_eq!(fetched, 2);
+    let checked: Vec<String> = aws
+        .calls()
+        .into_iter()
+        .map(|call| call.access_key_id)
+        .collect();
+    assert_eq!(
+        checked,
+        ["ASIAOLD"],
+        "the role's fresh keys are not checked"
+    );
     Ok(())
 }
 
