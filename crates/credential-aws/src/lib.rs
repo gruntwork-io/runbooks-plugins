@@ -9,9 +9,12 @@
 //!   or the container endpoint, which go direct. Without a `proxy`, calls
 //!   go direct: the environment's proxy variables are the app's to pass.
 //! - **Detection** reads `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
-//!   `AWS_SESSION_TOKEN`, `AWS_REGION` (then `AWS_DEFAULT_REGION`) and
-//!   `AWS_CREDENTIAL_EXPIRATION` from the environment, under a prefix when
-//!   the source has one, or the same names from an earlier block's outputs.
+//!   `AWS_SESSION_TOKEN` and `AWS_CREDENTIAL_EXPIRATION`, else
+//!   `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE` and
+//!   `AWS_ROLE_SESSION_NAME`, and `AWS_REGION`, from the environment, under
+//!   a prefix when the source has one, or from an earlier block's outputs.
+//!   In the environment, `AWS_DEFAULT_REGION` stands in for an unset
+//!   `AWS_REGION`.
 //! - **Sign-in methods**: `credentials`, an access key with its secret and an
 //!   optional session token; `sso`, IAM Identity Center's device
 //!   authorization, approved in the browser, then an account and a role;
