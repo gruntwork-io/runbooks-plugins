@@ -73,9 +73,10 @@ const TENANTS_COMMAND: &str = "az rest /tenants";
 /// A guard against a tenant list that never ends.
 const MAX_TENANT_PAGES: usize = 100;
 
-/// The most tenants kept from Azure's tenant list: `targets` answers them
-/// all in one line, under 1 MiB even with each name and domain a
-/// [`DisplayName`] of 256 four-byte characters.
+/// The most tenants kept from Azure's tenant list. `targets` answers 400 in
+/// one line under 1 MiB, even with each name and domain a [`DisplayName`]
+/// of 256 four-byte characters. The tenants `az account list` holds come on
+/// top, uncapped.
 const MAX_TENANTS: usize = 400;
 
 /// How long the tenant list's pages after the first may take, together, so
