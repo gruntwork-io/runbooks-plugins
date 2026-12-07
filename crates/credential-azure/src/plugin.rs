@@ -8,7 +8,9 @@
 //!   replaces another deletes the other's directory.
 //! - `env` calls `az` only to make the chosen account its default again
 //!   after a `signInTo`, and to renew a federated token read from a file or
-//!   requested. `az` refreshes its other tokens during the run.
+//!   requested. `az` refreshes its other tokens during the run. A federated
+//!   token given as is can't be renewed: once its sign-in expires, `env`
+//!   answers `expired`.
 //! - A service principal signs in through `az` too, so a script's bare `az`
 //!   works; `env` adds its credential for the tools that read it directly.
 
@@ -28,6 +30,7 @@ use runbooks_plugin_protocol::credential::{
 use runbooks_plugin_transport::{CredentialPlugin, PluginError, Prompts, quoted};
 use serde_json::Map;
 use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinSet;
 
@@ -1124,15 +1127,30 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
                 "Choose a tenant and subscription first.",
             ));
         };
-        if let Some(principal) = session.renewal((self.now)()) {
+        let now = (self.now)();
+        if let Some(principal) = session.renewal(now) {
             session.token_expires_at = renew(&self.configured()?.az, &session.dir, principal)
                 .await
                 .map_err(|error| error.context("renewing the federated sign-in"))?;
         }
+        let expires_at = session.expires_at();
+        if let Some(expired) = expires_at.filter(|at| *at <= now) {
+            let at = expired
+                .format(&Rfc3339)
+                .unwrap_or_else(|_| expired.to_string());
+            return Err(PluginError::new(
+                ErrorKind::Expired,
+                format!(
+                    "The federated sign-in expired at {at}. Sign in again with a new federated token."
+                ),
+            ));
+        }
         let values = session.env(chosen);
-        let expires_at = session.expires_at().map(Into::into);
         drop(held);
-        Ok(EnvResult { expires_at, values })
+        Ok(EnvResult {
+            expires_at: expires_at.map(Into::into),
+            values,
+        })
     }
 
     async fn reach(&self, params: ReachParams) -> Result<ReachResult, PluginError> {

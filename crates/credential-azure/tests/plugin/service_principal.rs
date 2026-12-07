@@ -570,6 +570,38 @@ async fn env_renews_a_federated_token_file_or_request_within_the_refresh_window(
     Ok(())
 }
 
+/// A federated token given as is can't be renewed: once its sign-in has
+/// expired, env answers expired.
+#[tokio::test]
+async fn env_answers_expired_once_a_given_federated_token_lapses() -> TestResult {
+    let mut world = World::service_principal()?;
+    world.expires_at = Some(now());
+    let mut fixture = Fixture::new(world, &[]).await?;
+    let typed = fields(&[
+        ("clientId", CLIENT),
+        ("tenantId", CONTOSO),
+        ("federatedToken", FEDERATED_TOKEN),
+    ]);
+    fixture
+        .app
+        .result(
+            "signIn",
+            sign_in_params("service_principal", &typed, &json!({})),
+        )
+        .await?;
+    fixture
+        .app
+        .result(
+            "select",
+            json!({"targets": {"tenant": CONTOSO, "subscription": PROD}}),
+        )
+        .await?;
+    let env = fixture.app.call("env", json!({})).await?;
+    assert_eq!(error_kind(&env), Some("expired"), "{env}");
+    assert_eq!(fixture.logins().len(), 1);
+    Ok(())
+}
+
 /// A renewal az refuses is env's answer.
 #[tokio::test]
 async fn a_refused_renewal_is_envs_answer() -> TestResult {
