@@ -17,8 +17,8 @@ use time::{Duration, OffsetDateTime};
 
 use crate::fake_az::{CLIENT, CONTOSO, Call, DEV, FABRIKAM, FakeAz, PROD, World, tenant_id};
 use crate::support::{
-    App, TestResult, assert_valid, at, detect_params, env_value, error_kind, host, now,
-    refresh_window, sign_in_dirs, sign_in_params,
+    App, TestResult, assert_valid, at, detect_params, env_value, error_kind, error_message, host,
+    now, refresh_window, sign_in_dirs, sign_in_params,
 };
 
 const SECRET: &str = "typed-Secret~value.42";
@@ -307,6 +307,68 @@ async fn a_certificate_is_used_through_the_blocks_own_copy() -> TestResult {
     for name in ["ARM_TENANT_ID", "ARM_CLIENT_SECRET", "AZURE_CLIENT_SECRET"] {
         assert_eq!(env_value(&env, name), None, "{name}");
     }
+    Ok(())
+}
+
+/// A key pasted into the wrong field: the error says what the field takes,
+/// and no line shows the key.
+#[tokio::test]
+async fn a_field_that_holds_the_wrong_thing_is_never_shown() -> TestResult {
+    const SENTINEL: &str = "Sentinel7c1f";
+    // Built at run time: GitGuardian flags a key-shaped literal.
+    let armor = |end: &str| format!("-----{end} PRIVATE KEY-----");
+    let pem = format!("{}\nMII{SENTINEL}\n{}", armor("BEGIN"), armor("END"));
+    let root = if cfg!(windows) { r"C:\" } else { "/" };
+    let mut fixture = Fixture::new(World::service_principal()?, &[]).await?;
+    for (field, value, expected) in [
+        (
+            "tenantId",
+            pem.clone(),
+            "fields.tenantId must be a tenant ID",
+        ),
+        (
+            "clientId",
+            pem.clone(),
+            "fields.clientId must be the app's client ID",
+        ),
+        (
+            "clientCertificatePath",
+            pem.clone(),
+            "fields.clientCertificatePath must be an absolute path",
+        ),
+        (
+            "clientCertificatePath",
+            format!("{pem}.pfx"),
+            "fields.clientCertificatePath: The Azure CLI takes a PEM certificate",
+        ),
+        (
+            "clientCertificatePath",
+            format!("{root}MII{SENTINEL}"),
+            "The certificate could not be copied",
+        ),
+    ] {
+        let mut typed = fields(&[("clientId", CLIENT), ("tenantId", CONTOSO)]);
+        let typed_fields = typed.as_object_mut().ok_or("not an object")?;
+        if field != "clientCertificatePath" {
+            typed_fields.insert("clientSecret".to_owned(), json!(SECRET));
+        }
+        typed_fields.insert(field.to_owned(), json!(value));
+        let response = fixture
+            .app
+            .call(
+                "signIn",
+                sign_in_params("service_principal", &typed, &json!({})),
+            )
+            .await?;
+        assert_eq!(error_kind(&response), Some("invalidParams"), "{response}");
+        let message = error_message(&response).unwrap_or_default();
+        assert!(message.contains(expected), "{expected:?} in {message}");
+    }
+    let written = fixture.app.close().await?;
+    assert!(
+        !written.iter().any(|line| line.contains(SENTINEL)),
+        "{written:?}"
+    );
     Ok(())
 }
 

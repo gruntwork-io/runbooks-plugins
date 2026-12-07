@@ -1,5 +1,7 @@
 //! A call's pins, requirements and fields, parsed into the plugin's types.
-//! Every problem in one call is reported at once, each naming its key.
+//! Every problem in one call is reported at once, each naming its key. A
+//! field's value that does not parse is never shown: it may be a secret
+//! typed into the wrong field.
 
 use std::collections::HashMap;
 
@@ -17,9 +19,7 @@ use crate::describe::{
 };
 use crate::ids::{ClientId, SubscriptionId, TenantId, TenantRef};
 use crate::roles::RoleRequirement;
-use crate::service_principal::{
-    Credential, FederatedToken, Secret, ServicePrincipal, is_pkcs12, pkcs12_message,
-};
+use crate::service_principal::{Credential, FederatedToken, Secret, ServicePrincipal, is_pkcs12};
 
 /// What `detect` and `signIn` check a credential against, before a tenant
 /// domain is resolved.
@@ -130,11 +130,18 @@ pub(crate) fn login_tenant(
     fields: &HashMap<String, String>,
     constraints: &Constraints,
 ) -> Result<Option<TenantRef>, PluginError> {
-    let mut problems = Problems::default();
     let typed = fields
         .get(TENANT_FIELD)
-        .and_then(|value| tenant(value, &format!("fields.{TENANT_FIELD}"), &mut problems));
-    problems.check("signIn")?;
+        .and_then(|value| given(value))
+        .map(|value| {
+            TenantRef::parse(value).ok_or_else(|| {
+                invalid(
+                    "signIn",
+                    &format!("fields.{TENANT_FIELD} must be {TENANT_EXPECTED}"),
+                )
+            })
+        })
+        .transpose()?;
     match (&constraints.tenant, typed) {
         (Some(pin), Some(typed)) if pin != &typed => Err(PluginError::new(
             ErrorKind::PinMismatch,
@@ -164,9 +171,7 @@ pub(crate) fn service_principal(
         || Err(format!("fields.{CLIENT_ID_FIELD} is required")),
         |value| {
             ClientId::parse(value).ok_or_else(|| {
-                format!(
-                    "fields.{CLIENT_ID_FIELD} must be the app's client ID, a GUID, not {value:?}"
-                )
+                format!("fields.{CLIENT_ID_FIELD} must be the app's client ID, a GUID")
             })
         },
     );
@@ -181,12 +186,10 @@ pub(crate) fn service_principal(
         )),
         (Some(secret), None, None) => Ok(Credential::Secret(Secret::new(secret.clone()))),
         (None, Some(path), None) if is_pkcs12(&path) => Err(format!(
-            "fields.{CERTIFICATE_FIELD}: {}",
-            pkcs12_message(&path)
+            "fields.{CERTIFICATE_FIELD}: The Azure CLI takes a PEM certificate, not a PKCS#12 file. Convert it with openssl pkcs12 -in <file> -out <file>.pem -nodes."
         )),
         (None, Some(path), None) if !path.is_absolute() => Err(format!(
-            "fields.{CERTIFICATE_FIELD} must be an absolute path, not {}",
-            path.display()
+            "fields.{CERTIFICATE_FIELD} must be an absolute path to a PEM certificate"
         )),
         (None, Some(path), None) => Ok(Credential::Certificate(path)),
         (None, None, Some(token)) => Ok(Credential::FederatedToken(FederatedToken::Given(
@@ -414,7 +417,7 @@ mod tests {
                     ("tenantId", TENANT),
                     ("clientCertificatePath", "/sp.pfx"),
                 ]),
-                vec!["PEM certificate, not /sp.pfx"],
+                vec!["takes a PEM certificate, not a PKCS#12 file"],
             ),
             (
                 map(&[

@@ -128,8 +128,7 @@ impl StateDir {
                     PluginError::new(
                         ErrorKind::InvalidParams,
                         format!(
-                            "The certificate {} could not be copied ({error}). Give the path of a PEM file you can read.",
-                            from.display()
+                            "The certificate could not be copied ({error}). Give the path of a PEM file you can read."
                         ),
                     )
                 })
@@ -385,7 +384,7 @@ mod tests {
             .err()
             .ok_or("a missing certificate was copied")?;
         assert_eq!(missing.kind(), ErrorKind::InvalidParams);
-        assert!(missing.message().contains("gone.pem"), "{missing}");
+        assert!(!missing.message().contains("gone.pem"), "{missing}");
         Ok(())
     }
 
