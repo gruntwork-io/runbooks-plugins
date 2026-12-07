@@ -15,6 +15,13 @@
 //!   a prefix when the source has one, or from an earlier block's outputs.
 //!   In the environment, `AWS_DEFAULT_REGION` stands in for an unset
 //!   `AWS_REGION`.
+//! - **Names kept out**: `configure` also names `AWS_PROFILE`,
+//!   `AWS_DEFAULT_PROFILE`, `AWS_SECURITY_TOKEN` and `AWS_ACCOUNT_ID`, which
+//!   `env` never returns. Beside the run's keys, a profile name makes AWS
+//!   tools fail when the profile is missing and can change the region, and
+//!   the JavaScript SDK takes the credentials of `AWS_PROFILE`'s profile.
+//!   `AWS_SECURITY_TOKEN` overrides `AWS_SESSION_TOKEN` in boto3 and the CLI,
+//!   and `AWS_ACCOUNT_ID` changes account-based endpoints.
 //! - **Sign-in methods**: `credentials`, an access key with its secret and an
 //!   optional session token; `sso`, IAM Identity Center's device
 //!   authorization, approved in the browser, then an account and a role;

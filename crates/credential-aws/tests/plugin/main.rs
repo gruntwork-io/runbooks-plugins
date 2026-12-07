@@ -755,7 +755,8 @@ fn values_of(env: &Value) -> Result<HashMap<String, Delivered>, Box<dyn Error>> 
 // configure.
 
 #[tokio::test]
-async fn configure_offers_static_keys_the_levels_and_every_name_a_run_gets() -> TestResult {
+async fn configure_offers_static_keys_the_levels_and_every_name_it_sets_or_keeps_out() -> TestResult
+{
     let mut app = App::start(FakeAws::default(), Environment::default()).await?;
     // App::start configured once; a second answer is the same.
     let result = app
@@ -773,7 +774,12 @@ async fn configure_offers_static_keys_the_levels_and_every_name_a_run_gets() -> 
             "AWS_SECRET_ACCESS_KEY",
             "AWS_SESSION_TOKEN",
             "AWS_REGION",
-            "AWS_CREDENTIAL_EXPIRATION"
+            "AWS_CREDENTIAL_EXPIRATION",
+            // Declared, never returned by env.
+            "AWS_PROFILE",
+            "AWS_DEFAULT_PROFILE",
+            "AWS_SECURITY_TOKEN",
+            "AWS_ACCOUNT_ID"
         ])
     );
     let levels: Vec<&str> = result

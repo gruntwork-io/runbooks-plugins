@@ -24,6 +24,14 @@ pub(crate) const NAMES: [&str; 5] = [
     AWS_CREDENTIAL_EXPIRATION,
 ];
 
+/// Names kept out: `configure` declares them and `env` never returns them.
+const KEPT_OUT_NAMES: [&str; 4] = [
+    "AWS_PROFILE",
+    "AWS_DEFAULT_PROFILE",
+    "AWS_SECURITY_TOKEN",
+    "AWS_ACCOUNT_ID",
+];
+
 pub(crate) const ACCESS_KEY_ID: &str = "accessKeyId";
 pub(crate) const SECRET_ACCESS_KEY: &str = "secretAccessKey";
 pub(crate) const SESSION_TOKEN: &str = "sessionToken";
@@ -174,7 +182,11 @@ pub(crate) fn describe(profiles: &[FieldChoicesItem]) -> ConfigureResult {
                 unavailable: None,
             })
             .collect(),
-        names: NAMES.map(str::to_owned).to_vec(),
+        names: NAMES
+            .iter()
+            .chain(&KEPT_OUT_NAMES)
+            .map(|name| (*name).to_owned())
+            .collect(),
         protocol_version: PROTOCOL_VERSION.to_owned(),
         requirements: Vec::new(),
         sources: Vec::new(),
