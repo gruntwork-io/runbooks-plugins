@@ -59,8 +59,10 @@ const MAX_PAGES: usize = 1000;
 /// Calls AWS with the SDK's HTTPS client, built for the [`Network`].
 ///
 /// That is rustls with aws-lc-rs, trusting the platform's roots and the
-/// network's CA bundle, through the network's proxy or none. The
-/// environment's proxy variables are the app's to pass as `proxy`.
+/// network's CA bundle, through the network's proxy or none, but for the
+/// instance's or container's own credential endpoint, which it calls
+/// direct. The environment's proxy variables are the app's to pass as
+/// `proxy`.
 #[derive(Clone)]
 pub struct SdkAws {
     /// Where the IAM Identity Center and Account calls go in place of AWS's
@@ -1646,11 +1648,11 @@ mod tests {
             .write_all(b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
     }
 
-    /// Every service the plugin calls tunnels through the proxy to AWS's
-    /// own endpoint, with the proxy's credentials and never the keys or a
-    /// token. A refusal is a network error.
+    /// STS, SSO OIDC, SSO and Account calls tunnel through the proxy to
+    /// AWS's own endpoint, with the proxy's credentials and never the keys
+    /// or a token. A refusal is a network error.
     #[tokio::test]
-    async fn every_call_tunnels_through_the_proxy_which_never_sees_a_key() -> TestResult {
+    async fn sts_sso_and_account_tunnel_through_the_proxy_which_never_sees_a_key() -> TestResult {
         let (proxy, heads) = refusing_proxy()?;
         let aws = SdkAws::new(&Network {
             ca_bundle: None,

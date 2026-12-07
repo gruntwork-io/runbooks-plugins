@@ -681,7 +681,8 @@ async fn read_bounded(
 impl<A: Aws, C: Clock> CredentialPlugin for AwsPlugin<A, C> {
     /// Takes the block's settings and reaches AWS through the network it
     /// names: `caBundleFile`'s roots beside the platform's, and `proxy` for
-    /// every call. Lists the shared files' profiles as the `profile` field's
+    /// every call but those to the instance's or container's own credential
+    /// endpoint. Lists the shared files' profiles as the `profile` field's
     /// choices. Files that do not parse list none: signing in with a profile
     /// names the line.
     async fn configure(&self, params: ConfigureParams) -> Result<ConfigureResult, PluginError> {
