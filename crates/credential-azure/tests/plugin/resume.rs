@@ -6,9 +6,10 @@ use std::error::Error;
 use std::path::Path;
 
 use runbooks_credential_azure::AzurePlugin;
-use runbooks_credential_azure::az::{DisplayName, Tenant};
+use runbooks_credential_azure::az::Tenant;
 use runbooks_credential_azure::service_principal::{Credential, FederatedToken, Secret};
 use runbooks_plugin_protocol::credential::ErrorKind;
+use runbooks_plugin_transport::DisplayName;
 use runbooks_plugin_transport::PluginError;
 use serde_json::{Map, Value, json};
 

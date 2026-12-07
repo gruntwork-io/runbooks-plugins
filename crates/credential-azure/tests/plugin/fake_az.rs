@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use runbooks_credential_azure::az::{
-    Account, Accounts, Az, AzDir, DeviceCode, DisplayName, Interactive, Listing, Refusal,
-    Subscription, Tenant, Token, TokenError,
+    Account, Accounts, Az, AzDir, DeviceCode, Interactive, Listing, Refusal, Subscription, Tenant,
+    Token, TokenError,
 };
 use runbooks_credential_azure::claims::{Principal, PrincipalKind};
 use runbooks_credential_azure::cloud::Cloud;
@@ -19,7 +19,7 @@ use runbooks_credential_azure::ids::{ObjectId, SubscriptionId, TenantId, TenantR
 use runbooks_credential_azure::service_principal::{Credential, ServicePrincipal};
 use runbooks_credential_azure::{Connect, Network};
 use runbooks_plugin_protocol::credential::ErrorKind;
-use runbooks_plugin_transport::PluginError;
+use runbooks_plugin_transport::{DisplayName, PluginError};
 use time::{Duration, OffsetDateTime};
 use tokio::sync::oneshot;
 

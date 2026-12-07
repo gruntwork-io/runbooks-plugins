@@ -268,7 +268,9 @@ mod tests {
         Pins, Resolution, TenantPin, check_choice, resolve, subscription_targets, tenant_target,
         tenant_targets, visible_tenants,
     };
-    use crate::az::{Accounts, DisplayName, Subscription, Tenant};
+    use runbooks_plugin_transport::DisplayName;
+
+    use crate::az::{Accounts, Subscription, Tenant};
     use crate::ids::{SubscriptionId, TenantId};
 
     type TestResult = Result<(), Box<dyn Error>>;

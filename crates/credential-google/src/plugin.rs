@@ -15,8 +15,8 @@ use runbooks_plugin_protocol::credential::{
     Target, TargetsParams, TargetsResult,
 };
 use runbooks_plugin_transport::{
-    CredentialPlugin, OwnerOnly, PluginError, Prompts, read_ca_bundle, refused_proxy,
-    unusable_ca_bundle,
+    CredentialPlugin, MAX_QUOTED_CHARS, OwnerOnly, PluginError, Prompts, quoted, read_ca_bundle,
+    refused_proxy, unusable_ca_bundle,
 };
 use serde_json::Map;
 use time::OffsetDateTime;
@@ -32,8 +32,8 @@ use crate::files::{self, CREDENTIALS_FILE, REGION_FILE, ReadError};
 use crate::gcloud::{ADC_LOGIN, Configuration, ConfigurationName, Root};
 use crate::oauth::{self, ClientFields, DEFAULT_SCOPES, expand_home};
 use crate::session::{
-    self, Candidate, ChosenConfiguration, ChosenProject, Constraints, MAX_QUOTED_CHARS, PROJECT,
-    Prover, Session, invalid_params, quoted,
+    self, Candidate, ChosenConfiguration, ChosenProject, Constraints, PROJECT, Prover, Session,
+    invalid_params,
 };
 use crate::settings::{
     DEFAULT_REGION, MAX_NAME_BYTES, NotARegion, RegionChoice, Settings, region_field,
