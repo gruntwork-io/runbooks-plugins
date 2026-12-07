@@ -11,7 +11,9 @@ use runbooks_plugin_protocol::credential::{
     EnvValueToItem, ErrorKind, Identity, IdentityWarningsItem, Requirement, SelectParams,
     SelectResult, SignInParams, SignInResult, SignOutResult, Target, TargetsParams, TargetsResult,
 };
-use runbooks_plugin_transport::{CredentialPlugin, PluginError, Prompts, refused_proxy};
+use runbooks_plugin_transport::{
+    CredentialPlugin, PluginError, Prompts, read_ca_bundle, refused_proxy, unusable_ca_bundle,
+};
 use serde_json::Map;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -57,9 +59,6 @@ impl Clock for SystemClock {
 
 /// Makes the [`Aws`] the plugin calls once `configure` says how to reach AWS.
 pub type Connect<A> = Box<dyn Fn(&Network) -> Result<A, NetworkError> + Send + Sync>;
-
-/// The largest `caBundleFile` read.
-const MAX_CA_BUNDLE_BYTES: usize = 1024 * 1024;
 
 /// The longest `WebIdentityToken` STS takes.
 const MAX_WEB_IDENTITY_TOKEN_BYTES: usize = 20_000;
@@ -608,14 +607,6 @@ fn not_signed_in() -> PluginError {
     )
 }
 
-/// The `caBundleFile`'s bytes, up to [`MAX_CA_BUNDLE_BYTES`].
-async fn read_ca_bundle(path: &str) -> Result<Vec<u8>, PluginError> {
-    read_bounded(Path::new(path), MAX_CA_BUNDLE_BYTES, |why| {
-        invalid_params(&format!("caBundleFile {path} {why}"))
-    })
-    .await
-}
-
 /// The OIDC token in a web identity's file, without the whitespace around
 /// it. The plugin's working directory is not the person's, so a relative
 /// path is refused.
@@ -694,7 +685,7 @@ impl<A: Aws, C: Clock> CredentialPlugin for AwsPlugin<A, C> {
         let default_region =
             settings::default_region(&params.settings).map_err(|error| invalid_params(&error))?;
         let ca_bundle = match &params.ca_bundle_file {
-            Some(path) => Some(read_ca_bundle(path).await?),
+            Some(path) => Some(read_ca_bundle(Path::new(path)).await?),
             None => None,
         };
         let network = Network {
@@ -702,10 +693,9 @@ impl<A: Aws, C: Clock> CredentialPlugin for AwsPlugin<A, C> {
             proxy: params.proxy,
         };
         let aws = (self.connect)(&network).map_err(|error| match error {
-            NetworkError::NoCertificate | NetworkError::BadCertificate => invalid_params(&format!(
-                "caBundleFile {} {error}",
-                params.ca_bundle_file.as_deref().unwrap_or_default()
-            )),
+            NetworkError::NoCertificate | NetworkError::BadCertificate => unusable_ca_bundle(
+                Path::new(params.ca_bundle_file.as_deref().unwrap_or_default()),
+            ),
             NetworkError::Proxy => refused_proxy(),
         })?;
         let choices = match read_profiles(profile::file_env(&self.env)).await {
@@ -962,28 +952,26 @@ mod tests {
     use std::time::Duration;
 
     use runbooks_plugin_protocol::credential::ErrorKind;
-
-    use super::read_ca_bundle;
+    use runbooks_plugin_transport::read_ca_bundle;
 
     #[tokio::test]
     async fn a_ca_bundle_must_be_or_link_to_a_regular_file() -> Result<(), Box<dyn Error>> {
         let dir = tempfile::tempdir()?;
         let fifo = dir.path().join("ca.pem");
         crate::fifo::make(&fifo)?;
-        let path = fifo.to_str().ok_or("not UTF-8")?;
         let within = Duration::from_secs(5);
-        let read = crate::fifo::answer(&fifo, within, read_ca_bundle(path)).await?;
+        let read = crate::fifo::answer(&fifo, within, read_ca_bundle(&fifo)).await?;
         assert!(
             matches!(&read, Some(Err(e)) if e.kind() == ErrorKind::InvalidParams && e.message().contains("FIFO")),
             "{read:?}"
         );
 
+        let pem = b"-----BEGIN CERTIFICATE-----\n";
         let file = dir.path().join("bundle");
-        std::fs::write(&file, "pem")?;
+        std::fs::write(&file, pem)?;
         let link = dir.path().join("link.pem");
         std::os::unix::fs::symlink(&file, &link)?;
-        let read = read_ca_bundle(link.to_str().ok_or("not UTF-8")?).await?;
-        assert_eq!(read, b"pem");
+        assert_eq!(read_ca_bundle(&link).await?, pem);
         Ok(())
     }
 }

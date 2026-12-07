@@ -35,7 +35,7 @@ mod plugin;
 mod serve;
 mod wire;
 
-pub use configure::refused_proxy;
+pub use configure::{read_ca_bundle, refused_proxy, unusable_ca_bundle};
 pub use error::{PluginError, ServeError, shown_name};
 pub use owner_only::{OwnerOnly, OwnerOnlyError, PathKind};
 pub use plugin::{CredentialPlugin, Prompts};

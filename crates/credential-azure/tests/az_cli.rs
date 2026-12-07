@@ -975,7 +975,7 @@ async fn a_ca_bundle_az_cannot_use_is_invalid_params() -> TestResult {
     fs::write(&no_certificate, "not a certificate")?;
     let installed = InstalledAz::new(None, Vec::new(), Killer::ChildOnly, os_roots);
     for (file, why) in [
-        (temp.path().join("missing.pem"), "could not be read"),
+        (temp.path().join("missing.pem"), "does not exist"),
         (no_certificate, "holds no PEM certificate"),
     ] {
         let network = Network {

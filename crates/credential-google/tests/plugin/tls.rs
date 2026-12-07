@@ -408,6 +408,22 @@ async fn start(dir: &Path, network: &[(&str, &str)]) -> TestResult<App> {
     Ok(app)
 }
 
+/// A CA bundle is bytes: a comment that is not UTF-8 is not refused.
+#[tokio::test]
+async fn a_ca_bundle_with_a_comment_that_is_not_utf8_is_accepted() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    make_certificates(dir.path())?;
+    let bundle = dir.path().join("latin-1.pem");
+    let ca = fs::read(dir.path().join("ca.pem"))?;
+    fs::write(
+        &bundle,
+        [b"# Autorit\xe9 de test\n".as_slice(), &ca].concat(),
+    )?;
+    let bundle = bundle.to_str().ok_or("a temp dir is UTF-8")?;
+    start(dir.path(), &[("caBundleFile", bundle)]).await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn without_its_ca_a_proxy_that_inspects_tls_is_a_tls_error() -> TestResult {
     let dir = tempfile::tempdir()?;

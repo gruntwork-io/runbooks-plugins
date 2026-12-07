@@ -15,7 +15,8 @@ use runbooks_plugin_protocol::credential::{
     Target, TargetsParams, TargetsResult,
 };
 use runbooks_plugin_transport::{
-    CredentialPlugin, OwnerOnly, PluginError, Prompts, refused_proxy, shown_name,
+    CredentialPlugin, OwnerOnly, PluginError, Prompts, read_ca_bundle, refused_proxy, shown_name,
+    unusable_ca_bundle,
 };
 use serde_json::Map;
 use time::OffsetDateTime;
@@ -46,7 +47,6 @@ const PAGE_SIZE: usize = 1000;
 /// The most pages `targets` reads: a guard against a listing that never
 /// ends, since a page can hold no live project and still name another.
 pub const MAX_PAGES: usize = 1000;
-const MAX_CA_BUNDLE_BYTES: usize = 1024 * 1024;
 
 const SERVICE_ACCOUNT: &str = "service_account";
 const GCLOUD: &str = "gcloud";
@@ -995,21 +995,15 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
         let region = saved_choice(&state_dir).await?;
         let ca_bundle = match &params.ca_bundle_file {
             None => None,
-            Some(path) => Some(
-                files::read_text(Path::new(path), MAX_CA_BUNDLE_BYTES)
-                    .await
-                    .map_err(|error| invalid_params(format!("caBundleFile {path} {error}")))?
-                    .into_bytes(),
-            ),
+            Some(path) => Some(read_ca_bundle(Path::new(path)).await?),
         };
         let network = Network {
             ca_bundle,
             proxy: params.proxy.clone(),
         };
         let api = (self.connect)(&network).map_err(|error| match error {
-            NetworkError::CaBundle => invalid_params(format!(
-                "caBundleFile {} {error}",
-                params.ca_bundle_file.as_deref().unwrap_or_default()
+            NetworkError::CaBundle => unusable_ca_bundle(Path::new(
+                params.ca_bundle_file.as_deref().unwrap_or_default(),
             )),
             NetworkError::Proxy => refused_proxy(),
             NetworkError::Client => PluginError::new(ErrorKind::TlsError, error.to_string()),
