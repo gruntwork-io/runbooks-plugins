@@ -41,13 +41,11 @@ const REGION_VARS: [&str; 3] = [
 ];
 const ZONE_VARS: [&str; 2] = ["CLOUDSDK_COMPUTE_ZONE", "GOOGLE_ZONE"];
 const AUTH_TYPE_OUTPUT: &str = "GOOGLE_AUTH_TYPE";
-/// Credential variables the plugin reads in detection but never sets. Named
-/// so the base environment strips them: Terraform's google provider prefers
-/// `GOOGLE_CREDENTIALS` to `GOOGLE_APPLICATION_CREDENTIALS`, so one left over
-/// from the app's own environment would win over the block's credential.
+/// Variables the plugin reads in detection but never sets, declared so the
+/// person's own values of them stay out of a run with this sign-in.
 const STRIPPED_VARS: [&str; 2] = ["GOOGLE_CREDENTIALS", "GCLOUD_PROJECT"];
 
-/// Every env and output name the plugin may set, for `configure`.
+/// Every name `configure` declares.
 pub(crate) fn names() -> Vec<String> {
     CREDENTIAL_FILE_VARS
         .iter()
