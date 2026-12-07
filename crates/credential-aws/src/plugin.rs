@@ -24,8 +24,8 @@ use tokio::io::AsyncReadExt;
 use crate::aws::{Aws, AwsCredentials, Network, NetworkError, Os, SsoAccount, read_profiles};
 use crate::credential::{Credential, WebIdentity};
 use crate::detect::{
-    AWS_ACCESS_KEY_ID, AWS_CREDENTIAL_EXPIRATION, AWS_REGION, AWS_SECRET_ACCESS_KEY,
-    AWS_SESSION_TOKEN, Environment, parse_sources,
+    AWS_ACCESS_KEY_ID, AWS_CREDENTIAL_EXPIRATION, AWS_DEFAULT_REGION, AWS_REGION,
+    AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN, Environment, parse_sources,
 };
 use crate::error::{self, invalid_params};
 use crate::identity::{ACCOUNT, AccountId, Pins, Principal, ROLE};
@@ -127,7 +127,7 @@ enum Session {
 #[derive(Clone, Debug)]
 struct Ready {
     credentials: AwsCredentials,
-    /// The run's `AWS_REGION`.
+    /// The run's `AWS_REGION` and `AWS_DEFAULT_REGION`.
     region: Region,
     /// AWS said the account has not enabled `region`. False when the check
     /// failed: that says nothing about the region.
@@ -928,6 +928,12 @@ fn env_values(ready: &Ready) -> Result<Vec<EnvValue>, PluginError> {
             |token| EnvValue::new(AWS_SESSION_TOKEN, token.expose(), Sensitive, both()),
         ),
         EnvValue::new(AWS_REGION, ready.region.as_str(), Plain, both()),
+        EnvValue::new(
+            AWS_DEFAULT_REGION,
+            ready.region.as_str(),
+            Plain,
+            vec![EnvValueToItem::Env],
+        ),
     ];
     if let Some(expires_at) = credentials.expires_at {
         let at = expires_at.format(&Rfc3339).map_err(|error| {

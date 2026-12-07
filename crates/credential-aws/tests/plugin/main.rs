@@ -774,6 +774,7 @@ async fn configure_offers_static_keys_the_levels_and_every_name_it_sets_or_keeps
             "AWS_SECRET_ACCESS_KEY",
             "AWS_SESSION_TOKEN",
             "AWS_REGION",
+            "AWS_DEFAULT_REGION",
             "AWS_CREDENTIAL_EXPIRATION",
             // Declared, never returned by env.
             "AWS_PROFILE",
@@ -1072,11 +1073,16 @@ async fn detect_finds_env_keys_and_checks_them_in_the_partition_of_their_region(
         values.get("AWS_REGION"),
         Some(&("us-gov-east-1".to_owned(), false, both))
     );
-    assert_eq!(values.len(), 4);
+    assert_eq!(
+        values.get("AWS_DEFAULT_REGION"),
+        Some(&("us-gov-east-1".to_owned(), false, vec!["env".to_owned()]))
+    );
+    assert_eq!(values.len(), 5);
     Ok(())
 }
 
-/// `AWS_DEFAULT_REGION` stands in for an unset `AWS_REGION`.
+/// `AWS_DEFAULT_REGION` stands in for an unset `AWS_REGION`, and the run
+/// gets the region detection took in both names.
 #[tokio::test]
 async fn detection_takes_aws_region_over_aws_default_region() -> TestResult {
     let keys = [
@@ -1098,8 +1104,9 @@ async fn detection_takes_aws_region_over_aws_default_region() -> TestResult {
         let found = app.detect(json!([{"kind": "env"}]), json!({})).await?;
         assert_eq!(at(&found, "/result/found"), true, "{found}");
         let values = values_of(&app.ok("env", json!({}), "envResult").await?)?;
-        let run_region = values.get("AWS_REGION").map(|(value, ..)| value.as_str());
-        assert_eq!(run_region, Some(region), "{host:?}");
+        let both = ["AWS_REGION", "AWS_DEFAULT_REGION"]
+            .map(|name| values.get(name).map(|(value, ..)| value.as_str()));
+        assert_eq!(both, [Some(region); 2], "{host:?}");
     }
     Ok(())
 }
@@ -1404,6 +1411,10 @@ async fn static_keys_sign_in_and_a_run_gets_them_with_the_chosen_region() -> Tes
         values.get("AWS_REGION"),
         Some(&("ca-central-1".to_owned(), false, both))
     );
+    assert_eq!(
+        values.get("AWS_DEFAULT_REGION"),
+        Some(&("ca-central-1".to_owned(), false, vec!["env".to_owned()]))
+    );
     // No session token: the output is empty and the variable unset.
     assert_eq!(
         values.get("AWS_SESSION_TOKEN"),
@@ -1414,6 +1425,24 @@ async fn static_keys_sign_in_and_a_run_gets_them_with_the_chosen_region() -> Tes
         None,
         "keys that never expire"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_sign_in_without_a_region_gives_both_names_us_east_1_whatever_the_host_has() -> TestResult
+{
+    let aws = FakeAws::default().caller("AKIAKEYS", OTHER_ACCOUNT, USER_ARN)?;
+    let host = environment(&[
+        ("AWS_REGION", "ap-southeast-2"),
+        ("AWS_DEFAULT_REGION", "eu-west-1"),
+    ]);
+    let mut app = App::start(aws, host).await?;
+    app.ok("signIn", keys_sign_in("AKIAKEYS", &[])?, "signInResult")
+        .await?;
+    let values = values_of(&app.ok("env", json!({}), "envResult").await?)?;
+    let both = ["AWS_REGION", "AWS_DEFAULT_REGION"]
+        .map(|name| values.get(name).map(|(value, ..)| value.as_str()));
+    assert_eq!(both, [Some("us-east-1"); 2]);
     Ok(())
 }
 

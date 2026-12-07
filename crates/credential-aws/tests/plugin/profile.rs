@@ -99,6 +99,13 @@ async fn a_profile_with_keys_signs_in_and_a_run_gets_its_region() -> TestResult 
     );
     assert_eq!(values.get("AWS_SESSION_TOKEN").ok_or("no token")?.0, TOKEN);
     assert_eq!(values.get("AWS_REGION").ok_or("no region")?.0, "eu-west-2");
+    assert_eq!(
+        values
+            .get("AWS_DEFAULT_REGION")
+            .ok_or("no default region")?
+            .0,
+        "eu-west-2"
+    );
     Ok(())
 }
 

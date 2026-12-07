@@ -9,18 +9,19 @@ use runbooks_plugin_protocol::credential::{
 };
 
 use crate::detect::{
-    AWS_ACCESS_KEY_ID, AWS_CREDENTIAL_EXPIRATION, AWS_REGION, AWS_SECRET_ACCESS_KEY,
-    AWS_SESSION_TOKEN,
+    AWS_ACCESS_KEY_ID, AWS_CREDENTIAL_EXPIRATION, AWS_DEFAULT_REGION, AWS_REGION,
+    AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN,
 };
 use crate::identity::{ACCOUNT, ROLE};
 use crate::region::{InvalidRegion, Region};
 
-/// Every name a run may get, as env and as outputs.
-pub(crate) const NAMES: [&str; 5] = [
+/// Every name a run may get.
+pub(crate) const NAMES: [&str; 6] = [
     AWS_ACCESS_KEY_ID,
     AWS_SECRET_ACCESS_KEY,
     AWS_SESSION_TOKEN,
     AWS_REGION,
+    AWS_DEFAULT_REGION,
     AWS_CREDENTIAL_EXPIRATION,
 ];
 

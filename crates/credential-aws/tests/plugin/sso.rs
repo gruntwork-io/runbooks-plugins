@@ -130,6 +130,13 @@ async fn sso_shows_the_url_and_code_polls_at_awss_pace_and_takes_the_only_role()
         values.get("AWS_REGION").ok_or("no region")?.0,
         "eu-central-1"
     );
+    assert_eq!(
+        values
+            .get("AWS_DEFAULT_REGION")
+            .ok_or("no default region")?
+            .0,
+        "eu-central-1"
+    );
     assert_eq!(at(&env, "/expiresAt"), IN_AN_HOUR);
     assert_eq!(
         values.get("AWS_CREDENTIAL_EXPIRATION"),
