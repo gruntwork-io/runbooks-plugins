@@ -939,15 +939,6 @@ fn not_signed_in() -> PluginError {
 impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
     async fn configure(&self, params: ConfigureParams) -> Result<ConfigureResult, PluginError> {
         let state_dir = PathBuf::from(&params.state_dir);
-        if !state_dir.is_absolute() {
-            return Err(PluginError::new(
-                ErrorKind::InvalidParams,
-                format!(
-                    "configure: stateDir must be an absolute path, not {:?}",
-                    params.state_dir
-                ),
-            ));
-        }
         let cloud = Cloud::of_settings(&params.settings)?;
         let network = Network {
             ca_bundle_file: params.ca_bundle_file.map(PathBuf::from),

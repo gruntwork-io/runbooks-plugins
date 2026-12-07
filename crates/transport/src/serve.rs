@@ -19,7 +19,7 @@ use tokio::time;
 
 use crate::line::{Line, LineReader};
 use crate::wire::{self, Rejection, Request, RpcMethod};
-use crate::{CredentialPlugin, PluginError, Prompts, ServeError};
+use crate::{CredentialPlugin, PluginError, Prompts, ServeError, configure};
 
 /// The longest line the plugin reads or writes, without its newline.
 ///
@@ -242,6 +242,7 @@ async fn call<P: CredentialPlugin>(
                         ),
                     ));
                 }
+                configure::check(&params)?;
                 let asked = Limits(params.call_timeouts_millis.clone());
                 let answer =
                     within(Some(&asked), method, Box::pin(plugin.configure(params))).await?;

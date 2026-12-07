@@ -97,9 +97,20 @@ fn configure(fault: Fault, params: &Value) -> Result<(), ErrorKind> {
     let zero = object("/callTimeoutsMillis")
         .is_some_and(|limits| limits.values().any(|limit| limit.as_u64() == Some(0)));
     let settings = object("/settings").is_some_and(|settings| !settings.is_empty());
-    let ca_bundle = params.pointer("/caBundleFile").and_then(Value::as_str);
+    let text = |pointer| params.pointer(pointer).and_then(Value::as_str);
+    let relative = !text("/stateDir").is_some_and(|dir| Path::new(dir).is_absolute());
+    let unusable = text("/proxy").is_some_and(|proxy| {
+        !["http://", "https://"].iter().any(|scheme| {
+            proxy
+                .strip_prefix(scheme)
+                .is_some_and(|host| !host.is_empty())
+        })
+    });
+    let ca_bundle = text("/caBundleFile");
     if (zero && keeps(fault, Case::ZeroCallTimeout))
         || (settings && keeps(fault, Case::UnknownSetting))
+        || (relative && keeps(fault, Case::RelativeStateDir))
+        || (unusable && keeps(fault, Case::UnusableProxy))
         || ca_bundle.is_some_and(|path| !ca_bundle_accepted(fault, Path::new(path)))
     {
         return Err(ErrorKind::InvalidParams);

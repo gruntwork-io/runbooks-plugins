@@ -14,7 +14,9 @@ use runbooks_plugin_protocol::credential::{
     RequirementKind, SelectParams, SelectResult, SignInParams, SignInResult, SignOutResult, Source,
     Target, TargetsParams, TargetsResult,
 };
-use runbooks_plugin_transport::{CredentialPlugin, OwnerOnly, PluginError, Prompts, shown_name};
+use runbooks_plugin_transport::{
+    CredentialPlugin, OwnerOnly, PluginError, Prompts, refused_proxy, shown_name,
+};
 use serde_json::Map;
 use time::OffsetDateTime;
 use tokio::time::timeout;
@@ -978,12 +980,6 @@ enum Lookup {
 impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
     async fn configure(&self, params: ConfigureParams) -> Result<ConfigureResult, PluginError> {
         let state_dir = PathBuf::from(&params.state_dir);
-        if !state_dir.is_absolute() {
-            return Err(invalid_params(format!(
-                "stateDir must be an absolute path, not {}",
-                params.state_dir
-            )));
-        }
         let settings = Settings::parse(params.settings)?;
         files::create_private_dir(&state_dir)
             .await
@@ -1015,7 +1011,7 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
                 "caBundleFile {} {error}",
                 params.ca_bundle_file.as_deref().unwrap_or_default()
             )),
-            NetworkError::Proxy => invalid_params(format!("proxy {error}")),
+            NetworkError::Proxy => refused_proxy(),
             NetworkError::Client => PluginError::new(ErrorKind::TlsError, error.to_string()),
         })?;
         let configurations = configuration_choices(&self.host.env, &self.prover(&api)).await;

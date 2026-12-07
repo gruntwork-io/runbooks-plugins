@@ -163,7 +163,8 @@ const CALLER: &str = "runbooks/0.31.0";
 const HANGING_CALLER: &str = "runbooks/hangs";
 
 fn configure_params(protocol_version: &str, caller: &str, limits: &Value) -> Value {
-    json!({"protocolVersion": protocol_version, "caller": caller, "stateDir": "/state/block-1", "callTimeoutsMillis": limits})
+    let state_dir = std::env::temp_dir().join("block-1");
+    json!({"protocolVersion": protocol_version, "caller": caller, "stateDir": state_dir, "callTimeoutsMillis": limits})
 }
 
 /// What Runbooks sends in `callTimeoutsMillis`.
@@ -189,6 +190,8 @@ struct Fake {
     cancelled: Arc<AtomicUsize>,
     /// How long the name of level [`PADDED`]'s target is.
     padding: Arc<AtomicUsize>,
+    /// The configures the fake was called for.
+    configures: Arc<AtomicUsize>,
 }
 
 /// A level whose one target's name is as long as [`Fake::padding`] says.
@@ -226,6 +229,7 @@ fn identity(method: &str) -> Identity {
 
 impl CredentialPlugin for Fake {
     async fn configure(&self, params: ConfigureParams) -> Result<ConfigureResult, PluginError> {
+        self.configures.fetch_add(1, Ordering::SeqCst);
         if params.caller == HANGING_CALLER {
             self.release.notified().await;
         }
@@ -427,6 +431,66 @@ async fn a_plugin_with_no_reach_level_refuses_reach_and_sign_in_to() -> TestResu
         )?;
         let response = app.call(json!(id), method, params).await?;
         assert_error(&response, &json!(id), -32602, "invalidParams");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn configure_refuses_a_relative_state_dir_and_a_proxy_that_is_not_an_http_url() -> TestResult
+{
+    let fake = Fake::default();
+    let configures = Arc::clone(&fake.configures);
+    let mut app = App::start(fake)?;
+    let proxy_refused = "proxy is not an http or https proxy URL";
+    for (id, (name, value, says)) in (1..).zip([
+        (
+            "stateDir",
+            "state",
+            r#"stateDir must be an absolute path, not "state""#,
+        ),
+        (
+            "stateDir",
+            "",
+            r#"stateDir must be an absolute path, not """#,
+        ),
+        ("proxy", "proxy.example.com:3128", proxy_refused),
+        ("proxy", "socks5://proxy.example.com:1080", proxy_refused),
+        ("proxy", "http://", proxy_refused),
+        ("proxy", "https://user:test-proxy-password@", proxy_refused),
+        ("proxy", "http://:3128", proxy_refused),
+        (
+            "proxy",
+            "http://user:test-proxy-password@[::1",
+            proxy_refused,
+        ),
+    ]) {
+        let mut params = configure_params(PROTOCOL_VERSION, CALLER, &runbooks_limits());
+        params
+            .as_object_mut()
+            .ok_or("params are an object")?
+            .insert(name.to_owned(), json!(value));
+        let response = app.call(json!(id), "configure", params).await?;
+        assert_error(&response, &json!(id), -32602, "invalidParams");
+        assert_eq!(at(&response, "/error/message"), says, "{value}");
+    }
+    assert_eq!(configures.load(Ordering::SeqCst), 0);
+
+    for proxy in [
+        "http://proxy.example.com:3128",
+        "HTTPS://user:test-proxy-password@[::1]:3128/",
+    ] {
+        let mut app = App::start(Fake::default())?;
+        let mut params = configure_params(PROTOCOL_VERSION, CALLER, &runbooks_limits());
+        params
+            .as_object_mut()
+            .ok_or("params are an object")?
+            .insert("proxy".to_owned(), json!(proxy));
+        let response = app.call(json!(1), "configure", params).await?;
+        assert_eq!(
+            at(&response, "/result/protocolVersion"),
+            PROTOCOL_VERSION,
+            "{response}"
+        );
     }
     Ok(())
 }

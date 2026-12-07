@@ -11,7 +11,7 @@ use reqwest::header::ACCEPT;
 use reqwest::redirect::Policy;
 use reqwest::{Client, Proxy, Response, StatusCode, Url};
 use runbooks_plugin_protocol::credential::ErrorKind;
-use runbooks_plugin_transport::PluginError;
+use runbooks_plugin_transport::{PluginError, refused_proxy};
 use serde::Deserialize;
 
 use crate::ca_bundle::CaBundle;
@@ -127,9 +127,7 @@ impl IdTokens {
             builder = builder.tls_certs_merge(CaBundle::read(path).await?.certificates);
         }
         if let Some(proxy) = &self.proxy {
-            let proxy = Proxy::all(proxy).map_err(|_invalid| {
-                PluginError::new(ErrorKind::InvalidParams, "proxy is not a proxy URL")
-            })?;
+            let proxy = Proxy::all(proxy).map_err(|_invalid| refused_proxy())?;
             builder = builder.proxy(proxy);
         }
         builder.build().map_err(|_failed| {

@@ -8,7 +8,9 @@
 //! - `configure` comes first: any other call before one has succeeded gets
 //!   error kind `notConfigured`. A `configure` for a protocol version other
 //!   than [`PROTOCOL_VERSION`](runbooks_plugin_protocol::PROTOCOL_VERSION)
-//!   gets `unsupportedProtocolVersion`.
+//!   gets `unsupportedProtocolVersion`. One whose `stateDir` is not absolute,
+//!   or whose `proxy` is not an http or https URL with a host, gets
+//!   `invalidParams` before the plugin sees it.
 //! - A call still running a second before the app's limit on its method,
 //!   from `configure`'s `callTimeoutsMillis`, is cancelled and gets error
 //!   kind `timedOut`. A `configure` is held to the limit it brings.
@@ -23,6 +25,7 @@
 //! The `conformance` feature adds `conformance::check`: the rules every
 //! credential plugin keeps alike, which each plugin runs against its binary.
 
+mod configure;
 #[cfg(feature = "conformance")]
 pub mod conformance;
 mod error;
@@ -32,6 +35,7 @@ mod plugin;
 mod serve;
 mod wire;
 
+pub use configure::refused_proxy;
 pub use error::{PluginError, ServeError, shown_name};
 pub use owner_only::{OwnerOnly, OwnerOnlyError, PathKind};
 pub use plugin::{CredentialPlugin, Prompts};

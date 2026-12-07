@@ -606,7 +606,7 @@ impl App {
         let configured = app
             .call(
                 "configure",
-                json!({"protocolVersion": PROTOCOL_VERSION, "caller": "runbooks/0.31.0", "stateDir": "/state/aws-auth", "callTimeoutsMillis": runbooks_limits()}),
+                json!({"protocolVersion": PROTOCOL_VERSION, "caller": "runbooks/0.31.0", "stateDir": std::env::temp_dir(), "callTimeoutsMillis": runbooks_limits()}),
             )
             .await?;
         assert_valid("configureResult", &at(&configured, "/result"))?;
@@ -706,7 +706,7 @@ impl App {
 
 /// `configure`'s params, with the block's `settings`.
 fn configure_params(settings: &Value) -> Value {
-    json!({"protocolVersion": PROTOCOL_VERSION, "caller": "runbooks/0.31.0", "stateDir": "/state/aws-auth", "callTimeoutsMillis": runbooks_limits(), "settings": settings})
+    json!({"protocolVersion": PROTOCOL_VERSION, "caller": "runbooks/0.31.0", "stateDir": std::env::temp_dir(), "callTimeoutsMillis": runbooks_limits(), "settings": settings})
 }
 
 fn keys_sign_in(access_key_id: &str, extra: &[(&str, &str)]) -> Result<Value, Box<dyn Error>> {
@@ -755,7 +755,7 @@ async fn configure_offers_static_keys_the_levels_and_every_name_a_run_gets() -> 
     let result = app
         .ok(
             "configure",
-            json!({"protocolVersion": PROTOCOL_VERSION, "caller": "runbooks/0.31.0", "stateDir": "/s", "callTimeoutsMillis": runbooks_limits()}),
+            json!({"protocolVersion": PROTOCOL_VERSION, "caller": "runbooks/0.31.0", "stateDir": std::env::temp_dir(), "callTimeoutsMillis": runbooks_limits()}),
             "configureResult",
         )
         .await?;
@@ -1768,7 +1768,7 @@ async fn the_static_keys_method_is_labelled_for_the_form() -> TestResult {
     let result = app
         .ok(
             "configure",
-            json!({"protocolVersion": PROTOCOL_VERSION, "caller": "runbooks/0.31.0", "stateDir": "/s", "callTimeoutsMillis": runbooks_limits()}),
+            json!({"protocolVersion": PROTOCOL_VERSION, "caller": "runbooks/0.31.0", "stateDir": std::env::temp_dir(), "callTimeoutsMillis": runbooks_limits()}),
             "configureResult",
         )
         .await?;

@@ -11,7 +11,7 @@ use runbooks_plugin_protocol::credential::{
     EnvValueToItem, ErrorKind, Identity, IdentityWarningsItem, Requirement, SelectParams,
     SelectResult, SignInParams, SignInResult, SignOutResult, Target, TargetsParams, TargetsResult,
 };
-use runbooks_plugin_transport::{CredentialPlugin, PluginError, Prompts};
+use runbooks_plugin_transport::{CredentialPlugin, PluginError, Prompts, refused_proxy};
 use serde_json::Map;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -706,7 +706,7 @@ impl<A: Aws, C: Clock> CredentialPlugin for AwsPlugin<A, C> {
                 "caBundleFile {} {error}",
                 params.ca_bundle_file.as_deref().unwrap_or_default()
             )),
-            NetworkError::Proxy => invalid_params(&format!("proxy {error}")),
+            NetworkError::Proxy => refused_proxy(),
         })?;
         let choices = match read_profiles(profile::file_env(&self.env)).await {
             Ok(profiles) => profile::choices(&profiles),

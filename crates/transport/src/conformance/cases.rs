@@ -14,6 +14,8 @@ pub(super) enum Case {
     BeforeConfigure,
     UnknownSetting,
     ZeroCallTimeout,
+    RelativeStateDir,
+    UnusableProxy,
     MissingCaBundle,
     CaBundleDirectory,
     CaBundleWithoutCertificate,
@@ -25,11 +27,13 @@ pub(super) enum Case {
     SignOutBeforeSignIn,
 }
 
-pub(super) const CASES: [Case; 13] = [
+pub(super) const CASES: [Case; 15] = [
     Case::AnotherProtocolVersion,
     Case::BeforeConfigure,
     Case::UnknownSetting,
     Case::ZeroCallTimeout,
+    Case::RelativeStateDir,
+    Case::UnusableProxy,
     Case::MissingCaBundle,
     Case::CaBundleDirectory,
     Case::CaBundleWithoutCertificate,
@@ -59,6 +63,10 @@ impl Case {
                 let limits = ("callTimeoutsMillis", json!({"detect": 0}));
                 refuses_configure(plugin, limits, INVALID).await
             }
+            Self::RelativeStateDir => {
+                refuses_configure(plugin, ("stateDir", json!("state")), INVALID).await
+            }
+            Self::UnusableProxy => unusable_proxy(plugin).await,
             Self::MissingCaBundle => {
                 let missing = plugin.dir.join("missing.pem");
                 refuses_ca_bundle(plugin, &missing).await
@@ -100,6 +108,18 @@ async fn refuses_configure(
 ) -> Result<(), Failure> {
     let params = plugin.configure_params([change])?;
     plugin.refuses("configure", params, expected).await
+}
+
+/// `configure` refuses a proxy that is not an http or https URL with a host.
+async fn unusable_proxy(plugin: &mut Plugin) -> Result<(), Failure> {
+    for proxy in [
+        "proxy.example.com:3128",
+        "socks5://proxy.example.com:1080",
+        "http://",
+    ] {
+        refuses_configure(plugin, ("proxy", json!(proxy)), INVALID).await?;
+    }
+    Ok(())
 }
 
 async fn refuses_ca_bundle(plugin: &mut Plugin, path: &Path) -> Result<(), Failure> {
