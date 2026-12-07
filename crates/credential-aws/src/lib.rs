@@ -4,9 +4,10 @@
 //!   and the sign-in's Default Region field name none (us-east-1 when
 //!   unset). Any other setting is refused.
 //! - **Network**: every AWS call trusts `caBundleFile`'s certificates
-//!   beside the platform's roots and goes through `proxy`. Without a
-//!   `proxy`, calls go direct: the environment's proxy variables are the
-//!   app's to pass.
+//!   beside the platform's roots. Calls go through `proxy`, except a role
+//!   profile's calls for its source keys to the instance metadata service
+//!   or the container endpoint, which go direct. Without a `proxy`, calls
+//!   go direct: the environment's proxy variables are the app's to pass.
 //! - **Detection** reads `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
 //!   `AWS_SESSION_TOKEN`, `AWS_REGION` (then `AWS_DEFAULT_REGION`) and
 //!   `AWS_CREDENTIAL_EXPIRATION` from the environment, under a prefix when
