@@ -18,7 +18,7 @@ use runbooks_plugin_protocol::credential::{
     SignOutResult, Target, TargetsParams, TargetsResult,
 };
 use runbooks_plugin_transport::{
-    CredentialPlugin, MAX_LINE_BYTES, PluginError, Prompts, ServeError, serve,
+    CredentialPlugin, MAX_LINE_BYTES, PluginError, Prompts, ServeError, read_ca_bundle, serve,
 };
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, duplex};
@@ -233,6 +233,9 @@ impl CredentialPlugin for Fake {
         if params.caller == HANGING_CALLER {
             self.release.notified().await;
         }
+        if let Some(path) = &params.ca_bundle_file {
+            read_ca_bundle(Path::new(path)).await?;
+        }
         Ok(ConfigureResult {
             cloud: None,
             driver_version: "0.0.0".to_owned(),
@@ -413,17 +416,10 @@ async fn an_unknown_method_is_not_found() -> TestResult {
 async fn a_plugin_with_no_reach_level_refuses_reach_and_sign_in_to() -> TestResult {
     let mut app = App::start(Fake::default())?;
     app.configure().await?;
+    let level = format!("\u{1b}\u{202e}{}", "x".repeat(400_000));
     for (id, method, params) in [
-        (
-            8,
-            "reach",
-            json!({"level": "project", "ids": ["sandbox-1234"]}),
-        ),
-        (
-            9,
-            "signInTo",
-            json!({"level": "project", "id": "sandbox-1234"}),
-        ),
+        (8, "reach", json!({"level": level, "ids": ["sandbox-1234"]})),
+        (9, "signInTo", json!({"level": level, "id": "sandbox-1234"})),
     ] {
         assert_valid(
             &format!("credential.schema.json#/$defs/{method}Params"),
@@ -431,6 +427,13 @@ async fn a_plugin_with_no_reach_level_refuses_reach_and_sign_in_to() -> TestResu
         )?;
         let response = app.call(json!(id), method, params).await?;
         assert_error(&response, &json!(id), -32602, "invalidParams");
+        let message = at(&response, "/error/message");
+        assert!(
+            message
+                .as_str()
+                .is_some_and(|message| message.len() < 200 && !message.contains("xx")),
+            "{message}"
+        );
     }
     Ok(())
 }
@@ -441,28 +444,15 @@ async fn configure_refuses_a_relative_state_dir_and_a_proxy_that_is_not_an_http_
     let fake = Fake::default();
     let configures = Arc::clone(&fake.configures);
     let mut app = App::start(fake)?;
-    let proxy_refused = "proxy is not an http or https proxy URL";
-    for (id, (name, value, says)) in (1..).zip([
-        (
-            "stateDir",
-            "state",
-            r#"stateDir must be an absolute path, not "state""#,
-        ),
-        (
-            "stateDir",
-            "",
-            r#"stateDir must be an absolute path, not """#,
-        ),
-        ("proxy", "proxy.example.com:3128", proxy_refused),
-        ("proxy", "socks5://proxy.example.com:1080", proxy_refused),
-        ("proxy", "http://", proxy_refused),
-        ("proxy", "https://user:test-proxy-password@", proxy_refused),
-        ("proxy", "http://:3128", proxy_refused),
-        (
-            "proxy",
-            "http://user:test-proxy-password@[::1",
-            proxy_refused,
-        ),
+    for (id, (name, value)) in (1..).zip([
+        ("stateDir", "state"),
+        ("stateDir", ""),
+        ("proxy", "proxy.example.com:3128"),
+        ("proxy", "socks5://proxy.example.com:1080"),
+        ("proxy", "http://"),
+        ("proxy", "https://user:test-proxy-password@"),
+        ("proxy", "http://:3128"),
+        ("proxy", "http://user:test-proxy-password@[::1"),
     ]) {
         let mut params = configure_params(PROTOCOL_VERSION, CALLER, &runbooks_limits());
         params
@@ -471,7 +461,13 @@ async fn configure_refuses_a_relative_state_dir_and_a_proxy_that_is_not_an_http_
             .insert(name.to_owned(), json!(value));
         let response = app.call(json!(id), "configure", params).await?;
         assert_error(&response, &json!(id), -32602, "invalidParams");
-        assert_eq!(at(&response, "/error/message"), says, "{value}");
+        let message = at(&response, "/error/message");
+        assert!(
+            message
+                .as_str()
+                .is_some_and(|message| message.starts_with(name)),
+            "{value}: {message}"
+        );
     }
     assert_eq!(configures.load(Ordering::SeqCst), 0);
 
@@ -490,6 +486,47 @@ async fn configure_refuses_a_relative_state_dir_and_a_proxy_that_is_not_an_http_
             at(&response, "/result/protocolVersion"),
             PROTOCOL_VERSION,
             "{response}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn no_error_repeats_a_long_value_from_the_request() -> TestResult {
+    let long = format!(
+        "\u{1b}\n\u{202e}{}{}",
+        "\"".repeat(200_000),
+        "x".repeat(400_000)
+    );
+    let with = |name: &str| -> Result<Value, Box<dyn Error>> {
+        let mut params = configure_params(PROTOCOL_VERSION, CALLER, &runbooks_limits());
+        params
+            .as_object_mut()
+            .ok_or("params are an object")?
+            .insert(name.to_owned(), json!(long));
+        Ok(params)
+    };
+    for (method, params, code, kind) in [
+        ("configure", with("stateDir")?, -32602, "invalidParams"),
+        ("configure", with("proxy")?, -32602, "invalidParams"),
+        ("configure", with("caBundleFile")?, -32602, "invalidParams"),
+        (
+            "configure",
+            with("protocolVersion")?,
+            -32000,
+            "unsupportedProtocolVersion",
+        ),
+        (long.as_str(), json!({}), -32601, "invalidParams"),
+    ] {
+        let mut app = App::start(Fake::default())?;
+        let response = app.call(json!(1), method, params).await?;
+        assert_error(&response, &json!(1), code, kind);
+        let message = at(&response, "/error/message");
+        assert!(
+            message
+                .as_str()
+                .is_some_and(|message| message.len() < 200 && !message.contains("xx")),
+            "{message}"
         );
     }
     Ok(())

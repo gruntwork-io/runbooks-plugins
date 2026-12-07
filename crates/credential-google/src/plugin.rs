@@ -986,10 +986,7 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
             .map_err(|error| {
                 PluginError::new(
                     ErrorKind::Internal,
-                    format!(
-                        "stateDir {} could not be created: {error}",
-                        state_dir.display()
-                    ),
+                    format!("stateDir could not be created: {error}"),
                 )
             })?;
         let region = saved_choice(&state_dir).await?;
@@ -1002,9 +999,7 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
             proxy: params.proxy.clone(),
         };
         let api = (self.connect)(&network).map_err(|error| match error {
-            NetworkError::CaBundle => unusable_ca_bundle(Path::new(
-                params.ca_bundle_file.as_deref().unwrap_or_default(),
-            )),
+            NetworkError::CaBundle => unusable_ca_bundle(),
             NetworkError::Proxy => refused_proxy(),
             NetworkError::Client => PluginError::new(ErrorKind::TlsError, error.to_string()),
         })?;

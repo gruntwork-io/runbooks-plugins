@@ -70,6 +70,22 @@ async fn configure_refuses_a_relative_state_dir() -> TestResult {
 }
 
 #[tokio::test]
+async fn configure_never_shows_a_state_dir_it_cannot_create() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let state_dir = dir.path().join("x".repeat(600_000));
+    let mut app = App::start(&[], &google())?;
+    let params = json!({"protocolVersion": "1", "caller": "runbooks/0.31.0", "stateDir": state_dir.to_str().ok_or("a temp dir is UTF-8")?, "callTimeoutsMillis": runbooks_limits()});
+    let error = app.error("configure", params, "internal").await?;
+    assert!(
+        at(&error, "/message")
+            .as_str()
+            .is_some_and(|m| m.contains("stateDir") && !m.contains("xx")),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_pasted_key_signs_in_as_its_service_account_in_its_project() -> TestResult {
     let dir = tempfile::tempdir()?;
     let google = google();

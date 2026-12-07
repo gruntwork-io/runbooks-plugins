@@ -249,8 +249,14 @@ fn the_binary_answers_over_stdio_and_reports_an_unreachable_aws_as_network() -> 
             "callTimeoutsMillis": runbooks_limits(), "caBundleFile": not_a_bundle, "proxy": proxy}),
     )?;
     assert_eq!(
-        at(&refused, "/error/message"),
-        format!("caBundleFile {not_a_bundle} holds no PEM certificate"),
+        at(&refused, "/error/data/kind"),
+        "invalidParams",
+        "{refused}"
+    );
+    assert!(
+        at(&refused, "/error/message")
+            .as_str()
+            .is_some_and(|message| message.contains("no PEM certificate")),
         "{refused}"
     );
     let certificates = tempfile::tempdir()?;

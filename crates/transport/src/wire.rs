@@ -12,6 +12,8 @@ use runbooks_plugin_protocol::credential::{ErrorKind, SignInPrompt};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+use crate::shown_name;
+
 const SIGN_IN_PROMPT: &str = "signIn.prompt";
 
 /// A credential plugin's methods: a closed set the loop dispatches on.
@@ -113,7 +115,10 @@ pub(crate) fn read_request(line: &[u8]) -> Result<Request, Rejection> {
         return Err(Rejection {
             id: Some(request.id),
             code: RpcErrorCode::METHOD_NOT_FOUND,
-            message: format!("a credential plugin has no method {:?}", request.method),
+            message: format!(
+                "a credential plugin has no method {}",
+                shown_name(&request.method)
+            ),
         });
     };
     Ok(Request {

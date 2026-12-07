@@ -22,12 +22,12 @@ impl CaBundle {
     ///
     /// # Errors
     ///
-    /// `invalidParams` naming `path` when the transport refuses it, or a
-    /// certificate in it does not parse.
+    /// `invalidParams` when the transport refuses it, or a certificate in it
+    /// does not parse.
     pub(crate) async fn read(path: &Path) -> Result<Self, PluginError> {
         let pem = read_ca_bundle(path).await?;
         let certificates =
-            Certificate::from_pem_bundle(&pem).map_err(|_unparsed| unusable_ca_bundle(path))?;
+            Certificate::from_pem_bundle(&pem).map_err(|_unparsed| unusable_ca_bundle())?;
         Ok(Self { pem, certificates })
     }
 }

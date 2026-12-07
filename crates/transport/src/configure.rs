@@ -21,10 +21,7 @@ pub(crate) fn check(params: &ConfigureParams) -> Result<(), PluginError> {
     if !Path::new(&params.state_dir).is_absolute() {
         return Err(PluginError::new(
             ErrorKind::InvalidParams,
-            format!(
-                "stateDir must be an absolute path, not {:?}",
-                params.state_dir
-            ),
+            "stateDir must be an absolute path",
         ));
     }
     match params.proxy.as_deref() {
@@ -66,12 +63,11 @@ fn proxy_host(url: &str) -> Option<&str> {
 ///
 /// # Errors
 ///
-/// `invalidParams` naming `path` when it is not a regular file, cannot be
-/// read, holds more than 1 MiB, or has no line that begins a PEM
-/// certificate.
+/// `invalidParams` when it is not a regular file, cannot be read, holds more
+/// than 1 MiB, or has no line that begins a PEM certificate.
 pub async fn read_ca_bundle(path: &Path) -> Result<Vec<u8>, PluginError> {
     let limit = MAX_CA_BUNDLE_BYTES;
-    let refused = |why: &str| ca_bundle_refused(path, why);
+    let refused = ca_bundle_refused;
     let unreadable = |error: io::Error| refused(&format!("could not be read: {}", error.kind()));
     let unopened = |error: io::Error| {
         if error.kind() == io::ErrorKind::NotFound {
@@ -106,30 +102,42 @@ pub async fn read_ca_bundle(path: &Path) -> Result<Vec<u8>, PluginError> {
     Ok(pem)
 }
 
-/// The error for the `caBundleFile` at `path` when the plugin's HTTP client
-/// cannot parse a certificate in it.
+/// The error for a `caBundleFile` holding a certificate the plugin's HTTP
+/// client cannot parse.
 #[must_use]
-pub fn unusable_ca_bundle(path: &Path) -> PluginError {
-    ca_bundle_refused(path, "holds a certificate that does not parse")
+pub fn unusable_ca_bundle() -> PluginError {
+    ca_bundle_refused("holds a certificate that does not parse")
 }
 
-fn ca_bundle_refused(path: &Path, why: &str) -> PluginError {
-    PluginError::new(
-        ErrorKind::InvalidParams,
-        format!("caBundleFile {} {why}", path.display()),
-    )
+fn ca_bundle_refused(why: &str) -> PluginError {
+    PluginError::new(ErrorKind::InvalidParams, format!("caBundleFile {why}"))
 }
 
 #[cfg(test)]
 mod tests {
     use std::error::Error;
     use std::fs;
+    use std::path::Path;
 
     use runbooks_plugin_protocol::credential::ErrorKind;
 
     use super::read_ca_bundle;
+    use crate::PluginError;
 
     const BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----";
+
+    /// `refused` is `invalidParams` saying `why`, and never shows `path`.
+    fn assert_refused(refused: Option<&PluginError>, path: &Path, why: &str) {
+        let shown = path.to_string_lossy();
+        assert!(
+            refused.is_some_and(|error| {
+                error.kind() == ErrorKind::InvalidParams
+                    && error.message().contains(why)
+                    && !error.message().contains(shown.as_ref())
+            }),
+            "{refused:?}"
+        );
+    }
 
     #[tokio::test]
     async fn a_ca_bundle_is_its_bytes_up_to_1_mib() -> Result<(), Box<dyn Error>> {
@@ -142,16 +150,10 @@ mod tests {
 
         pem.push(b'A');
         fs::write(&path, &pem)?;
-        let refused = read_ca_bundle(&path).await.err();
-        assert_eq!(
-            refused.map(|error| (error.kind(), error.message().to_owned())),
-            Some((
-                ErrorKind::InvalidParams,
-                format!(
-                    "caBundleFile {} is larger than 1048576 bytes",
-                    path.display()
-                )
-            ))
+        assert_refused(
+            read_ca_bundle(&path).await.as_ref().err(),
+            &path,
+            "larger than",
         );
         Ok(())
     }
@@ -167,21 +169,11 @@ mod tests {
         let missing = dir.path().join("missing.pem");
         for (path, why) in [
             (missing.as_path(), "does not exist"),
-            (
-                dir.path(),
-                "is a directory, FIFO, socket or device, not a regular file",
-            ),
+            (dir.path(), "not a regular file"),
             (indented.as_path(), "holds no PEM certificate"),
             (empty.as_path(), "holds no PEM certificate"),
         ] {
-            let refused = read_ca_bundle(path).await.err();
-            assert_eq!(
-                refused.map(|error| (error.kind(), error.message().to_owned())),
-                Some((
-                    ErrorKind::InvalidParams,
-                    format!("caBundleFile {} {why}", path.display())
-                ))
-            );
+            assert_refused(read_ca_bundle(path).await.as_ref().err(), path, why);
         }
         Ok(())
     }

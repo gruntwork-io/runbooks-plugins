@@ -984,12 +984,7 @@ async fn a_ca_bundle_az_cannot_use_is_invalid_params() -> TestResult {
         };
         let refused = installed.connect(&network).await.err().ok_or("connected")?;
         assert_eq!(refused.kind(), ErrorKind::InvalidParams, "{refused}");
-        assert!(
-            refused
-                .message()
-                .starts_with(&format!("caBundleFile {} {why}", file.display())),
-            "{refused}"
-        );
+        assert!(refused.message().contains(why), "{refused}");
     }
     Ok(())
 }

@@ -693,9 +693,7 @@ impl<A: Aws, C: Clock> CredentialPlugin for AwsPlugin<A, C> {
             proxy: params.proxy,
         };
         let aws = (self.connect)(&network).map_err(|error| match error {
-            NetworkError::NoCertificate | NetworkError::BadCertificate => unusable_ca_bundle(
-                Path::new(params.ca_bundle_file.as_deref().unwrap_or_default()),
-            ),
+            NetworkError::NoCertificate | NetworkError::BadCertificate => unusable_ca_bundle(),
             NetworkError::Proxy => refused_proxy(),
         })?;
         let choices = match read_profiles(profile::file_env(&self.env)).await {

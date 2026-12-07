@@ -23,7 +23,8 @@
 //! - Closing standard input stops the loop and cancels every call in flight.
 //!   That is how a sign-in is cancelled.
 //! - Only `env` returns secret values. The transport's own error messages
-//!   never repeat a value from a request.
+//!   repeat nothing from a request but a number, or a name that is an
+//!   identifier of at most 64 bytes.
 //!
 //! The `conformance` feature adds `conformance::check`: the rules every
 //! credential plugin keeps alike, which each plugin runs against its binary.

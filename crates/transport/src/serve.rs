@@ -276,10 +276,7 @@ async fn answer_configure<P: CredentialPlugin>(
     if params.protocol_version != PROTOCOL_VERSION {
         return Err(PluginError::new(
             ErrorKind::UnsupportedProtocolVersion,
-            format!(
-                "protocol version {:?} is not supported: this plugin speaks {PROTOCOL_VERSION:?}",
-                params.protocol_version
-            ),
+            format!("this plugin speaks only protocol version {PROTOCOL_VERSION:?}"),
         ));
     }
     configure::check(&params)?;
