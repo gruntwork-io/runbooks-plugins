@@ -1171,7 +1171,10 @@ fn failure(command: &str, stderr: &[String]) -> PluginError {
     };
     let said = error_line(stderr).map_or_else(
         || "az exited with an error".to_owned(),
-        |line| quoted(line.trim_end_matches('.'), MAX_QUOTED_CHARS),
+        |line| {
+            let line = line.trim_end_matches("Please run:").trim_end();
+            quoted(line.trim_end_matches('.'), MAX_QUOTED_CHARS)
+        },
     );
     PluginError::new(kind, format!("{command} failed: {said}.{hint}"))
 }
@@ -1479,6 +1482,24 @@ mod tests {
             ),
             "{}",
             error.message()
+        );
+    }
+
+    /// An error line that asks to run the command on the next line ends
+    /// before the ask: the message leaves that line out.
+    #[test]
+    fn an_error_line_ends_before_asking_to_run_a_command() {
+        let error = failure(
+            "az account get-access-token",
+            &stderr(&[
+                "ERROR: Interactive authentication is needed. Please run:",
+                "az login --scope https://management.core.windows.net//.default",
+            ]),
+        );
+        assert_eq!(error.kind(), ErrorKind::Expired);
+        assert_eq!(
+            error.message(),
+            "az account get-access-token failed: \"Interactive authentication is needed\". The Azure CLI sign-in has expired: sign in again."
         );
     }
 
