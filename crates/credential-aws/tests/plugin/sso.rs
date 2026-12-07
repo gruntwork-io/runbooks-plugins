@@ -502,15 +502,16 @@ async fn a_role_is_its_id_whole_and_is_shown_safely() -> TestResult {
 }
 
 /// A role name longer than IAM allows is not listed, and is refused without
-/// asking AWS. The limit counts characters.
+/// asking AWS and without showing it whole. The limit counts characters.
 #[tokio::test(start_paused = true)]
 async fn a_role_name_longer_than_iam_allows_is_refused_unasked() -> TestResult {
     let longest = "é".repeat(64);
     let too_long = "r".repeat(65);
+    let hostile = format!("\u{1b}[2J{}", "r".repeat(600_000));
     let aws = FakeAws::default().polls(vec![Ok(approved())]).account(
         ACCOUNT,
         "Production",
-        &["deploy", &longest, &too_long],
+        &["deploy", &longest, &too_long, &hostile],
     )?;
     let mut app = paused(aws.clone()).await?;
     app.ok(
@@ -541,6 +542,11 @@ async fn a_role_name_longer_than_iam_allows_is_refused_unasked() -> TestResult {
         .fails("select", choose(&too_long), "accessDenied")
         .await?;
     assert!(message(&refused)?.contains("64 characters"), "{refused}");
+    let refused = app
+        .fails("select", choose(&hostile), "accessDenied")
+        .await?;
+    let shown = message(&refused)?;
+    assert!(!shown.contains('\u{1b}') && shown.len() < 1_000, "{shown}");
     let asked: Vec<String> = aws
         .sso_log()
         .into_iter()
