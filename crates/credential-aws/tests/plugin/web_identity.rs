@@ -90,6 +90,7 @@ async fn a_web_identity_in_the_environment_is_assumed_and_renewed_from_its_file(
         aws.sso_log(),
         [with("test-oidc-token-1"), with("test-oidc-token-2")]
     );
-    assert_eq!(aws.calls().len(), 2);
+    let checked_in: Vec<String> = aws.calls().into_iter().map(|call| call.region).collect();
+    assert_eq!(checked_in, ["us-gov-west-1"; 2]);
     Ok(())
 }
