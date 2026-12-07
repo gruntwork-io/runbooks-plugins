@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use runbooks_plugin_protocol::credential::{ErrorKind, Identity, IdentityKind, Target};
-use runbooks_plugin_transport::{PluginError, Prompts};
+use runbooks_plugin_transport::{MAX_QUOTED_CHARS, PluginError, Prompts, quoted};
 use time::OffsetDateTime;
 use tokio::time::{Instant, sleep};
 
@@ -20,6 +20,14 @@ pub(crate) const METHOD: &str = "sso";
 
 /// What RFC 8628 adds to the polling interval for each `slow_down`.
 const SLOW_DOWN_STEP: Duration = Duration::from_secs(5);
+
+/// The longest role name IAM allows (`RoleName` in `CreateRole`).
+pub(crate) const MAX_ROLE_NAME_CHARS: usize = 64;
+
+/// Whether `role` is no longer than IAM allows a role name to be.
+pub(crate) fn fits_iam(role: &str) -> bool {
+    role.chars().count() <= MAX_ROLE_NAME_CHARS
+}
 
 /// A person signed in to IAM Identity Center.
 #[derive(Clone, Debug)]
@@ -173,7 +181,7 @@ pub(crate) async fn accounts<A: Aws>(
 }
 
 /// The roles the person may choose in `account`: those IAM Identity Center
-/// gives them that the role pin allows.
+/// gives them that fit IAM's limit and the role pin allows.
 ///
 /// # Errors
 ///
@@ -184,10 +192,11 @@ pub(crate) async fn roles<A: Aws>(
     login: &SsoLogin,
     account: &AccountId,
 ) -> Result<Vec<String>, PluginError> {
-    let all = aws
+    let mut all = aws
         .sso_roles(&login.token, account, &login.sso_region)
         .await
         .map_err(|e| sso_error(&e, &format!("listing your roles in account {account}")))?;
+    all.retain(|role| fits_iam(role));
     if all.is_empty() {
         return Err(PluginError::new(
             ErrorKind::AccessDenied,
@@ -201,6 +210,7 @@ pub(crate) async fn roles<A: Aws>(
     };
     let allowed: Vec<String> = all.into_iter().filter(|role| role == pinned).collect();
     if allowed.is_empty() {
+        let pinned = quoted(pinned, MAX_QUOTED_CHARS);
         return Err(PluginError::new(
             ErrorKind::PinMismatch,
             format!(
@@ -232,6 +242,8 @@ pub(crate) fn check_choice(
     if let (Some(pinned), Some(role)) = (&pins.role, role)
         && pinned != role
     {
+        let pinned = quoted(pinned, MAX_QUOTED_CHARS);
+        let role = quoted(role, MAX_QUOTED_CHARS);
         return Err(PluginError::new(
             ErrorKind::PinMismatch,
             format!("this block needs role {pinned}, not {role}: choose role {pinned}"),
@@ -260,5 +272,28 @@ pub(crate) fn sso_error(error: &AwsError, doing: &str) -> PluginError {
         | AwsErrorKind::TimedOut
         | AwsErrorKind::Tls
         | AwsErrorKind::Unexpected => error::aws(error, doing),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AccountId, Pins, check_choice};
+
+    #[test]
+    fn a_choice_against_a_role_pin_shows_the_pin_safely() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let pins = Pins {
+            account: None,
+            role: Some(format!("dep\u{1b}[2J{}", "y".repeat(5_000))),
+        };
+        let error = check_choice(&pins, &AccountId::parse("123456789012")?, Some("deploy"))
+            .err()
+            .ok_or("a role the pin does not name was chosen")?;
+        let message = error.message();
+        assert!(
+            !message.contains('\u{1b}') && message.len() < 1_000,
+            "{message}"
+        );
+        Ok(())
     }
 }

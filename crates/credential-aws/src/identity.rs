@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 use runbooks_plugin_protocol::credential::{Identity, IdentityKind, Pins as WirePins, Target};
+use runbooks_plugin_transport::{MAX_QUOTED_CHARS, quoted};
 use time::OffsetDateTime;
 
 use crate::aws::CallerIdentity;
@@ -72,7 +73,10 @@ pub(crate) enum InvalidPin {
 pub(crate) enum Mismatch {
     #[error("these credentials are for account {found}, but this block needs account {pinned}")]
     Account { pinned: AccountId, found: AccountId },
-    #[error("these credentials are for {found}, but this block needs role {pinned}")]
+    #[error(
+        "these credentials are for {found}, but this block needs role {}",
+        quoted(.pinned, MAX_QUOTED_CHARS)
+    )]
     Role { pinned: String, found: String },
 }
 
@@ -115,10 +119,10 @@ impl Pins {
         {
             return Err(Mismatch::Role {
                 pinned: pinned.clone(),
-                found: principal
-                    .role
-                    .as_ref()
-                    .map_or_else(|| principal.arn.clone(), |role| format!("role {role}")),
+                found: principal.role.as_ref().map_or_else(
+                    || quoted(&principal.arn, MAX_QUOTED_CHARS),
+                    |role| format!("role {}", quoted(role, MAX_QUOTED_CHARS)),
+                ),
             });
         }
         Ok(())
@@ -276,6 +280,34 @@ mod tests {
         assert_eq!(pins.check(&admin), Ok(()));
         let user = principal("arn:aws:iam::123456789012:user/alice")?;
         assert!(matches!(pins.check(&user), Err(Mismatch::Role { .. })));
+        let odd = Pins {
+            role: Some(format!("Ad\u{1b}[2J{}", "n".repeat(5_000))),
+            ..pins.clone()
+        };
+        let shown = odd.check(&user).err().map(|error| error.to_string());
+        assert!(
+            shown
+                .as_deref()
+                .is_some_and(|shown| !shown.contains('\u{1b}') && shown.len() < 1_000),
+            "{shown:?}"
+        );
+        let long = format!("\u{85}\u{202e}{}", "z".repeat(600_000));
+        for arn in [
+            format!("arn:aws:iam::123456789012:user/{long}"),
+            format!("arn:aws:sts::123456789012:assumed-role/{long}/me"),
+        ] {
+            let shown = pins
+                .check(&principal(&arn)?)
+                .err()
+                .map(|error| error.to_string());
+            assert!(
+                shown.as_deref().is_some_and(|shown| {
+                    !shown.contains(['\u{85}', '\u{202e}']) && shown.len() < 1_000
+                }),
+                "{} bytes",
+                shown.map_or(0, |shown| shown.len())
+            );
+        }
         let other_account = Principal {
             account: AccountId::parse("210987654321")?,
             ..admin

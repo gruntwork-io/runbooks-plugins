@@ -12,7 +12,8 @@ use runbooks_plugin_protocol::credential::{
     SelectResult, SignInParams, SignInResult, SignOutResult, Target, TargetsParams, TargetsResult,
 };
 use runbooks_plugin_transport::{
-    CredentialPlugin, PluginError, Prompts, read_ca_bundle, refused_proxy, unusable_ca_bundle,
+    CredentialPlugin, DisplayName, MAX_QUOTED_CHARS, PluginError, Prompts, quoted, read_ca_bundle,
+    refused_proxy, unusable_ca_bundle,
 };
 use serde_json::Map;
 use time::OffsetDateTime;
@@ -505,6 +506,16 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
         role: String,
     ) -> Result<Ready, PluginError> {
         sso::check_choice(&login.pins, &account, Some(&role))?;
+        if !sso::fits_iam(&role) {
+            return Err(PluginError::new(
+                ErrorKind::AccessDenied,
+                format!(
+                    "there is no role {}: IAM allows no role name longer than {} characters",
+                    quoted(&role, MAX_QUOTED_CHARS),
+                    sso::MAX_ROLE_NAME_CHARS
+                ),
+            ));
+        }
         let credentials = self
             .configured()?
             .aws
@@ -513,7 +524,10 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
             .map_err(|e| {
                 sso::sso_error(
                     &e,
-                    &format!("getting keys for role {role} in account {account}"),
+                    &format!(
+                        "getting keys for role {} in account {account}",
+                        quoted(&role, MAX_QUOTED_CHARS)
+                    ),
                 )
             })?;
         let mut ready = self
@@ -817,8 +831,9 @@ impl<A: Aws, C: Clock> CredentialPlugin for AwsPlugin<A, C> {
                 .await?
                 .into_iter()
                 .map(|role| Target {
-                    id: role.clone(),
-                    name: role,
+                    name: DisplayName::new(&role)
+                        .map_or_else(|| quoted(&role, MAX_QUOTED_CHARS), |name| name.to_string()),
+                    id: role,
                 })
                 .collect()
         };
