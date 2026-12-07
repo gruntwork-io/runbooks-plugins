@@ -2,9 +2,9 @@ use runbooks_credential_google::{OAuthError, TokenRequest};
 use serde_json::{Value, json};
 
 use crate::support::{
-    App, BARE_TOKEN, CLOUD_PLATFORM, SA_ACCESS_TOKEN, SA_EMAIL, TestResult, USER_ACCESS_TOKEN,
-    USER_ADC, USER_CLIENT_SECRET, USER_EMAIL, USER_REFRESH_TOKEN, at, detect, env_value, google,
-    rsa_key, sa_key,
+    App, BARE_TOKEN, CLOUD_PLATFORM, Grant, NOW, SA_ACCESS_TOKEN, SA_EMAIL, TestResult,
+    USER_ACCESS_TOKEN, USER_ADC, USER_CLIENT_SECRET, USER_EMAIL, USER_REFRESH_TOKEN, at, detect,
+    env_value, google, rsa_key, sa_key,
 };
 
 #[tokio::test]
@@ -56,6 +56,37 @@ async fn an_access_token_in_the_environment_is_found_with_its_expiry() -> TestRe
         Some("access_token")
     );
     assert_eq!(at(&env, "/expiresAt"), at(&identity, "/expiresAt"));
+    Ok(())
+}
+
+/// An access token can't be refreshed, so env refuses one whose expiry has
+/// come rather than hand a run a dead token.
+#[tokio::test]
+async fn env_refuses_an_access_token_at_its_expiry() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let google = google();
+    google.grant(
+        "bare",
+        Ok(Grant {
+            access_token: BARE_TOKEN,
+            email: Some(USER_EMAIL),
+            scopes: &[CLOUD_PLATFORM],
+            expires_at: Some(NOW),
+        }),
+    );
+    let env = [
+        ("GOOGLE_OAUTH_ACCESS_TOKEN", BARE_TOKEN),
+        ("GOOGLE_CLOUD_PROJECT", "sandbox-1234"),
+    ];
+    let mut app = App::start(&env, &google)?;
+    app.configure(dir.path()).await?;
+    app.ok("detect", "detectResult", detect(&json!([{"kind": "env"}])))
+        .await?;
+    let error = app.error("env", json!({}), "expired").await?;
+    assert_eq!(
+        at(&error, "/message"),
+        "This access token expired at 2027-01-15T08:00:00Z. Sign in again."
+    );
     Ok(())
 }
 
