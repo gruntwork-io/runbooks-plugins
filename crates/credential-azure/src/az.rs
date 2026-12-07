@@ -1172,11 +1172,21 @@ fn failure(command: &str, stderr: &[String]) -> PluginError {
     let said = error_line(stderr).map_or_else(
         || "az exited with an error".to_owned(),
         |line| {
-            let line = line.trim_end_matches("Please run:").trim_end();
+            let line = before_the_ask(line).trim_end();
             quoted(line.trim_end_matches('.'), MAX_QUOTED_CHARS)
         },
     );
     PluginError::new(kind, format!("{command} failed: {said}.{hint}"))
+}
+
+/// `line` without a trailing `please run:`, in any case.
+fn before_the_ask(line: &str) -> &str {
+    const ASK: &str = "please run:";
+    line.len()
+        .checked_sub(ASK.len())
+        .and_then(|at| line.split_at_checked(at))
+        .filter(|(_, ask)| ask.eq_ignore_ascii_case(ASK))
+        .map_or(line, |(before, _)| before)
 }
 
 /// The line that says what went wrong: `az`'s `ERROR:` line, else the first
@@ -1493,21 +1503,23 @@ mod tests {
     }
 
     /// An error line that asks to run the command on the next line ends
-    /// before the ask: the message leaves that line out.
+    /// before the ask, in any case: the message leaves that line out.
     #[test]
     fn an_error_line_ends_before_asking_to_run_a_command() {
-        let error = failure(
-            "az account get-access-token",
-            &stderr(&[
-                "ERROR: Interactive authentication is needed. Please run:",
-                "az login --scope https://management.core.windows.net//.default",
-            ]),
-        );
-        assert_eq!(error.kind(), ErrorKind::Expired);
-        assert_eq!(
-            error.message(),
-            "az account get-access-token failed: \"Interactive authentication is needed\". The Azure CLI sign-in has expired: sign in again."
-        );
+        for ask in ["Please run:", "please run:"] {
+            let error = failure(
+                "az account get-access-token",
+                &stderr(&[
+                    &format!("ERROR: Interactive authentication is needed. {ask}"),
+                    "az login --scope https://management.core.windows.net//.default",
+                ]),
+            );
+            assert_eq!(error.kind(), ErrorKind::Expired);
+            assert_eq!(
+                error.message(),
+                "az account get-access-token failed: \"Interactive authentication is needed\". The Azure CLI sign-in has expired: sign in again."
+            );
+        }
     }
 
     #[test]
