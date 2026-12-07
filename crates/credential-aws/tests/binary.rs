@@ -1,9 +1,10 @@
-//! Runs the binary that ships, with the real AWS SDK, and no network: its
-//! only route out is the proxy `configure` names, on a loopback port that
-//! refuses every tunnel.
+//! Runs the binary that ships, with the real AWS SDK, and no network: AWS's
+//! endpoints are reached only through the proxy `configure` names, on a
+//! loopback port that refuses every tunnel, and the instance's and
+//! container's credential endpoints are loopback servers.
 
 use std::error::Error;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -11,6 +12,9 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
 
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use serde_json::{Value, json};
 
 #[path = "support/tls.rs"]
@@ -97,23 +101,48 @@ fn is_network_naming(answer: &Value, names: &[&str]) -> bool {
 }
 
 /// A loopback server that answers as the EC2 instance metadata service and
-/// as a container credentials endpoint at `/container`, with `keys` giving
-/// the body each answers for a key id, and each request it got as
-/// "<method> <path>", with its Authorization header if any.
+/// as a container credentials endpoint at `/container`, over HTTPS with
+/// `tls`, with `keys` giving the body each answers for a key id, and each
+/// request it got as "<method> <path>", with its Authorization header if
+/// any.
 fn credential_endpoints(
     keys: fn(&str) -> String,
+    tls: Option<Arc<ServerConfig>>,
 ) -> std::io::Result<(String, Arc<Mutex<Vec<String>>>)> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
-    let url = format!("http://{}", listener.local_addr()?);
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    let url = format!("{scheme}://{}", listener.local_addr()?);
     let got = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&got);
     thread::spawn(move || {
         for stream in listener.incoming() {
-            let _answered: std::io::Result<()> =
-                stream.and_then(|stream| give_keys(&stream, keys, &seen));
+            let _answered: std::io::Result<()> = stream.and_then(|stream| match &tls {
+                Some(config) => {
+                    let connection =
+                        ServerConnection::new(Arc::clone(config)).map_err(std::io::Error::other)?;
+                    let mut tls = StreamOwned::new(connection, stream);
+                    give_keys(&mut tls, keys, &seen)?;
+                    tls.conn.send_close_notify();
+                    tls.flush()
+                }
+                None => give_keys(stream, keys, &seen),
+            });
         }
     });
     Ok((url, got))
+}
+
+/// Serves the test certificate `tls::make_certificates` wrote in `dir`.
+fn tls_server(dir: &Path) -> Result<Arc<ServerConfig>, Box<dyn Error>> {
+    let chain =
+        CertificateDer::pem_file_iter(dir.join("localhost.pem"))?.collect::<Result<Vec<_>, _>>()?;
+    let key = PrivateKeyDer::from_pem_file(dir.join("localhost-key.pem"))?;
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(chain, key)?;
+    Ok(Arc::new(config))
 }
 
 fn keys(id: &str) -> String {
@@ -123,7 +152,7 @@ fn keys(id: &str) -> String {
 }
 
 fn give_keys(
-    mut stream: &TcpStream,
+    stream: impl Read + Write,
     keys: fn(&str) -> String,
     seen: &Mutex<Vec<String>>,
 ) -> std::io::Result<()> {
@@ -157,7 +186,7 @@ fn give_keys(
         .unwrap_or_else(PoisonError::into_inner)
         .push(asked);
     write!(
-        stream,
+        reader.get_mut(),
         "HTTP/1.1 200 OK\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
@@ -327,7 +356,7 @@ fn the_binary_answers_over_stdio_and_reports_an_unreachable_aws_as_network() -> 
 #[test]
 fn a_role_takes_its_keys_from_the_instance_or_container_endpoint_past_the_proxy() -> TestResult {
     let (proxy, asked) = refusing_proxy()?;
-    let (endpoints, got) = credential_endpoints(keys)?;
+    let (endpoints, got) = credential_endpoints(keys, None)?;
     let files = tempfile::tempdir()?;
     let config = files.path().join("config");
     std::fs::write(
@@ -376,6 +405,59 @@ fn a_role_takes_its_keys_from_the_instance_or_container_endpoint_past_the_proxy(
     Ok(())
 }
 
+/// A container endpoint served over HTTPS is trusted through `caBundleFile`,
+/// as AWS's own endpoints are, and not without it.
+#[test]
+fn the_container_endpoint_trusts_the_ca_bundle() -> TestResult {
+    let (proxy, _asked) = refusing_proxy()?;
+    let certificates = tempfile::tempdir()?;
+    tls::make_certificates(certificates.path())?;
+    let (endpoint, got) = credential_endpoints(keys, Some(tls_server(certificates.path())?))?;
+    let files = tempfile::tempdir()?;
+    let config = files.path().join("config");
+    std::fs::write(
+        &config,
+        "[profile container]\nrole_arn = arn:aws:iam::111122223333:role/container-deploy\ncredential_source = EcsContainer\n",
+    )?;
+    let container = format!("{}/container", endpoint.replace("127.0.0.1", "localhost"));
+    let mut child = plugin(&[
+        ("AWS_CONFIG_FILE", config.to_str().ok_or("a UTF-8 path")?),
+        ("AWS_CONTAINER_CREDENTIALS_FULL_URI", &container),
+        ("AWS_CONTAINER_AUTHORIZATION_TOKEN", "container-auth"),
+    ])?;
+    let mut call = speak(&mut child)?;
+    let bundle = certificates.path().join("ca.pem");
+    let bundle = bundle.to_str().ok_or("a UTF-8 path")?;
+    for (id, configure, reached) in [
+        (
+            1,
+            json!({"protocolVersion": "1", "caller": "runbooks/0.31.0", "stateDir": "/unused",
+                "callTimeoutsMillis": runbooks_limits(), "proxy": proxy}),
+            "container credentials",
+        ),
+        (
+            3,
+            json!({"protocolVersion": "1", "caller": "runbooks/0.31.0", "stateDir": "/unused",
+                "callTimeoutsMillis": runbooks_limits(), "proxy": proxy, "caBundleFile": bundle}),
+            "STS",
+        ),
+    ] {
+        let configured = call(id, "configure", configure)?;
+        assert_eq!(at(&configured, "/result/cloud"), "aws", "{configured}");
+        let signed_in = call(
+            id + 1,
+            "signIn",
+            json!({"method": "profile", "fields": {"profile": "container"}, "pins": {}, "requirements": []}),
+        )?;
+        assert!(is_network_naming(&signed_in, &[reached]), "{signed_in}");
+    }
+    assert_eq!(
+        *got.lock().unwrap_or_else(PoisonError::into_inner),
+        ["GET /container container-auth"]
+    );
+    Ok(())
+}
+
 /// A source's failure says which source failed, and repeats neither what
 /// the endpoint answered nor the endpoint's URL.
 #[test]
@@ -385,7 +467,7 @@ fn a_source_that_gives_no_keys_never_repeats_the_endpoint() -> TestResult {
         json!({"Code": "AssumeRoleUnauthorizedAccess", "Message": format!("{MARKER} denied")})
             .to_string()
     }
-    let (endpoints, got) = credential_endpoints(refusal)?;
+    let (endpoints, got) = credential_endpoints(refusal, None)?;
     let files = tempfile::tempdir()?;
     let config = files.path().join("config");
     std::fs::write(
