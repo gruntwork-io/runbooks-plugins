@@ -286,21 +286,27 @@ impl<C: Connect> AzurePlugin<C> {
         found: Found,
         constraints: &Constraints,
     ) -> Result<Option<Session>, PluginError> {
-        if let (Some(TenantRef::Id(pin)), TenantRef::Id(tenant)) =
-            (&constraints.tenant, &found.principal.tenant)
-            && pin != tenant
-        {
-            return Ok(None);
-        }
-        let mut constraints = constraints.clone();
-        if constraints.subscription.is_none() {
-            constraints.subscription = found.subscription;
-        }
-        let session = self
-            .sign_in_service_principal(configured, found.principal, &constraints)
-            .await;
-        // A secret that az refuses is an error the person should see.
-        unusable_is_none(session, &[]).map_err(|error| error.context(&found.variables))
+        let session = async {
+            if let (Some(TenantRef::Id(pin)), TenantRef::Id(tenant)) =
+                (&constraints.tenant, &found.principal.tenant)
+                && pin != tenant
+            {
+                return Err(PluginError::new(
+                    ErrorKind::PinMismatch,
+                    format!("The block pins tenant {pin}, not {tenant}."),
+                ));
+            }
+            let mut constraints = constraints.clone();
+            if constraints.subscription.is_none() {
+                constraints.subscription = found.subscription;
+            }
+            self.sign_in_service_principal(configured, found.principal, &constraints)
+                .await
+        };
+        session
+            .await
+            .map(Some)
+            .map_err(|error| error.context(&found.variables))
     }
 
     /// What an earlier block's outputs hold: each service principal, tried
@@ -414,7 +420,8 @@ async fn keep_or_remove(
 }
 
 /// Why detection found nothing: the first login that lacked a requirement,
-/// since it names what's missing, else the first refusal.
+/// since it names what's missing, else the first other failure, such as a
+/// login the pins rule out.
 #[derive(Default)]
 struct Refusals {
     unmet: Option<PluginError>,
@@ -444,9 +451,8 @@ impl Refusals {
     }
 }
 
-/// A detected credential the block cannot use as it is is not found: one
-/// the pins rule out, or one of `unusable`'s kinds. Any other error is the
-/// answer.
+/// A detected credential of one of `unusable`'s kinds is not found. Any
+/// other error, one the pins rule out too, is the answer.
 fn unusable_is_none(
     session: Result<Session, PluginError>,
     unusable: &[ErrorKind],
@@ -454,7 +460,6 @@ fn unusable_is_none(
     match session {
         Ok(session) => Ok(Some(session)),
         Err(error) => match error.kind() {
-            ErrorKind::PinMismatch => Ok(None),
             kind if unusable.contains(&kind) => Ok(None),
             ErrorKind::ToolMissing
             | ErrorKind::NotConfigured
@@ -462,6 +467,7 @@ fn unusable_is_none(
             | ErrorKind::InvalidParams
             | ErrorKind::NotSignedIn
             | ErrorKind::Expired
+            | ErrorKind::PinMismatch
             | ErrorKind::RequirementNotMet
             | ErrorKind::AccessDenied
             | ErrorKind::InteractionRequired
@@ -560,7 +566,8 @@ async fn establish<A: Az>(
                 subscription: subscription.clone(),
             }
         }
-        Some(_) | None => choose::resolve(&session.tenants, &session.subscriptions, &session.pins)?,
+        Some(_) | None => choose::resolve(&session.tenants, &session.subscriptions, &session.pins)
+            .map_err(|error| error.context(&session.home.name))?,
     };
     session.stage = match resolution {
         Resolution::Chosen {

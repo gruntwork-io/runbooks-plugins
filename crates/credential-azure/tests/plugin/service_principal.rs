@@ -452,10 +452,8 @@ async fn detect_reads_a_service_principal_from_the_prefixed_environment() -> Tes
 
     // A block that pins another tenant never signs it in.
     let pinned = detect_params(&env_source, &json!({"tenant": FABRIKAM}), &json!([]));
-    assert_eq!(
-        fixture.app.result("detect", pinned).await?,
-        json!({"found": false})
-    );
+    let response = fixture.app.call("detect", pinned).await?;
+    assert_eq!(error_kind(&response), Some("pinMismatch"), "{response}");
     assert_eq!(fixture.logins().len(), 1);
 
     let bad = detect_params(
@@ -465,6 +463,44 @@ async fn detect_reads_a_service_principal_from_the_prefixed_environment() -> Tes
     );
     let response = fixture.app.call("detect", bad).await?;
     assert_eq!(error_kind(&response), Some("invalidParams"), "{response}");
+    Ok(())
+}
+
+/// A source the pins rule out gives way to the next. With none left, the
+/// block learns why.
+#[tokio::test]
+async fn a_principal_the_pins_rule_out_gives_way_to_the_next_source() -> TestResult {
+    let vars = [
+        ("ARM_CLIENT_ID", CLIENT),
+        ("ARM_TENANT_ID", FABRIKAM),
+        ("ARM_CLIENT_SECRET", SECRET),
+        ("CI_AZURE_CLIENT_ID", CLIENT),
+        ("CI_AZURE_TENANT_ID", CONTOSO),
+        ("CI_AZURE_CLIENT_SECRET", SECRET),
+        ("CI_AZURE_SUBSCRIPTION_ID", "Dev"),
+    ];
+    let mut fixture = Fixture::new(World::service_principal()?, &vars).await?;
+    let pins = json!({"tenant": CONTOSO});
+    let both = json!([{"kind": "env"}, {"kind": "env", "prefix": "CI_"}]);
+    let detected = fixture
+        .app
+        .result("detect", detect_params(&both, &pins, &json!([])))
+        .await?;
+    assert_eq!(at(&detected, "/identity/targets/subscription/id"), DEV);
+
+    let first = json!([{"kind": "env"}]);
+    let response = fixture
+        .app
+        .call("detect", detect_params(&first, &pins, &json!([])))
+        .await?;
+    assert_eq!(error_kind(&response), Some("pinMismatch"), "{response}");
+    let message = error_message(&response).unwrap_or_default();
+    assert!(
+        message.contains(FABRIKAM) && message.contains(CONTOSO),
+        "{message}"
+    );
+    let tenants: Vec<String> = fixture.logins().into_iter().map(|login| login.2).collect();
+    assert_eq!(tenants, [CONTOSO]);
     Ok(())
 }
 

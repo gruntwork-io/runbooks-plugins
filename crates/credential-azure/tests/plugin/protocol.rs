@@ -445,21 +445,29 @@ async fn detect_finds_nothing_without_a_local_login() -> TestResult {
     Ok(())
 }
 
+/// A login the pins rule out answers why, naming its account and the pin,
+/// and leaves no copy.
 #[tokio::test]
-async fn detect_skips_a_login_the_pins_rule_out_and_leaves_no_copy() -> TestResult {
+async fn detect_answers_pin_mismatch_for_a_login_the_pins_rule_out_and_leaves_no_copy() -> TestResult
+{
     let mut fixture = Fixture::new(World::one_subscription()?).await?;
     fixture.log_in_locally()?;
-    for pins in [
-        json!({"tenant": FABRIKAM}),
-        json!({"subscription": "Staging"}),
+    for (pins, pinned) in [
+        (json!({"tenant": FABRIKAM}), FABRIKAM),
+        (json!({"subscription": "Staging"}), "Staging"),
     ] {
         let params = detect_params(
             &json!([{"kind": "named", "name": "cli"}]),
             &pins,
             &json!([]),
         );
-        let detected = fixture.app.result("detect", params).await?;
-        assert_eq!(detected, json!({"found": false}), "{pins}");
+        let response = fixture.app.call("detect", params).await?;
+        assert_eq!(error_kind(&response), Some("pinMismatch"), "{response}");
+        let message = error_message(&response).unwrap_or_default();
+        assert!(
+            message.contains("ana@contoso.com") && message.contains(pinned),
+            "{message}"
+        );
     }
     assert_eq!(sign_in_dirs(fixture.state.path())?, Vec::<String>::new());
     Ok(())
