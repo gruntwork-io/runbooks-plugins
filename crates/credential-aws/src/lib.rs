@@ -3,32 +3,52 @@
 //! - **Settings**: `defaultRegion`, the run's region when the credential
 //!   and the sign-in's Default Region field name none (us-east-1 when
 //!   unset). Any other setting is refused.
-//! - **Network**: every AWS call trusts `caBundleFile`'s certificates
-//!   beside the platform's roots and goes through `proxy`. Without a
-//!   `proxy`, calls go direct: the environment's proxy variables are the
-//!   app's to pass.
+//! - **Network**: calls to AWS services trust `caBundleFile`'s certificates
+//!   beside the platform's roots. Calls go through `proxy`, except a role
+//!   profile's calls for its source keys to the instance metadata service
+//!   or the container endpoint, which go direct. Without a `proxy`, calls
+//!   go direct: the environment's proxy variables are the app's to pass.
 //! - **Detection** reads `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
-//!   `AWS_SESSION_TOKEN`, `AWS_REGION` (then `AWS_DEFAULT_REGION`) and
-//!   `AWS_CREDENTIAL_EXPIRATION` from the environment, under a prefix when
-//!   the source has one, or the same names from an earlier block's outputs.
+//!   `AWS_SESSION_TOKEN` and `AWS_CREDENTIAL_EXPIRATION`, else
+//!   `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE` and
+//!   `AWS_ROLE_SESSION_NAME`, and `AWS_REGION`, from the environment, under
+//!   a prefix when the source has one, or from an earlier block's outputs.
+//!   In the environment, `AWS_DEFAULT_REGION` stands in for an unset
+//!   `AWS_REGION`.
+//! - **Names kept out**: `configure` also names `AWS_PROFILE`,
+//!   `AWS_DEFAULT_PROFILE`, `AWS_SECURITY_TOKEN` and `AWS_ACCOUNT_ID`, which
+//!   `env` never returns. Beside the run's keys, a profile name makes AWS
+//!   tools fail when the profile is missing and can change the region, and
+//!   the JavaScript SDK takes the credentials of `AWS_PROFILE`'s profile.
+//!   `AWS_SECURITY_TOKEN` overrides `AWS_SESSION_TOKEN` in boto3 and the CLI,
+//!   and `AWS_ACCOUNT_ID` changes account-based endpoints.
 //! - **Sign-in methods**: `credentials`, an access key with its secret and an
 //!   optional session token; `sso`, IAM Identity Center's device
 //!   authorization, approved in the browser, then an account and a role;
 //!   `profile`, a profile from the shared AWS files with static keys or a
 //!   role to assume, found where `AWS_CONFIG_FILE`,
-//!   `AWS_SHARED_CREDENTIALS_FILE` and `HOME` in the plugin's environment say.
+//!   `AWS_SHARED_CREDENTIALS_FILE` and `HOME` in the plugin's environment say,
+//!   or on Windows without `HOME`, `USERPROFILE`, else `HOMEDRIVE` and
+//!   `HOMEPATH`.
 //!   `configure` lists the profiles with keys or a role, sorted, as the
-//!   field's choices; signing in with a profile it did not list is refused.
-//! - Every credential is checked with STS `GetCallerIdentity`, in the home
-//!   region of its region's partition, before it is used. Then Account
-//!   `GetRegionOptStatus` says whether the account has enabled the run's
-//!   region: if not, the identity warns. A check that fails warns of nothing.
+//!   field's choices. When it lists some, signing in with another is
+//!   refused; when it lists none, a sign-in takes any profile the files have.
+//! - The credential a sign-in or detection gives is checked with STS
+//!   `GetCallerIdentity` before it is used, in the home region of the
+//!   partition of the SSO region for an IAM Identity Center role, else of
+//!   the run's region. Then Account `GetRegionOptStatus` says whether the
+//!   account has enabled the run's region: if not, the identity warns. A
+//!   check that fails warns of nothing. Fresh keys `env` gets for an IAM
+//!   Identity Center role are not checked: they are for the account and
+//!   role already checked.
 //! - **Pins** are keyed by level: `account` (`ssoAccountId`) and `role`
-//!   (`ssoRoleName`). A credential that does not match fails with
-//!   `pinMismatch`.
+//!   (`ssoRoleName`). A credential that does not match fails a sign-in
+//!   with `pinMismatch`, and detection passes over it for the next source.
 //! - **A run gets** `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
 //!   `AWS_SESSION_TOKEN` and `AWS_REGION`, as env and as outputs, and
-//!   `AWS_CREDENTIAL_EXPIRATION` when the keys expire.
+//!   `AWS_CREDENTIAL_EXPIRATION` when the keys expire. It also gets
+//!   `AWS_DEFAULT_REGION`, equal to `AWS_REGION`, as env only. Keys without
+//!   a session token give `AWS_SESSION_TOKEN` only as an empty output.
 //!
 //! [`AwsPlugin`] answers the protocol; [`Aws`] is everything it asks AWS.
 

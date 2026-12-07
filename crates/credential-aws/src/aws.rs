@@ -15,6 +15,7 @@ use crate::identity::AccountId;
 use crate::region::Region;
 use crate::secret::Secret;
 
+pub(crate) use aws_runtime::fs_util::Os;
 pub(crate) use profile_file::{PROFILE_FILE_VARIABLES, ProfileSettings, Profiles, read_profiles};
 pub use sdk::SdkAws;
 
@@ -231,7 +232,8 @@ impl CredentialSource {
 pub struct Network {
     /// Roots to trust beside the platform's, in PEM: `caBundleFile`'s bytes.
     pub ca_bundle: Option<Vec<u8>>,
-    /// The proxy every AWS call goes through. It can hold a password, so
+    /// The proxy every call goes through but those to the instance's or
+    /// container's own credential endpoint. It can hold a password, so
     /// neither `Debug` nor an error shows it.
     pub proxy: Option<String>,
 }

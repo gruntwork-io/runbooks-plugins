@@ -9,19 +9,28 @@ use runbooks_plugin_protocol::credential::{
 };
 
 use crate::detect::{
-    AWS_ACCESS_KEY_ID, AWS_CREDENTIAL_EXPIRATION, AWS_REGION, AWS_SECRET_ACCESS_KEY,
-    AWS_SESSION_TOKEN,
+    AWS_ACCESS_KEY_ID, AWS_CREDENTIAL_EXPIRATION, AWS_DEFAULT_REGION, AWS_REGION,
+    AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN,
 };
 use crate::identity::{ACCOUNT, ROLE};
 use crate::region::{InvalidRegion, Region};
 
-/// Every name a run may get, as env and as outputs.
-pub(crate) const NAMES: [&str; 5] = [
+/// Every name a run may get.
+pub(crate) const NAMES: [&str; 6] = [
     AWS_ACCESS_KEY_ID,
     AWS_SECRET_ACCESS_KEY,
     AWS_SESSION_TOKEN,
     AWS_REGION,
+    AWS_DEFAULT_REGION,
     AWS_CREDENTIAL_EXPIRATION,
+];
+
+/// Names kept out: `configure` declares them and `env` never returns them.
+const KEPT_OUT_NAMES: [&str; 4] = [
+    "AWS_PROFILE",
+    "AWS_DEFAULT_PROFILE",
+    "AWS_SECURITY_TOKEN",
+    "AWS_ACCOUNT_ID",
 ];
 
 pub(crate) const ACCESS_KEY_ID: &str = "accessKeyId";
@@ -174,7 +183,11 @@ pub(crate) fn describe(profiles: &[FieldChoicesItem]) -> ConfigureResult {
                 unavailable: None,
             })
             .collect(),
-        names: NAMES.map(str::to_owned).to_vec(),
+        names: NAMES
+            .iter()
+            .chain(&KEPT_OUT_NAMES)
+            .map(|name| (*name).to_owned())
+            .collect(),
         protocol_version: PROTOCOL_VERSION.to_owned(),
         requirements: Vec::new(),
         sources: Vec::new(),

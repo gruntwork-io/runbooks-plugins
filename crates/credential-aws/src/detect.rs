@@ -18,7 +18,7 @@ pub(crate) const AWS_ACCESS_KEY_ID: &str = "AWS_ACCESS_KEY_ID";
 pub(crate) const AWS_SECRET_ACCESS_KEY: &str = "AWS_SECRET_ACCESS_KEY";
 pub(crate) const AWS_SESSION_TOKEN: &str = "AWS_SESSION_TOKEN";
 pub(crate) const AWS_REGION: &str = "AWS_REGION";
-const AWS_DEFAULT_REGION: &str = "AWS_DEFAULT_REGION";
+pub(crate) const AWS_DEFAULT_REGION: &str = "AWS_DEFAULT_REGION";
 /// When temporary keys expire, as the AWS SDKs read it.
 pub(crate) const AWS_CREDENTIAL_EXPIRATION: &str = "AWS_CREDENTIAL_EXPIRATION";
 const AWS_ROLE_ARN: &str = "AWS_ROLE_ARN";
@@ -359,6 +359,7 @@ mod tests {
                 ("AWS_SECRET_ACCESS_KEY", "secret"),
                 ("AWS_SESSION_TOKEN", ""),
                 ("AWS_CREDENTIAL_EXPIRATION", "not a date"),
+                ("AWS_DEFAULT_REGION", "eu-west-1"),
             ]),
             from: "keys".to_owned(),
         };
@@ -374,10 +375,23 @@ mod tests {
             ("values".to_owned(), "keys".to_owned()),
             "the method is values, and the source is the block"
         );
-        assert!(found.region.is_none());
+        assert!(found.region.is_none(), "outputs have no AWS_DEFAULT_REGION");
         let keys = keys(Some(found))?;
         assert!(keys.session_token.is_none());
         assert!(keys.expires_at.is_none());
+
+        let source = DetectSource::Values {
+            values: vars(&[
+                ("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/ci"),
+                ("AWS_WEB_IDENTITY_TOKEN_FILE", "/abs/path/token"),
+            ]),
+            from: "role".to_owned(),
+        };
+        let found = source.read(&Environment::default(), NOW)?;
+        assert!(matches!(
+            found.map(|found| found.credential),
+            Some(Credential::WebIdentity(_))
+        ));
         Ok(())
     }
 

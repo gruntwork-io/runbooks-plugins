@@ -130,6 +130,13 @@ async fn sso_shows_the_url_and_code_polls_at_awss_pace_and_takes_the_only_role()
         values.get("AWS_REGION").ok_or("no region")?.0,
         "eu-central-1"
     );
+    assert_eq!(
+        values
+            .get("AWS_DEFAULT_REGION")
+            .ok_or("no default region")?
+            .0,
+        "eu-central-1"
+    );
     assert_eq!(at(&env, "/expiresAt"), IN_AN_HOUR);
     assert_eq!(
         values.get("AWS_CREDENTIAL_EXPIRATION"),
@@ -202,6 +209,26 @@ async fn without_a_default_region_field_a_run_gets_the_blocks() -> TestResult {
         "{:?}",
         aws.sso_log()
     );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_roles_keys_are_checked_in_the_sso_regions_partition_not_the_runs() -> TestResult {
+    let aws = FakeAws::default()
+        .polls(vec![Ok(approved())])
+        .account(ACCOUNT, "Production", &["deploy"])?
+        .role_keys(ACCOUNT, "deploy", vec![Ok(keys("ASIAGOV", IN_AN_HOUR))])
+        .caller("ASIAGOV", ACCOUNT, SSO_ARN)?;
+    let mut app = paused(aws.clone()).await?;
+    let sign_in = json!({
+        "method": "sso",
+        "fields": {"ssoStartUrl": START_URL, "ssoRegion": "us-gov-east-1", "defaultRegion": "eu-central-1"},
+        "pins": {},
+        "requirements": [],
+    });
+    app.ok("signIn", sign_in, "signInResult").await?;
+    let checked_in: Vec<String> = aws.calls().into_iter().map(|call| call.region).collect();
+    assert_eq!(checked_in, ["us-gov-west-1"]);
     Ok(())
 }
 
@@ -740,6 +767,21 @@ async fn env_gets_a_role_fresh_keys_before_its_keys_expire() -> TestResult {
         .filter(|call| call.starts_with("keys"))
         .count();
     assert_eq!(fetched, 2);
+    let checked: Vec<String> = aws
+        .calls()
+        .into_iter()
+        .map(|call| call.access_key_id)
+        .collect();
+    assert_eq!(
+        checked,
+        ["ASIAOLD"],
+        "the role's fresh keys are not checked"
+    );
+    assert_eq!(
+        aws.region_checks(),
+        ["eu-central-1 with ASIAOLD in us-east-1"],
+        "nor is the run's region asked about again"
+    );
     Ok(())
 }
 

@@ -13,7 +13,7 @@ use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
 use aws_config::profile::{self, ProfileSet};
-use aws_runtime::env_config::file::EnvConfigFiles;
+use aws_runtime::env_config::file::{EnvConfigFileKind, EnvConfigFiles};
 use aws_runtime::fs_util::{Os, home_dir};
 use aws_types::os_shim_internal::{Env, Fs};
 
@@ -119,52 +119,55 @@ pub(crate) struct InvalidProfileFile {
     pub reason: String,
 }
 
-/// Reads and parses the two files where `env` says they are. A file that
-/// is missing or unreadable is empty, as it is to the SDK, and so is one
-/// that is not a regular file: opening a FIFO would wait for a writer.
+/// Reads and parses the two files where `env` says they are on `os`. A
+/// file that is missing or unreadable is empty, as it is to the SDK, and so
+/// is one that is not a regular file: opening a FIFO would wait for a writer.
 ///
 /// # Errors
 ///
 /// [`InvalidProfileFile`] for a file that does not parse.
 pub(crate) async fn read_profiles(
     env: HashMap<String, String>,
+    os: Os,
 ) -> Result<Profiles, InvalidProfileFile> {
     let env = Env::from(env);
     let mut files = HashMap::new();
-    for path in paths(&env) {
-        if let Some(bytes) = read_file(&path).await {
-            files.insert(path.into_os_string(), bytes);
-        }
+    let mut set = EnvConfigFiles::builder();
+    let kinds = [EnvConfigFileKind::Config, EnvConfigFileKind::Credentials];
+    for (kind, path) in kinds.into_iter().zip(paths(&env, os)) {
+        set = match read_file(&path).await {
+            Some(bytes) => {
+                files.insert(path.clone().into_os_string(), bytes);
+                set.with_file(kind, path)
+            }
+            None => set.with_contents(kind, ""),
+        };
     }
-    // `files` holds the default file set at its paths. No AWS_PROFILE in
-    // `env`: the plugin names the profile itself.
-    profile::load(
-        &Fs::from_raw_map(files),
-        &env,
-        &EnvConfigFiles::default(),
-        None,
-    )
-    .await
-    .map(|set| Profiles::from_set(&set))
-    .map_err(|error| {
-        // The file and the line are in the source: "error parsing <path>
-        // on line <n>: <what is wrong>".
-        let mut reason = error.to_string();
-        let mut next = error.source();
-        while let Some(source) = next {
-            reason = format!("{reason}: {source}");
-            next = source.source();
-        }
-        InvalidProfileFile {
-            reason: reason.split_whitespace().collect::<Vec<_>>().join(" "),
-        }
-    })
+    // aws-config reads each file at the path `paths` gave, not at one it
+    // finds itself. No AWS_PROFILE in `env`: the plugin names the profile
+    // itself.
+    profile::load(&Fs::from_raw_map(files), &env, &set.build(), None)
+        .await
+        .map(|set| Profiles::from_set(&set))
+        .map_err(|error| {
+            // The file and the line are in the source: "error parsing <path>
+            // on line <n>: <what is wrong>".
+            let mut reason = error.to_string();
+            let mut next = error.source();
+            while let Some(source) = next {
+                reason = format!("{reason}: {source}");
+                next = source.source();
+            }
+            InvalidProfileFile {
+                reason: reason.split_whitespace().collect::<Vec<_>>().join(" "),
+            }
+        })
 }
 
 /// The two files' paths: each variable, else its default, with a leading
-/// `~` for the home directory, or left as `~` when there is none.
-fn paths(env: &Env) -> [PathBuf; 2] {
-    let home = home_dir(env, Os::real());
+/// `~` for `os`'s home directory, or left as `~` when there is none.
+fn paths(env: &Env, os: Os) -> [PathBuf; 2] {
+    let home = home_dir(env, os);
     [
         ("AWS_CONFIG_FILE", "~/.aws/config"),
         ("AWS_SHARED_CREDENTIALS_FILE", "~/.aws/credentials"),
@@ -196,14 +199,12 @@ async fn read_file(path: &Path) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-    #[cfg(unix)]
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::path::{Path, PathBuf};
 
+    use aws_runtime::fs_util::Os;
     use aws_types::os_shim_internal::Env;
 
-    #[cfg(unix)]
     use super::read_profiles;
     use super::{ProfileSettings, Profiles, paths};
     use crate::secret::Secret;
@@ -232,7 +233,7 @@ mod tests {
             ("AWS_SHARED_CREDENTIALS_FILE", "~/credentials"),
         ]);
         assert_eq!(
-            paths(&env),
+            paths(&env, Os::Unix),
             [
                 PathBuf::from("~user/config"),
                 Path::new("/abs/home").join("credentials")
@@ -243,12 +244,47 @@ mod tests {
     #[test]
     fn without_a_home_directory_tilde_stays_as_written() {
         assert_eq!(
-            paths(&Env::from_slice(&[])),
+            paths(&Env::from_slice(&[]), Os::Unix),
             [
                 Path::new("~").join(".aws").join("config"),
                 Path::new("~").join(".aws").join("credentials")
             ]
         );
+    }
+
+    #[test]
+    fn on_windows_without_home_tilde_is_userprofile_else_homedrive_and_homepath() {
+        let config = |env: &[(&str, &str)], os| paths(&Env::from_slice(env), os)[0].clone();
+        let under = |home: &str| Path::new(home).join(".aws").join("config");
+        let windows = [
+            ("USERPROFILE", r"C:\abs\profile"),
+            ("HOMEDRIVE", "D:"),
+            ("HOMEPATH", r"\abs\path"),
+        ];
+        assert_eq!(config(&windows, Os::Windows), under(r"C:\abs\profile"));
+        assert_eq!(config(&windows[1..], Os::Windows), under(r"D:\abs\path"));
+        let with_home = [("HOME", "/abs/home"), windows[0]];
+        assert_eq!(config(&with_home, Os::Windows), under("/abs/home"));
+        assert_eq!(config(&windows, Os::Unix), under("~"));
+    }
+
+    #[tokio::test]
+    async fn on_windows_the_files_are_read_under_userprofile()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let home = tempfile::tempdir()?;
+        std::fs::create_dir_all(home.path().join(".aws"))?;
+        std::fs::write(
+            home.path().join(".aws").join("config"),
+            "[profile dev]\nregion = us-west-2\n",
+        )?;
+        let env = || HashMap::from([("USERPROFILE".to_owned(), home.path().display().to_string())]);
+        let names = |profiles: &Profiles| profiles.names().map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(names(&read_profiles(env(), Os::Windows).await?), ["dev"]);
+        assert_eq!(
+            names(&read_profiles(env(), Os::Unix).await?),
+            Vec::<String>::new()
+        );
+        Ok(())
     }
 
     /// A FIFO, whose open would wait for a writer, is read as empty. A link
@@ -272,7 +308,7 @@ mod tests {
             ),
         ]);
         let within = std::time::Duration::from_secs(5);
-        let read = crate::fifo::answer(&fifo, within, read_profiles(env)).await?;
+        let read = crate::fifo::answer(&fifo, within, read_profiles(env, Os::Unix)).await?;
         let profiles = read.ok_or("still waiting")??;
         assert_eq!(profiles.names().collect::<Vec<_>>(), ["dev"]);
         Ok(())

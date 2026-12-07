@@ -82,6 +82,13 @@ async fn a_web_identity_in_the_environment_is_assumed_and_renewed_from_its_file(
         values_of(&env)?.get("AWS_ACCESS_KEY_ID").ok_or("no key")?.0,
         "ASIANEW"
     );
+    assert_eq!(
+        values_of(&env)?
+            .get("AWS_DEFAULT_REGION")
+            .ok_or("no default region")?
+            .0,
+        "us-gov-east-1"
+    );
     let now = OffsetDateTime::parse(NOW, &Rfc3339)?.unix_timestamp();
     let with = |token: &str| {
         format!("assume {CI_ROLE} as runbooks-{now} with token {token} in us-gov-west-1")
@@ -90,6 +97,7 @@ async fn a_web_identity_in_the_environment_is_assumed_and_renewed_from_its_file(
         aws.sso_log(),
         [with("test-oidc-token-1"), with("test-oidc-token-2")]
     );
-    assert_eq!(aws.calls().len(), 2);
+    let checked_in: Vec<String> = aws.calls().into_iter().map(|call| call.region).collect();
+    assert_eq!(checked_in, ["us-gov-west-1"; 2]);
     Ok(())
 }
