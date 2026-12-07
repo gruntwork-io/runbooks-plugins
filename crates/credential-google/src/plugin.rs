@@ -14,7 +14,10 @@ use runbooks_plugin_protocol::credential::{
     RequirementKind, SelectParams, SelectResult, SignInParams, SignInResult, SignOutResult, Source,
     Target, TargetsParams, TargetsResult,
 };
-use runbooks_plugin_transport::{CredentialPlugin, OwnerOnly, PluginError, Prompts, shown_name};
+use runbooks_plugin_transport::{
+    CredentialPlugin, MAX_QUOTED_CHARS, OwnerOnly, PluginError, Prompts, quoted, read_ca_bundle,
+    refused_proxy, unusable_ca_bundle,
+};
 use serde_json::Map;
 use time::OffsetDateTime;
 use tokio::time::timeout;
@@ -29,8 +32,8 @@ use crate::files::{self, CREDENTIALS_FILE, REGION_FILE, ReadError};
 use crate::gcloud::{ADC_LOGIN, Configuration, ConfigurationName, Root};
 use crate::oauth::{self, ClientFields, DEFAULT_SCOPES, expand_home};
 use crate::session::{
-    self, Candidate, ChosenConfiguration, ChosenProject, Constraints, MAX_QUOTED_CHARS, PROJECT,
-    Prover, Session, invalid_params, quoted,
+    self, Candidate, ChosenConfiguration, ChosenProject, Constraints, PROJECT, Prover, Session,
+    invalid_params,
 };
 use crate::settings::{
     DEFAULT_REGION, MAX_NAME_BYTES, NotARegion, RegionChoice, Settings, region_field,
@@ -44,7 +47,6 @@ const PAGE_SIZE: usize = 1000;
 /// The most pages `targets` reads: a guard against a listing that never
 /// ends, since a page can hold no live project and still name another.
 pub const MAX_PAGES: usize = 1000;
-const MAX_CA_BUNDLE_BYTES: usize = 1024 * 1024;
 
 const SERVICE_ACCOUNT: &str = "service_account";
 const GCLOUD: &str = "gcloud";
@@ -113,11 +115,6 @@ impl<A> State<A> {
     fn select(&mut self, params: SelectParams) -> Result<SelectResult, PluginError> {
         let mut targets = params.targets;
         let project = targets.remove(PROJECT);
-        if let Some(level) = targets.keys().next() {
-            return Err(invalid_params(format!(
-                "targets has level {level:?}; this plugin's only level is \"project\""
-            )));
-        }
         let Some(project) = project.flatten().filter(|project| !project.is_empty()) else {
             return Err(invalid_params("select needs targets.project"));
         };
@@ -246,11 +243,7 @@ impl<A: GoogleApi> GooglePlugin<A> {
         fields: HashMap<String, String>,
         constraints: &Constraints,
     ) -> Result<Session, PluginError> {
-        let mut fields = MethodFields::new(
-            SERVICE_ACCOUNT,
-            fields,
-            &["key", "keyFile", "project", DEFAULT_REGION],
-        )?;
+        let mut fields = MethodFields(fields);
         let choice = region_field(fields.take_given(DEFAULT_REGION))?;
         let key = fields.take("key").map(Secret::new);
         let key_file = fields.take("keyFile");
@@ -301,11 +294,7 @@ impl<A: GoogleApi> GooglePlugin<A> {
         constraints: &Constraints,
         prompts: &Prompts,
     ) -> Result<Session, PluginError> {
-        let mut fields = MethodFields::new(
-            OAUTH,
-            fields,
-            &["clientId", "clientSecret", "clientFile", DEFAULT_REGION],
-        )?;
+        let mut fields = MethodFields(fields);
         let choice = region_field(fields.take_given(DEFAULT_REGION))?;
         let client = ClientFields {
             id: fields.take("clientId"),
@@ -341,7 +330,7 @@ impl<A: GoogleApi> GooglePlugin<A> {
         fields: HashMap<String, String>,
         constraints: &Constraints,
     ) -> Result<Session, PluginError> {
-        let mut fields = MethodFields::new(GCLOUD, fields, &["configuration", DEFAULT_REGION])?;
+        let mut fields = MethodFields(fields);
         let choice = region_field(fields.take_given(DEFAULT_REGION))?;
         let requested = fields.take_given("configuration");
         let root = Root::resolve(&self.host.env).ok_or_else(|| {
@@ -644,33 +633,11 @@ impl Refusals {
     }
 }
 
-/// A method's fields, refused if any is unknown. An empty field is absent,
-/// except to [`MethodFields::take_given`].
+/// A method's fields. An empty field is absent, except to
+/// [`MethodFields::take_given`].
 struct MethodFields(HashMap<String, String>);
 
 impl MethodFields {
-    fn new(
-        method: &str,
-        fields: HashMap<String, String>,
-        known: &[&str],
-    ) -> Result<Self, PluginError> {
-        let mut unknown: Vec<&str> = fields
-            .keys()
-            .map(String::as_str)
-            .filter(|name| !known.contains(name))
-            .map(shown_name)
-            .collect();
-        if !unknown.is_empty() {
-            unknown.sort_unstable();
-            return Err(invalid_params(format!(
-                "{method} has no field {}; its fields are {}",
-                unknown.join(", "),
-                known.join(", ")
-            )));
-        }
-        Ok(Self(fields))
-    }
-
     fn take(&mut self, name: &str) -> Option<String> {
         self.take_given(name).filter(|value| !value.is_empty())
     }
@@ -978,44 +945,27 @@ enum Lookup {
 impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
     async fn configure(&self, params: ConfigureParams) -> Result<ConfigureResult, PluginError> {
         let state_dir = PathBuf::from(&params.state_dir);
-        if !state_dir.is_absolute() {
-            return Err(invalid_params(format!(
-                "stateDir must be an absolute path, not {}",
-                params.state_dir
-            )));
-        }
         let settings = Settings::parse(params.settings)?;
         files::create_private_dir(&state_dir)
             .await
             .map_err(|error| {
                 PluginError::new(
                     ErrorKind::Internal,
-                    format!(
-                        "stateDir {} could not be created: {error}",
-                        state_dir.display()
-                    ),
+                    format!("stateDir could not be created: {error}"),
                 )
             })?;
         let region = saved_choice(&state_dir).await?;
         let ca_bundle = match &params.ca_bundle_file {
             None => None,
-            Some(path) => Some(
-                files::read_text(Path::new(path), MAX_CA_BUNDLE_BYTES)
-                    .await
-                    .map_err(|error| invalid_params(format!("caBundleFile {path} {error}")))?
-                    .into_bytes(),
-            ),
+            Some(path) => Some(read_ca_bundle(Path::new(path)).await?),
         };
         let network = Network {
             ca_bundle,
             proxy: params.proxy.clone(),
         };
         let api = (self.connect)(&network).map_err(|error| match error {
-            NetworkError::CaBundle => invalid_params(format!(
-                "caBundleFile {} {error}",
-                params.ca_bundle_file.as_deref().unwrap_or_default()
-            )),
-            NetworkError::Proxy => invalid_params(format!("proxy {error}")),
+            NetworkError::CaBundle => unusable_ca_bundle(),
+            NetworkError::Proxy => refused_proxy(),
             NetworkError::Client => PluginError::new(ErrorKind::TlsError, error.to_string()),
         })?;
         let configurations = configuration_choices(&self.host.env, &self.prover(&api)).await;
@@ -1134,13 +1084,7 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
         Ok(SignInResult(session.identity()))
     }
 
-    async fn targets(&self, params: TargetsParams) -> Result<TargetsResult, PluginError> {
-        if params.level != PROJECT {
-            return Err(invalid_params(format!(
-                "targets has level {:?}; this plugin's only level is \"project\"",
-                params.level
-            )));
-        }
+    async fn targets(&self, _params: TargetsParams) -> Result<TargetsResult, PluginError> {
         let api = self.configured()?.api;
         let session = self.session()?;
         let origin = Origin::of(&session.credential);

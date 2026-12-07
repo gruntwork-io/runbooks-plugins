@@ -57,6 +57,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     write_types(&out_dir.join("base.rs"), &base_settings, &base)?;
 
     let mut credential_settings = settings()?;
+    credential_settings.with_patch(
+        "ConfigureParams",
+        TypeSpacePatch::default()
+            .with_derive("PartialEq")
+            .with_derive("Eq"),
+    );
     let mut defs = Map::new();
     for (name, schema) in object(base)? {
         let copy = prefixed("base", &name);

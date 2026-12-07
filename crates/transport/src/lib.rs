@@ -8,7 +8,17 @@
 //! - `configure` comes first: any other call before one has succeeded gets
 //!   error kind `notConfigured`. A `configure` for a protocol version other
 //!   than [`PROTOCOL_VERSION`](runbooks_plugin_protocol::PROTOCOL_VERSION)
-//!   gets `unsupportedProtocolVersion`.
+//!   gets `unsupportedProtocolVersion`. One whose `stateDir` is not absolute,
+//!   or whose `proxy` is not an http or https URL with a host, gets
+//!   `invalidParams` before the plugin sees it.
+//! - Configures run one at a time. Once one has succeeded, a later one with
+//!   other params gets `invalidParams`; one with the same params is answered
+//!   by the plugin again.
+//! - A call that names a level, sign-in method or field the first successful
+//!   `configure` did not declare gets `invalidParams` before the plugin sees
+//!   it. So does `typed` at a level without it, null in `select` at a level
+//!   that is not optional, a `select` that names no level, and `reach` or
+//!   `signInTo` at a level without `reach`.
 //! - A call still running a second before the app's limit on its method,
 //!   from `configure`'s `callTimeoutsMillis`, is cancelled and gets error
 //!   kind `timedOut`. A `configure` is held to the limit it brings.
@@ -18,16 +28,27 @@
 //! - Closing standard input stops the loop and cancels every call in flight.
 //!   That is how a sign-in is cancelled.
 //! - Only `env` returns secret values. The transport's own error messages
-//!   never repeat a value from a request.
+//!   repeat nothing from a request but a number, or a name that is an
+//!   identifier of at most 64 bytes.
+//!
+//! The `conformance` feature adds `conformance::check`: the rules every
+//! credential plugin keeps alike, which each plugin runs against its binary.
 
+mod configure;
+#[cfg(feature = "conformance")]
+pub mod conformance;
+mod declared;
 mod error;
 mod line;
 mod owner_only;
 mod plugin;
 mod serve;
+mod untrusted;
 mod wire;
 
+pub use configure::{read_ca_bundle, refused_proxy, unusable_ca_bundle};
 pub use error::{PluginError, ServeError, shown_name};
 pub use owner_only::{OwnerOnly, OwnerOnlyError, PathKind};
 pub use plugin::{CredentialPlugin, Prompts};
 pub use serve::{MAX_LINE_BYTES, serve, serve_stdio};
+pub use untrusted::{DisplayName, MAX_QUOTED_CHARS, listed, quoted};

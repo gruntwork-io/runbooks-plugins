@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 use runbooks_plugin_protocol::credential::{Identity, IdentityKind, Pins as WirePins, Target};
+use runbooks_plugin_transport::{MAX_QUOTED_CHARS, quoted};
 use time::OffsetDateTime;
 
 use crate::aws::CallerIdentity;
@@ -61,8 +62,6 @@ pub(crate) struct Pins {
 /// A pin the protocol params name wrongly.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum InvalidPin {
-    #[error("pins has level {level:?}, but AWS's levels are account and role")]
-    UnknownLevel { level: String },
     #[error("the account pin is invalid: {0}")]
     Account(#[from] InvalidAccountId),
     #[error("the role pin is empty")]
@@ -74,29 +73,30 @@ pub(crate) enum InvalidPin {
 pub(crate) enum Mismatch {
     #[error("these credentials are for account {found}, but this block needs account {pinned}")]
     Account { pinned: AccountId, found: AccountId },
-    #[error("these credentials are for {found}, but this block needs role {pinned}")]
+    #[error(
+        "these credentials are for {found}, but this block needs role {}",
+        quoted(.pinned, MAX_QUOTED_CHARS)
+    )]
     Role { pinned: String, found: String },
 }
 
 impl Pins {
     /// # Errors
     ///
-    /// [`InvalidPin`] for a level AWS does not have, or a value that cannot be one.
+    /// [`InvalidPin`] for a value that cannot be one.
     pub(crate) fn parse(pins: &WirePins) -> Result<Self, InvalidPin> {
-        let mut parsed = Self::default();
-        for (level, value) in pins.iter() {
-            match level.as_str() {
-                ACCOUNT => parsed.account = Some(AccountId::parse(value)?),
-                ROLE if value.is_empty() => return Err(InvalidPin::EmptyRole),
-                ROLE => parsed.role = Some(value.clone()),
-                _ => {
-                    return Err(InvalidPin::UnknownLevel {
-                        level: level.chars().take(64).collect(),
-                    });
-                }
-            }
-        }
-        Ok(parsed)
+        let role = match pins.get(ROLE) {
+            Some(role) if role.is_empty() => return Err(InvalidPin::EmptyRole),
+            role => role.cloned(),
+        };
+        Ok(Self {
+            account: pins
+                .get(ACCOUNT)
+                .map(String::as_str)
+                .map(AccountId::parse)
+                .transpose()?,
+            role,
+        })
     }
 
     /// Whether `principal` is the account and role the block pins. A role
@@ -119,10 +119,10 @@ impl Pins {
         {
             return Err(Mismatch::Role {
                 pinned: pinned.clone(),
-                found: principal
-                    .role
-                    .as_ref()
-                    .map_or_else(|| principal.arn.clone(), |role| format!("role {role}")),
+                found: principal.role.as_ref().map_or_else(
+                    || quoted(&principal.arn, MAX_QUOTED_CHARS),
+                    |role| format!("role {}", quoted(role, MAX_QUOTED_CHARS)),
+                ),
             });
         }
         Ok(())
@@ -240,7 +240,8 @@ mod tests {
     }
 
     #[test]
-    fn pins_parse_by_level_and_refuse_other_levels() -> Result<(), Box<dyn std::error::Error>> {
+    fn pins_parse_by_level_and_refuse_a_value_that_is_none()
+    -> Result<(), Box<dyn std::error::Error>> {
         let wire = |pairs: &[(&str, &str)]| {
             WirePins(
                 pairs
@@ -256,10 +257,6 @@ mod tests {
                 role: Some("Admin".to_owned()),
             }
         );
-        assert!(matches!(
-            Pins::parse(&wire(&[("project", "p")])),
-            Err(InvalidPin::UnknownLevel { .. })
-        ));
         assert!(matches!(
             Pins::parse(&wire(&[("account", "12345")])),
             Err(InvalidPin::Account(_))
@@ -283,6 +280,34 @@ mod tests {
         assert_eq!(pins.check(&admin), Ok(()));
         let user = principal("arn:aws:iam::123456789012:user/alice")?;
         assert!(matches!(pins.check(&user), Err(Mismatch::Role { .. })));
+        let odd = Pins {
+            role: Some(format!("Ad\u{1b}[2J{}", "n".repeat(5_000))),
+            ..pins.clone()
+        };
+        let shown = odd.check(&user).err().map(|error| error.to_string());
+        assert!(
+            shown
+                .as_deref()
+                .is_some_and(|shown| !shown.contains('\u{1b}') && shown.len() < 1_000),
+            "{shown:?}"
+        );
+        let long = format!("\u{85}\u{202e}{}", "z".repeat(600_000));
+        for arn in [
+            format!("arn:aws:iam::123456789012:user/{long}"),
+            format!("arn:aws:sts::123456789012:assumed-role/{long}/me"),
+        ] {
+            let shown = pins
+                .check(&principal(&arn)?)
+                .err()
+                .map(|error| error.to_string());
+            assert!(
+                shown.as_deref().is_some_and(|shown| {
+                    !shown.contains(['\u{85}', '\u{202e}']) && shown.len() < 1_000
+                }),
+                "{} bytes",
+                shown.map_or(0, |shown| shown.len())
+            );
+        }
         let other_account = Principal {
             account: AccountId::parse("210987654321")?,
             ..admin

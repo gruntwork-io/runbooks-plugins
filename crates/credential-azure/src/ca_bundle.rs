@@ -1,17 +1,11 @@
 //! `configure`'s CA bundle.
 
-use std::io;
 use std::path::Path;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use reqwest::Certificate;
-use runbooks_plugin_protocol::credential::ErrorKind;
-use runbooks_plugin_transport::PluginError;
-use tokio::io::AsyncReadExt;
-
-/// The most a CA bundle may hold.
-const MAX_CA_BUNDLE_BYTES: u64 = 1024 * 1024;
+use runbooks_plugin_transport::{PluginError, read_ca_bundle, unusable_ca_bundle};
 
 /// The base64 characters on each line of a PEM certificate (RFC 7468).
 const PEM_LINE: usize = 64;
@@ -24,42 +18,16 @@ pub(crate) struct CaBundle {
 }
 
 impl CaBundle {
-    /// The bundle in `path`, which may hold up to [`MAX_CA_BUNDLE_BYTES`].
+    /// The bundle in `path`.
     ///
     /// # Errors
     ///
-    /// `invalidParams` naming `path` when it cannot be read, is larger, or
-    /// holds no certificate.
+    /// `invalidParams` when the transport refuses it, or a certificate in it
+    /// does not parse.
     pub(crate) async fn read(path: &Path) -> Result<Self, PluginError> {
-        let unusable = |why: &str| {
-            PluginError::new(
-                ErrorKind::InvalidParams,
-                format!("caBundleFile {} {why}", path.display()),
-            )
-        };
-        let unreadable = |error: io::Error| unusable(&format!("could not be read ({error})"));
-        if !tokio::fs::metadata(path)
-            .await
-            .map_err(unreadable)?
-            .is_file()
-        {
-            return Err(unusable(crate::NOT_A_FILE));
-        }
-        let file = tokio::fs::File::open(path).await.map_err(unreadable)?;
-        let mut pem = Vec::new();
-        let read = tokio::io::copy(&mut file.take(MAX_CA_BUNDLE_BYTES + 1), &mut pem)
-            .await
-            .map_err(unreadable)?;
-        if read > MAX_CA_BUNDLE_BYTES {
-            return Err(unusable(&format!(
-                "holds more than {MAX_CA_BUNDLE_BYTES} bytes"
-            )));
-        }
-        let certificates = Certificate::from_pem_bundle(&pem)
-            .map_err(|error| unusable(&format!("could not be parsed ({error})")))?;
-        if certificates.is_empty() {
-            return Err(unusable("holds no PEM certificate"));
-        }
+        let pem = read_ca_bundle(path).await?;
+        let certificates =
+            Certificate::from_pem_bundle(&pem).map_err(|_unparsed| unusable_ca_bundle())?;
         Ok(Self { pem, certificates })
     }
 }

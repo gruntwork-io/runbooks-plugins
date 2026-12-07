@@ -106,7 +106,7 @@ async fn a_profile_with_keys_signs_in_and_a_run_gets_its_region() -> TestResult 
 async fn without_a_region_of_its_own_a_profile_takes_the_default_region() -> TestResult {
     let (_home, env) = home("", KEYS, &[])?;
     let aws = FakeAws::default().caller("AKIADEFAULT", OTHER_ACCOUNT, USER_ARN)?;
-    let mut app = App::start(aws, env).await?;
+    let mut app = App::start(aws.clone(), env.clone()).await?;
     app.ok(
         "signIn",
         profile_sign_in("default", &[("defaultRegion", "ca-central-1")])?,
@@ -125,6 +125,7 @@ async fn without_a_region_of_its_own_a_profile_takes_the_default_region() -> Tes
     assert_eq!(values.get("AWS_REGION").ok_or("no region")?.0, "us-east-1");
 
     // With the field left empty, the block's.
+    let mut app = App::serving(aws, env)?;
     app.ok(
         "configure",
         configure_params(&json!({"defaultRegion": "eu-north-1"})),

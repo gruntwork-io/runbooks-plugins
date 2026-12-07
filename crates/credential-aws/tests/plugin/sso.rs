@@ -175,7 +175,8 @@ async fn without_a_default_region_field_a_run_gets_the_blocks() -> TestResult {
         .account(ACCOUNT, "Production", &["deploy"])?
         .role_keys(ACCOUNT, "deploy", vec![Ok(keys("ASIASSO", IN_AN_HOUR))])
         .caller("ASIASSO", ACCOUNT, SSO_ARN)?;
-    let mut app = paused(aws.clone()).await?;
+    let mut app = App::serving(aws.clone(), Environment::default())?;
+    app.wait = PAUSED_WAIT;
     app.ok(
         "configure",
         configure_params(&json!({"defaultRegion": "ap-southeast-2"})),
@@ -298,10 +299,7 @@ async fn with_a_choice_the_person_picks_an_account_then_a_role() -> TestResult {
         ),
     ] {
         let error = app.fails(method, params, "invalidParams").await?;
-        assert!(
-            message(&error)?.contains("AWS has no level \"region\""),
-            "{error}"
-        );
+        assert!(message(&error)?.contains("no level region"), "{error}");
     }
 
     let identity = app
@@ -400,7 +398,7 @@ async fn pins_narrow_the_choice_and_refuse_anything_else() -> TestResult {
     for (pins, named) in [
         (
             json!({"role": "readonly"}),
-            "role readonly in account 123456789012",
+            "role \"readonly\" in account 123456789012",
         ),
         (json!({"account": "999999999999"}), "account 999999999999"),
     ] {
@@ -418,6 +416,143 @@ async fn pins_narrow_the_choice_and_refuse_anything_else() -> TestResult {
             "{error}"
         );
     }
+    Ok(())
+}
+
+/// A role's id is its name as IAM Identity Center gave it. Shown as a name
+/// or in a message, it carries no control character.
+#[tokio::test(start_paused = true)]
+async fn a_role_is_its_id_whole_and_is_shown_safely() -> TestResult {
+    let odd = "dep\u{1b}[2J\nx\u{202e}y".to_owned();
+    let safe = |text: &str| !text.contains('\u{1b}') && text.len() < 1_000;
+    let deploy = || -> Result<FakeAws, Box<dyn Error>> {
+        FakeAws::default()
+            .polls(vec![Ok(approved())])
+            .account(ACCOUNT, "Production", &["deploy"])?
+            .role_keys(ACCOUNT, "deploy", vec![Ok(keys("ASIASSO", IN_AN_HOUR))])
+            .caller("ASIASSO", ACCOUNT, SSO_ARN)
+    };
+    let controls = "\u{1b}\u{7}";
+    let aws = FakeAws::default().polls(vec![Ok(approved())]).account(
+        ACCOUNT,
+        "Production",
+        &["deploy", &odd, controls],
+    )?;
+    let mut app = paused(aws).await?;
+    app.ok(
+        "signIn",
+        sso_sign_in(&json!({"account": ACCOUNT})),
+        "signInResult",
+    )
+    .await?;
+    let roles = app
+        .ok(
+            "targets",
+            json!({"level": "role", "parent": ACCOUNT}),
+            "targetsResult",
+        )
+        .await?;
+    let targets = roles
+        .get("targets")
+        .and_then(Value::as_array)
+        .ok_or("no targets")?;
+    for role in [odd.as_str(), controls] {
+        let shown = targets
+            .iter()
+            .find(|target| target.get("id") == Some(&json!(role)))
+            .ok_or("the role's id is not its name whole")?;
+        assert!(
+            shown
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| !name.is_empty() && safe(name)),
+            "{shown}"
+        );
+    }
+    let refused = app
+        .fails(
+            "select",
+            json!({"targets": {"account": ACCOUNT, "role": odd}}),
+            "accessDenied",
+        )
+        .await?;
+    assert!(safe(message(&refused)?), "{refused}");
+
+    let mut app = paused(deploy()?).await?;
+    let missing = app
+        .fails("signIn", sso_sign_in(&json!({"role": odd})), "pinMismatch")
+        .await?;
+    assert!(safe(message(&missing)?), "{missing}");
+    let mut app = paused(deploy()?).await?;
+    app.ok(
+        "signIn",
+        sso_sign_in(&json!({"role": "deploy"})),
+        "signInResult",
+    )
+    .await?;
+    let other = app
+        .fails(
+            "select",
+            json!({"targets": {"account": ACCOUNT, "role": odd}}),
+            "pinMismatch",
+        )
+        .await?;
+    assert!(safe(message(&other)?), "{other}");
+    Ok(())
+}
+
+/// A role name longer than IAM allows is not listed, and is refused without
+/// asking AWS and without showing it whole. The limit counts characters.
+#[tokio::test(start_paused = true)]
+async fn a_role_name_longer_than_iam_allows_is_refused_unasked() -> TestResult {
+    let longest = "é".repeat(64);
+    let too_long = "r".repeat(65);
+    let hostile = format!("\u{1b}[2J{}", "r".repeat(600_000));
+    let aws = FakeAws::default().polls(vec![Ok(approved())]).account(
+        ACCOUNT,
+        "Production",
+        &["deploy", &longest, &too_long, &hostile],
+    )?;
+    let mut app = paused(aws.clone()).await?;
+    app.ok(
+        "signIn",
+        sso_sign_in(&json!({"account": ACCOUNT})),
+        "signInResult",
+    )
+    .await?;
+    let roles = app
+        .ok(
+            "targets",
+            json!({"level": "role", "parent": ACCOUNT}),
+            "targetsResult",
+        )
+        .await?;
+    let ids: Vec<&Value> = roles
+        .get("targets")
+        .and_then(Value::as_array)
+        .ok_or("no targets")?
+        .iter()
+        .filter_map(|target| target.get("id"))
+        .collect();
+    assert_eq!(ids, [&json!("deploy"), &json!(longest)]);
+    let choose = |role: &str| json!({"targets": {"account": ACCOUNT, "role": role}});
+    app.fails("select", choose(&longest), "accessDenied")
+        .await?;
+    let refused = app
+        .fails("select", choose(&too_long), "accessDenied")
+        .await?;
+    assert!(message(&refused)?.contains("64 characters"), "{refused}");
+    let refused = app
+        .fails("select", choose(&hostile), "accessDenied")
+        .await?;
+    let shown = message(&refused)?;
+    assert!(!shown.contains('\u{1b}') && shown.len() < 1_000, "{shown}");
+    let asked: Vec<String> = aws
+        .sso_log()
+        .into_iter()
+        .filter(|call| call.starts_with("keys"))
+        .collect();
+    assert_eq!(asked, [format!("keys {ACCOUNT}/{longest} in eu-west-1")]);
     Ok(())
 }
 

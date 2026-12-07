@@ -13,12 +13,13 @@ use std::time::Duration;
 use jsonschema::{Draft, Registry, Validator};
 use runbooks_plugin_protocol::PROTOCOL_VERSION;
 use runbooks_plugin_protocol::credential::{
-    ConfigureParams, ConfigureResult, DetectParams, DetectResult, EnvResult, ErrorKind, Identity,
-    IdentityKind, Requirement, SelectParams, SelectResult, SignInParams, SignInResult,
-    SignOutResult, Target, TargetsParams, TargetsResult,
+    ConfigureParams, ConfigureResult, DetectParams, DetectResult, EnvResult, ErrorKind, Field,
+    Identity, IdentityKind, Level, LevelChosen, LevelTyped, Method, ReachParams, ReachResult,
+    Requirement, SelectParams, SelectResult, SignInParams, SignInResult, SignInToParams,
+    SignInToResult, SignOutResult, Target, TargetsParams, TargetsResult,
 };
 use runbooks_plugin_transport::{
-    CredentialPlugin, MAX_LINE_BYTES, PluginError, Prompts, ServeError, serve,
+    CredentialPlugin, MAX_LINE_BYTES, PluginError, Prompts, ServeError, read_ca_bundle, serve,
 };
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, duplex};
@@ -163,7 +164,8 @@ const CALLER: &str = "runbooks/0.31.0";
 const HANGING_CALLER: &str = "runbooks/hangs";
 
 fn configure_params(protocol_version: &str, caller: &str, limits: &Value) -> Value {
-    json!({"protocolVersion": protocol_version, "caller": caller, "stateDir": "/state/block-1", "callTimeoutsMillis": limits})
+    let state_dir = std::env::temp_dir().join("block-1");
+    json!({"protocolVersion": protocol_version, "caller": caller, "stateDir": state_dir, "callTimeoutsMillis": limits})
 }
 
 /// What Runbooks sends in `callTimeoutsMillis`.
@@ -189,6 +191,8 @@ struct Fake {
     cancelled: Arc<AtomicUsize>,
     /// How long the name of level [`PADDED`]'s target is.
     padding: Arc<AtomicUsize>,
+    /// The configures the fake was called for.
+    configures: Arc<AtomicUsize>,
 }
 
 /// A level whose one target's name is as long as [`Fake::padding`] says.
@@ -199,6 +203,15 @@ const OVERSIZED_PROMPT: &str = "oversized";
 
 /// A level whose targets fail with a message longer than a line may be.
 const OVERSIZED_ERROR: &str = "oversized";
+
+/// A level where the person may choose no target.
+const OPTIONAL: &str = "subscription";
+
+/// A level where the person may type a target.
+const TYPED: &str = "host";
+
+/// The level that offers `reach` and `signInTo`.
+const REACH: &str = "tenant";
 
 struct CountIfCancelled {
     cancelled: Arc<AtomicUsize>,
@@ -226,14 +239,63 @@ fn identity(method: &str) -> Identity {
 
 impl CredentialPlugin for Fake {
     async fn configure(&self, params: ConfigureParams) -> Result<ConfigureResult, PluginError> {
+        self.configures.fetch_add(1, Ordering::SeqCst);
         if params.caller == HANGING_CALLER {
             self.release.notified().await;
         }
+        if let Some(path) = &params.ca_bundle_file {
+            read_ca_bundle(Path::new(path)).await?;
+        }
+        let level = |name: &str| Level {
+            chosen: LevelChosen::AfterSignIn,
+            label: name.to_owned(),
+            name: name.to_owned(),
+            optional: None,
+            reach: None,
+            typed: None,
+        };
+        let method = |name: &str, fields: &[&str]| Method {
+            fields: fields
+                .iter()
+                .map(|field| Field {
+                    choices: Vec::new(),
+                    label: (*field).to_owned(),
+                    name: (*field).to_owned(),
+                    required: false,
+                    secret: false,
+                })
+                .collect(),
+            label: name.to_owned(),
+            name: name.to_owned(),
+            one_of: Vec::new(),
+            unavailable: None,
+        };
         Ok(ConfigureResult {
             cloud: None,
             driver_version: "0.0.0".to_owned(),
-            levels: Vec::new(),
-            methods: Vec::new(),
+            levels: vec![
+                level("account"),
+                level("project"),
+                level(PADDED),
+                level(OVERSIZED_ERROR),
+                level("panic"),
+                Level {
+                    optional: Some(true),
+                    ..level(OPTIONAL)
+                },
+                Level {
+                    typed: Some(LevelTyped {
+                        label: "Other host".to_owned(),
+                        placeholder: None,
+                    }),
+                    ..level(TYPED)
+                },
+                Level {
+                    reach: Some(true),
+                    ..level(REACH)
+                },
+            ],
+            methods: vec![method("sso", &["startUrl"]), method(OVERSIZED_PROMPT, &[])],
             names: Vec::new(),
             protocol_version: PROTOCOL_VERSION.to_owned(),
             requirements: Vec::new(),
@@ -315,6 +377,23 @@ impl CredentialPlugin for Fake {
     fn sign_out(&self) -> impl Future<Output = Result<SignOutResult, PluginError>> + Send {
         future::ready(Ok(SignOutResult(Map::new())))
     }
+
+    fn reach(
+        &self,
+        _params: ReachParams,
+    ) -> impl Future<Output = Result<ReachResult, PluginError>> + Send {
+        future::ready(Ok(ReachResult {
+            targets: Vec::new(),
+        }))
+    }
+
+    fn sign_in_to(
+        &self,
+        _params: SignInToParams,
+        _prompts: Prompts,
+    ) -> impl Future<Output = Result<SignInToResult, PluginError>> + Send {
+        future::ready(Ok(SignInToResult(Map::new())))
+    }
 }
 
 // The tests.
@@ -322,8 +401,14 @@ impl CredentialPlugin for Fake {
 #[tokio::test]
 async fn calls_before_configure_get_not_configured() -> TestResult {
     let mut app = App::start(Fake::default())?;
-    let response = app.call(json!(1), "detect", detect_params()).await?;
-    assert_error(&response, &json!(1), -32000, "notConfigured");
+    for (id, method, params) in [
+        (1, "detect", detect_params()),
+        (3, "env", json!({})),
+        (4, "signOut", json!({})),
+    ] {
+        let response = app.call(json!(id), method, params).await?;
+        assert_error(&response, &json!(id), -32000, "notConfigured");
+    }
 
     app.configure().await?;
     let response = app.call(json!(2), "detect", detect_params()).await?;
@@ -406,28 +491,269 @@ async fn an_unknown_method_is_not_found() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_plugin_with_no_reach_level_refuses_reach_and_sign_in_to() -> TestResult {
+async fn reach_and_sign_in_to_are_refused_at_a_level_without_reach() -> TestResult {
     let mut app = App::start(Fake::default())?;
     app.configure().await?;
-    for (id, method, params) in [
+    let undeclared = format!("\u{1b}\u{202e}{}", "x".repeat(400_000));
+    for level in ["project", undeclared.as_str()] {
+        for (id, method, params) in [
+            (8, "reach", json!({"level": level, "ids": ["sandbox-1234"]})),
+            (9, "signInTo", json!({"level": level, "id": "sandbox-1234"})),
+        ] {
+            assert_valid(
+                &format!("credential.schema.json#/$defs/{method}Params"),
+                &params,
+            )?;
+            let response = app.call(json!(id), method, params).await?;
+            assert_error(&response, &json!(id), -32602, "invalidParams");
+            let message = at(&response, "/error/message");
+            assert!(
+                message
+                    .as_str()
+                    .is_some_and(|message| message.len() < 200 && !message.contains("xx")),
+                "{message}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_call_naming_what_configure_did_not_declare_is_invalid_params() -> TestResult {
+    let mut app = App::start(Fake::default())?;
+    app.configure().await?;
+    let sign_in = |method: &str, fields: Value, pins: Value| json!({"method": method, "fields": fields, "pins": pins, "requirements": []});
+    let undeclared = [
         (
-            8,
-            "reach",
-            json!({"level": "project", "ids": ["sandbox-1234"]}),
+            "detect",
+            json!({"sources": [], "pins": {"noSuchLevel": "x"}, "requirements": []}),
+        ),
+        ("signIn", sign_in("noSuchMethod", json!({}), json!({}))),
+        (
+            "signIn",
+            sign_in("sso", json!({"noSuchField": "x"}), json!({})),
         ),
         (
-            9,
-            "signInTo",
-            json!({"level": "project", "id": "sandbox-1234"}),
+            "signIn",
+            sign_in("sso", json!({}), json!({"noSuchLevel": "x"})),
         ),
-    ] {
-        assert_valid(
-            &format!("credential.schema.json#/$defs/{method}Params"),
-            &params,
-        )?;
+        ("targets", json!({"level": "noSuchLevel"})),
+        ("targets", json!({"level": "account", "typed": "x"})),
+        ("select", json!({"targets": {}})),
+        ("select", json!({"targets": {"noSuchLevel": "x"}})),
+        ("select", json!({"targets": {"account": null}})),
+        ("reach", json!({"level": "noSuchLevel", "ids": []})),
+        ("signInTo", json!({"level": "noSuchLevel", "id": "x"})),
+    ];
+    for (id, (method, params)) in undeclared.into_iter().enumerate() {
         let response = app.call(json!(id), method, params).await?;
         assert_error(&response, &json!(id), -32602, "invalidParams");
     }
+    let many: Map<String, Value> = (0..10_000)
+        .map(|n| (format!("field{n}"), json!("x")))
+        .collect();
+    let refused = app
+        .call(json!(19), "signIn", sign_in("sso", json!(many), json!({})))
+        .await?;
+    assert_error(&refused, &json!(19), -32602, "invalidParams");
+    assert_eq!(
+        at(&refused, "/error/message"),
+        "signIn: method sso has no field field0, field1, field10, field100, field1000, field1001, field1002, field1003 and 9992 more"
+    );
+    let unnamed = json!({"no such field": "x", "no\u{1b}field": "x"});
+    let refused = app
+        .call(json!(21), "signIn", sign_in("sso", unnamed, json!({})))
+        .await?;
+    assert_error(&refused, &json!(21), -32602, "invalidParams");
+    assert_eq!(
+        at(&refused, "/error/message"),
+        "signIn: method sso has no field (a name that is not an identifier)"
+    );
+    let detect = json!({"sources": [], "pins": {"account": "x"}, "requirements": []});
+    let found = app.call(json!(20), "detect", detect).await?;
+    assert_eq!(at(&found, "/result/found"), false, "{found}");
+    let typed = json!({"level": TYPED, "typed": "x"});
+    let listed = app.call(json!(21), "targets", typed).await?;
+    assert_eq!(at(&listed, "/result/targets/0/id"), TYPED, "{listed}");
+    let chosen = json!({"targets": {"account": "x", OPTIONAL: null}});
+    let selected = app.call(json!(22), "select", chosen).await?;
+    assert_error(&selected, &json!(22), -32000, "requirementNotMet");
+    let reach = json!({"level": REACH, "ids": []});
+    let reached = app.call(json!(23), "reach", reach).await?;
+    assert_eq!(at(&reached, "/result/targets"), json!([]), "{reached}");
+    let sign_in_to = json!({"level": REACH, "id": "x"});
+    let signed_in = app.call(json!(24), "signInTo", sign_in_to).await?;
+    assert_eq!(at(&signed_in, "/result"), json!({}), "{signed_in}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn configure_refuses_a_relative_state_dir_and_a_proxy_that_is_not_an_http_url() -> TestResult
+{
+    let fake = Fake::default();
+    let configures = Arc::clone(&fake.configures);
+    let mut app = App::start(fake)?;
+    for (id, (name, value)) in (1..).zip([
+        ("stateDir", "state"),
+        ("stateDir", ""),
+        ("proxy", "proxy.example.com:3128"),
+        ("proxy", "socks5://proxy.example.com:1080"),
+        ("proxy", "http://"),
+        ("proxy", "https://user:test-proxy-password@"),
+        ("proxy", "http://:3128"),
+        ("proxy", "http://user:test-proxy-password@[::1"),
+        ("proxy", "http://proxy.example.com:99999"),
+        ("proxy", "http://proxy.example.com:notaport"),
+        ("proxy", "http://proxy.example.com:3128\n"),
+        ("proxy", "http://proxy.example.com:3128 "),
+        ("proxy", " http://proxy.example.com:3128"),
+        ("proxy", "http://proxy.example.com:3128\0"),
+        ("proxy", "http://proxy.example.com\u{1b}:3128"),
+        ("proxy", "http://proxy.exa\tmple.com:3128"),
+        ("proxy", "http://proxy.exa\nmple.com:3128"),
+        ("proxy", "http://proxy.exa\rmple.com:3128"),
+        ("proxy", "http://proxy example.com:3128"),
+    ]) {
+        let mut params = configure_params(PROTOCOL_VERSION, CALLER, &runbooks_limits());
+        params
+            .as_object_mut()
+            .ok_or("params are an object")?
+            .insert(name.to_owned(), json!(value));
+        let response = app.call(json!(id), "configure", params).await?;
+        assert_error(&response, &json!(id), -32602, "invalidParams");
+        let message = at(&response, "/error/message");
+        assert!(
+            message
+                .as_str()
+                .is_some_and(|message| message.starts_with(name)),
+            "{value}: {message}"
+        );
+    }
+    assert_eq!(configures.load(Ordering::SeqCst), 0);
+
+    for proxy in [
+        "http://proxy.example.com:3128",
+        "HTTPS://user:test-proxy-password@[::1]:3128/",
+    ] {
+        let mut app = App::start(Fake::default())?;
+        let mut params = configure_params(PROTOCOL_VERSION, CALLER, &runbooks_limits());
+        params
+            .as_object_mut()
+            .ok_or("params are an object")?
+            .insert("proxy".to_owned(), json!(proxy));
+        let response = app.call(json!(1), "configure", params).await?;
+        assert_eq!(
+            at(&response, "/result/protocolVersion"),
+            PROTOCOL_VERSION,
+            "{response}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn no_error_repeats_a_long_value_from_the_request() -> TestResult {
+    let long = format!(
+        "\u{1b}\n\u{202e}{}{}",
+        "\"".repeat(200_000),
+        "x".repeat(400_000)
+    );
+    let with = |name: &str| -> Result<Value, Box<dyn Error>> {
+        let mut params = configure_params(PROTOCOL_VERSION, CALLER, &runbooks_limits());
+        params
+            .as_object_mut()
+            .ok_or("params are an object")?
+            .insert(name.to_owned(), json!(long));
+        Ok(params)
+    };
+    for (method, params, code, kind) in [
+        ("configure", with("stateDir")?, -32602, "invalidParams"),
+        ("configure", with("proxy")?, -32602, "invalidParams"),
+        ("configure", with("caBundleFile")?, -32602, "invalidParams"),
+        (
+            "configure",
+            with("protocolVersion")?,
+            -32000,
+            "unsupportedProtocolVersion",
+        ),
+        (long.as_str(), json!({}), -32601, "invalidParams"),
+    ] {
+        let mut app = App::start(Fake::default())?;
+        let response = app.call(json!(1), method, params).await?;
+        assert_error(&response, &json!(1), code, kind);
+        let message = at(&response, "/error/message");
+        assert!(
+            message
+                .as_str()
+                .is_some_and(|message| message.len() < 200 && !message.contains("xx")),
+            "{message}"
+        );
+    }
+    Ok(())
+}
+
+/// The plugin answers a later configure again, so it can read again what it
+/// lists, but only with the params of the first to succeed.
+#[tokio::test]
+async fn a_later_configure_must_bring_the_first_ones_params() -> TestResult {
+    let fake = Fake::default();
+    let configures = Arc::clone(&fake.configures);
+    let mut app = App::start(fake)?;
+    app.configure().await?;
+    let mut params = configure_params(PROTOCOL_VERSION, CALLER, &runbooks_limits());
+    let fields = params.as_object_mut().ok_or("params are an object")?;
+    // No settings are the same as empty ones.
+    fields.insert("settings".to_owned(), json!({}));
+    let response = app.call(json!(1), "configure", params.clone()).await?;
+    assert_eq!(
+        at(&response, "/result/protocolVersion"),
+        PROTOCOL_VERSION,
+        "{response}"
+    );
+    assert_eq!(configures.load(Ordering::SeqCst), 2);
+
+    for (id, (name, value)) in (2..).zip([
+        ("stateDir", json!(std::env::temp_dir().join("block-2"))),
+        ("proxy", json!("http://proxy.example.com:3128")),
+        ("settings", json!({"defaultRegion": "us-east-1"})),
+        ("callTimeoutsMillis", json!({"configure": 1_000})),
+    ]) {
+        let mut other = params.clone();
+        let fields = other.as_object_mut().ok_or("params are an object")?;
+        fields.insert(name.to_owned(), value);
+        let response = app.call(json!(id), "configure", other).await?;
+        assert_error(&response, &json!(id), -32602, "invalidParams");
+    }
+    assert_eq!(configures.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+/// Configures run one at a time, so one sent while another runs is held to
+/// that one's params once it succeeds.
+#[tokio::test(start_paused = true)]
+async fn a_configure_sent_while_another_runs_waits_for_it() -> TestResult {
+    let fake = Fake::default();
+    let release = Arc::clone(&fake.release);
+    let configures = Arc::clone(&fake.configures);
+    let mut app = App::start(fake)?;
+    let hanging = configure_params(PROTOCOL_VERSION, HANGING_CALLER, &runbooks_limits());
+    app.request(json!(1), "configure", hanging).await?;
+    let other = configure_params(PROTOCOL_VERSION, CALLER, &runbooks_limits());
+    app.request(json!(2), "configure", other).await?;
+    // Paused time passes only once every task waits.
+    let answered = timeout(Duration::from_secs(1), app.receive()).await;
+    assert!(answered.is_err(), "{answered:?}");
+    assert_eq!(configures.load(Ordering::SeqCst), 1);
+    release.notify_one();
+
+    let first = app.receive().await?;
+    assert_eq!(
+        (at(&first, "/id"), at(&first, "/result/protocolVersion")),
+        (json!(1), json!(PROTOCOL_VERSION)),
+        "{first}"
+    );
+    assert_error(&app.receive().await?, &json!(2), -32602, "invalidParams");
+    assert_eq!(configures.load(Ordering::SeqCst), 1);
     Ok(())
 }
 

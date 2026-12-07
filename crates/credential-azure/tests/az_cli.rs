@@ -16,7 +16,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use runbooks_credential_azure::az::{
     Az, AzCli, AzDir, DeviceCode, Interactive, Listing, MAX_FEDERATED_TOKEN_BYTES, Refusal,
+    TenantList,
 };
+use runbooks_credential_azure::cloud::Cloud;
 use runbooks_credential_azure::id_token::{IdTokens, TokenRequest};
 use runbooks_credential_azure::ids::{ClientId, ObjectId, SubscriptionId, TenantId, TenantRef};
 use runbooks_credential_azure::process_tree::Killer;
@@ -119,7 +121,7 @@ async fn without_az_every_call_is_tool_missing() -> TestResult {
                 .err()
                 .map(PluginError::from),
             az.accounts(&dir, Listing::Saved).await.err(),
-            az.tenants(&dir).await.err(),
+            az.tenants(&dir, None).await.err(),
             az.set_subscription(&dir, &subscription).await.err(),
             az.role_names(&dir, "/", &object_id, None).await.err(),
         ];
@@ -186,7 +188,9 @@ async fn each_call_runs_az_quietly_in_the_sign_ins_config_dir() -> TestResult {
         Some(EXPIRES_ON - 5 * 60),
         "az serves a token until 5 minutes before its expires_on"
     );
-    let tenants = bounded(Box::pin(az.tenants(&dir))).await??;
+    let TenantList::Complete(tenants) = bounded(Box::pin(az.tenants(&dir, None))).await?? else {
+        return Err("the tenant list stopped early".into());
+    };
     assert_eq!(
         tenants
             .first()
@@ -319,7 +323,10 @@ async fn a_tenant_name_is_cleaned_cut_and_else_its_default_domain() -> TestResul
         IdTokens::new(None, None),
         None,
     );
-    let tenants = bounded(Box::pin(az.tenants(&az_dir(config.path(), None)))).await??;
+    let listed = bounded(Box::pin(az.tenants(&az_dir(config.path(), None), None))).await??;
+    let TenantList::Complete(tenants) = listed else {
+        return Err("the tenant list stopped early".into());
+    };
     let names: Vec<_> = tenants
         .iter()
         .map(|t| t.name().map(ToString::to_string))
@@ -329,6 +336,56 @@ async fn a_tenant_name_is_cleaned_cut_and_else_its_default_domain() -> TestResul
         [
             Some(format!("[31mFabrikam{}…", "x".repeat(243))),
             Some("woodgrove.onmicrosoft.com".to_owned()),
+        ]
+    );
+    Ok(())
+}
+
+/// az reads each later page of Azure's tenant list at its link on the
+/// cloud's Resource Manager. Here a page links to itself, which ends the
+/// list.
+#[tokio::test]
+async fn az_reads_the_tenant_lists_next_page_at_its_link() -> TestResult {
+    let scripted = ScriptedAz::new()?;
+    let next = "https://management.azure.com/tenants/page2?api-version=2022-12-01";
+    scripted.respond(
+        "rest.out",
+        &json!({"value": [{"tenantId": CONTOSO}], "nextLink": next}).to_string(),
+    )?;
+    let config = tempfile::tempdir()?;
+    let dir = az_dir(config.path(), None);
+    let az = AzCli::new(
+        Some(scripted.program()),
+        scripted.env(),
+        scripted_az::killer(),
+        IdTokens::new(None, None),
+        None,
+    );
+    let public = bounded(Box::pin(az.tenants(&dir, Some(Cloud::Public)))).await??;
+    assert!(
+        matches!(&public, TenantList::Partial { tenants, why }
+            if tenants.len() == 2 && why == "a next page links back to one already read"),
+        "{public:?}"
+    );
+    // In US Government, a link to Azure's global cloud isn't followed.
+    let government = bounded(Box::pin(az.tenants(&dir, Some(Cloud::UsGovernment)))).await??;
+    assert!(
+        matches!(&government, TenantList::Partial { tenants, why }
+            if tenants.len() == 1 && why == "a next page is not on https://management.usgovcloudapi.net"),
+        "{government:?}"
+    );
+    let urls: Vec<String> = scripted
+        .calls()?
+        .into_iter()
+        .map(|call| call.args)
+        .collect();
+    let rest = |url: &str| format!("rest --method get --url {url} -o json --only-show-errors");
+    assert_eq!(
+        urls,
+        [
+            rest("/tenants?api-version=2022-12-01"),
+            rest(next),
+            rest("/tenants?api-version=2022-12-01")
         ]
     );
     Ok(())
@@ -410,7 +467,9 @@ async fn a_failure_is_answered_with_its_error_line_and_kind() -> TestResult {
         .ok_or("login succeeded")?;
     assert_eq!(login.kind(), ErrorKind::AccessDenied);
     assert!(
-        login.message().starts_with("az login failed: AADSTS50076"),
+        login
+            .message()
+            .starts_with("az login failed: \"AADSTS50076"),
         "{login}"
     );
 
@@ -482,7 +541,7 @@ async fn a_token_az_cant_get_for_a_tenant_says_to_sign_in_with_it() -> TestResul
     assert_eq!(error.error.kind(), ErrorKind::AccessDenied);
     assert!(
         error.error.message().starts_with(&format!(
-            "az could not get a token for tenant {CONTOSO} without signing in again (az account get-access-token failed: AADSTS50076"
+            "az could not get a token for tenant {CONTOSO} without signing in again (az account get-access-token failed: \"AADSTS50076"
         )),
         "{}",
         error.error
@@ -498,7 +557,7 @@ async fn a_token_az_cant_get_for_a_tenant_says_to_sign_in_with_it() -> TestResul
         error
             .error
             .message()
-            .starts_with("az account get-access-token failed: AADSTS50076"),
+            .starts_with("az account get-access-token failed: \"AADSTS50076"),
         "{}",
         error.error
     );
@@ -941,9 +1000,9 @@ async fn az_trusts_the_os_roots_then_the_ca_bundle() -> TestResult {
 
     let answers: [_; 3] = bounded(async {
         tokio::join!(
-            Box::pin(az.tenants(&dir)),
-            Box::pin(az.tenants(&dir)),
-            Box::pin(az.tenants(&dir))
+            Box::pin(az.tenants(&dir, None)),
+            Box::pin(az.tenants(&dir, None)),
+            Box::pin(az.tenants(&dir, None))
         )
     })
     .await?
@@ -969,13 +1028,48 @@ async fn az_trusts_the_os_roots_then_the_ca_bundle() -> TestResult {
 }
 
 #[tokio::test]
+async fn a_ca_bundle_that_cannot_be_written_shows_its_path_escaped() -> TestResult {
+    let scripted = ScriptedAz::new()?;
+    let temp = tempfile::tempdir()?;
+    let bundle = temp.path().join("bundle.pem");
+    fs::write(&bundle, pem(BUNDLE_CA))?;
+    let network = Network {
+        ca_bundle_file: Some(bundle),
+        proxy: None,
+    };
+    let az = InstalledAz::new(
+        Some(scripted.program()),
+        scripted.env(),
+        scripted_az::killer(),
+        os_roots,
+    )
+    .connect(&network)
+    .await?;
+    let missing = temp.path().join("\u{1b}[2J").join("config");
+
+    let error = bounded(Box::pin(
+        az.accounts(&az_dir(&missing, None), Listing::Saved),
+    ))
+    .await?
+    .err()
+    .ok_or("listed accounts")?;
+    assert_eq!(error.kind(), ErrorKind::Internal, "{error}");
+    assert!(
+        error.message().starts_with("az's CA bundle") && error.message().contains("\\u{1b}[2J"),
+        "{error}"
+    );
+    assert!(scripted.calls()?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_ca_bundle_az_cannot_use_is_invalid_params() -> TestResult {
     let temp = tempfile::tempdir()?;
     let no_certificate = temp.path().join("no-certificate.pem");
     fs::write(&no_certificate, "not a certificate")?;
     let installed = InstalledAz::new(None, Vec::new(), Killer::ChildOnly, os_roots);
     for (file, why) in [
-        (temp.path().join("missing.pem"), "could not be read"),
+        (temp.path().join("missing.pem"), "does not exist"),
         (no_certificate, "holds no PEM certificate"),
     ] {
         let network = Network {
@@ -984,12 +1078,7 @@ async fn a_ca_bundle_az_cannot_use_is_invalid_params() -> TestResult {
         };
         let refused = installed.connect(&network).await.err().ok_or("connected")?;
         assert_eq!(refused.kind(), ErrorKind::InvalidParams, "{refused}");
-        assert!(
-            refused
-                .message()
-                .starts_with(&format!("caBundleFile {} {why}", file.display())),
-            "{refused}"
-        );
+        assert!(refused.message().contains(why), "{refused}");
     }
     Ok(())
 }

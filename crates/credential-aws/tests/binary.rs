@@ -245,12 +245,18 @@ fn the_binary_answers_over_stdio_and_reports_an_unreachable_aws_as_network() -> 
     let refused = call(
         1,
         "configure",
-        json!({"protocolVersion": "1", "caller": "runbooks/0.31.0", "stateDir": "/unused",
+        json!({"protocolVersion": "1", "caller": "runbooks/0.31.0", "stateDir": std::env::temp_dir(),
             "callTimeoutsMillis": runbooks_limits(), "caBundleFile": not_a_bundle, "proxy": proxy}),
     )?;
     assert_eq!(
-        at(&refused, "/error/message"),
-        format!("caBundleFile {not_a_bundle} holds no PEM certificate"),
+        at(&refused, "/error/data/kind"),
+        "invalidParams",
+        "{refused}"
+    );
+    assert!(
+        at(&refused, "/error/message")
+            .as_str()
+            .is_some_and(|message| message.contains("no PEM certificate")),
         "{refused}"
     );
     let certificates = tempfile::tempdir()?;
@@ -259,7 +265,7 @@ fn the_binary_answers_over_stdio_and_reports_an_unreachable_aws_as_network() -> 
     let configured = call(
         2,
         "configure",
-        json!({"protocolVersion": "1", "caller": "runbooks/0.31.0", "stateDir": "/unused",
+        json!({"protocolVersion": "1", "caller": "runbooks/0.31.0", "stateDir": std::env::temp_dir(),
             "callTimeoutsMillis": runbooks_limits(),
             "caBundleFile": bundle.to_str().ok_or("a UTF-8 path")?, "proxy": proxy}),
     )?;
@@ -341,7 +347,7 @@ fn a_role_takes_its_keys_from_the_instance_or_container_endpoint_past_the_proxy(
     let configured = call(
         1,
         "configure",
-        json!({"protocolVersion": "1", "caller": "runbooks/0.31.0", "stateDir": "/unused",
+        json!({"protocolVersion": "1", "caller": "runbooks/0.31.0", "stateDir": std::env::temp_dir(),
             "callTimeoutsMillis": runbooks_limits(), "proxy": proxy}),
     )?;
     assert_eq!(at(&configured, "/result/cloud"), "aws", "{configured}");
@@ -398,7 +404,7 @@ fn a_source_that_gives_no_keys_never_repeats_the_endpoint() -> TestResult {
     call(
         1,
         "configure",
-        json!({"protocolVersion": "1", "caller": "runbooks/0.31.0", "stateDir": "/unused",
+        json!({"protocolVersion": "1", "caller": "runbooks/0.31.0", "stateDir": std::env::temp_dir(),
             "callTimeoutsMillis": runbooks_limits()}),
     )?;
     for (id, profile, source) in [

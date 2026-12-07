@@ -11,7 +11,10 @@ use runbooks_plugin_protocol::credential::{
     EnvValueToItem, ErrorKind, Identity, IdentityWarningsItem, Requirement, SelectParams,
     SelectResult, SignInParams, SignInResult, SignOutResult, Target, TargetsParams, TargetsResult,
 };
-use runbooks_plugin_transport::{CredentialPlugin, PluginError, Prompts};
+use runbooks_plugin_transport::{
+    CredentialPlugin, DisplayName, MAX_QUOTED_CHARS, PluginError, Prompts, quoted, read_ca_bundle,
+    refused_proxy, unusable_ca_bundle,
+};
 use serde_json::Map;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -57,9 +60,6 @@ impl Clock for SystemClock {
 
 /// Makes the [`Aws`] the plugin calls once `configure` says how to reach AWS.
 pub type Connect<A> = Box<dyn Fn(&Network) -> Result<A, NetworkError> + Send + Sync>;
-
-/// The largest `caBundleFile` read.
-const MAX_CA_BUNDLE_BYTES: usize = 1024 * 1024;
 
 /// The longest `WebIdentityToken` STS takes.
 const MAX_WEB_IDENTITY_TOKEN_BYTES: usize = 20_000;
@@ -506,6 +506,16 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
         role: String,
     ) -> Result<Ready, PluginError> {
         sso::check_choice(&login.pins, &account, Some(&role))?;
+        if !sso::fits_iam(&role) {
+            return Err(PluginError::new(
+                ErrorKind::AccessDenied,
+                format!(
+                    "there is no role {}: IAM allows no role name longer than {} characters",
+                    quoted(&role, MAX_QUOTED_CHARS),
+                    sso::MAX_ROLE_NAME_CHARS
+                ),
+            ));
+        }
         let credentials = self
             .configured()?
             .aws
@@ -514,7 +524,10 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
             .map_err(|e| {
                 sso::sso_error(
                     &e,
-                    &format!("getting keys for role {role} in account {account}"),
+                    &format!(
+                        "getting keys for role {} in account {account}",
+                        quoted(&role, MAX_QUOTED_CHARS)
+                    ),
                 )
             })?;
         let mut ready = self
@@ -608,14 +621,6 @@ fn not_signed_in() -> PluginError {
     )
 }
 
-/// The `caBundleFile`'s bytes, up to [`MAX_CA_BUNDLE_BYTES`].
-async fn read_ca_bundle(path: &str) -> Result<Vec<u8>, PluginError> {
-    read_bounded(Path::new(path), MAX_CA_BUNDLE_BYTES, |why| {
-        invalid_params(&format!("caBundleFile {path} {why}"))
-    })
-    .await
-}
-
 /// The OIDC token in a web identity's file, without the whitespace around
 /// it. The plugin's working directory is not the person's, so a relative
 /// path is refused.
@@ -673,17 +678,6 @@ async fn read_bounded(
     Ok(bytes)
 }
 
-fn known_level(level: &str) -> Result<(), PluginError> {
-    if level == ACCOUNT || level == ROLE {
-        Ok(())
-    } else {
-        Err(invalid_params(&format!(
-            "AWS has no level {:?}: its levels are {ACCOUNT} and {ROLE}",
-            level.chars().take(64).collect::<String>()
-        )))
-    }
-}
-
 impl<A: Aws, C: Clock> CredentialPlugin for AwsPlugin<A, C> {
     /// Takes the block's settings and reaches AWS through the network it
     /// names: `caBundleFile`'s roots beside the platform's, and `proxy` for
@@ -694,7 +688,7 @@ impl<A: Aws, C: Clock> CredentialPlugin for AwsPlugin<A, C> {
         let default_region =
             settings::default_region(&params.settings).map_err(|error| invalid_params(&error))?;
         let ca_bundle = match &params.ca_bundle_file {
-            Some(path) => Some(read_ca_bundle(path).await?),
+            Some(path) => Some(read_ca_bundle(Path::new(path)).await?),
             None => None,
         };
         let network = Network {
@@ -702,11 +696,8 @@ impl<A: Aws, C: Clock> CredentialPlugin for AwsPlugin<A, C> {
             proxy: params.proxy,
         };
         let aws = (self.connect)(&network).map_err(|error| match error {
-            NetworkError::NoCertificate | NetworkError::BadCertificate => invalid_params(&format!(
-                "caBundleFile {} {error}",
-                params.ca_bundle_file.as_deref().unwrap_or_default()
-            )),
-            NetworkError::Proxy => invalid_params(&format!("proxy {error}")),
+            NetworkError::NoCertificate | NetworkError::BadCertificate => unusable_ca_bundle(),
+            NetworkError::Proxy => refused_proxy(),
         })?;
         let choices = match read_profiles(profile::file_env(&self.env)).await {
             Ok(profiles) => profile::choices(&profiles),
@@ -814,7 +805,6 @@ impl<A: Aws, C: Clock> CredentialPlugin for AwsPlugin<A, C> {
     /// them: `parent`, else the account `select` chose.
     async fn targets(&self, params: TargetsParams) -> Result<TargetsResult, PluginError> {
         let level = params.level.as_str();
-        known_level(level)?;
         let login = self.sso_login(level)?;
         let configured = self.configured()?;
         let targets = if level == ACCOUNT {
@@ -841,8 +831,9 @@ impl<A: Aws, C: Clock> CredentialPlugin for AwsPlugin<A, C> {
                 .await?
                 .into_iter()
                 .map(|role| Target {
-                    id: role.clone(),
-                    name: role,
+                    name: DisplayName::new(&role)
+                        .map_or_else(|| quoted(&role, MAX_QUOTED_CHARS), |name| name.to_string()),
+                    id: role,
                 })
                 .collect()
         };
@@ -852,14 +843,6 @@ impl<A: Aws, C: Clock> CredentialPlugin for AwsPlugin<A, C> {
     /// An account alone is kept for choosing its role; an account with a
     /// role signs in to it.
     async fn select(&self, params: SelectParams) -> Result<SelectResult, PluginError> {
-        for (level, id) in &params.targets {
-            known_level(level)?;
-            if id.is_none() {
-                return Err(invalid_params(&format!(
-                    "targets.{level} is null, but AWS's {level} level is not optional"
-                )));
-            }
-        }
         let role = params.targets.get(ROLE).and_then(Option::as_ref);
         let mut login = self.sso_login(if role.is_some() { ROLE } else { ACCOUNT })?;
         let account = params
@@ -962,28 +945,26 @@ mod tests {
     use std::time::Duration;
 
     use runbooks_plugin_protocol::credential::ErrorKind;
-
-    use super::read_ca_bundle;
+    use runbooks_plugin_transport::read_ca_bundle;
 
     #[tokio::test]
     async fn a_ca_bundle_must_be_or_link_to_a_regular_file() -> Result<(), Box<dyn Error>> {
         let dir = tempfile::tempdir()?;
         let fifo = dir.path().join("ca.pem");
         crate::fifo::make(&fifo)?;
-        let path = fifo.to_str().ok_or("not UTF-8")?;
         let within = Duration::from_secs(5);
-        let read = crate::fifo::answer(&fifo, within, read_ca_bundle(path)).await?;
+        let read = crate::fifo::answer(&fifo, within, read_ca_bundle(&fifo)).await?;
         assert!(
             matches!(&read, Some(Err(e)) if e.kind() == ErrorKind::InvalidParams && e.message().contains("FIFO")),
             "{read:?}"
         );
 
+        let pem = b"-----BEGIN CERTIFICATE-----\n";
         let file = dir.path().join("bundle");
-        std::fs::write(&file, "pem")?;
+        std::fs::write(&file, pem)?;
         let link = dir.path().join("link.pem");
         std::os::unix::fs::symlink(&file, &link)?;
-        let read = read_ca_bundle(link.to_str().ok_or("not UTF-8")?).await?;
-        assert_eq!(read, b"pem");
+        assert_eq!(read_ca_bundle(&link).await?, pem);
         Ok(())
     }
 }

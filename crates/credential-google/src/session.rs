@@ -9,7 +9,7 @@ use runbooks_plugin_protocol::credential::{
     EnvValue, EnvValueToItem, ErrorKind, Identity, IdentityKind, IdentityWarningsItem, Pins,
     Requirement, Target,
 };
-use runbooks_plugin_transport::PluginError;
+use runbooks_plugin_transport::{MAX_QUOTED_CHARS, PluginError, quoted};
 use time::OffsetDateTime;
 
 use crate::api::{GoogleApi, TokenInfo};
@@ -72,15 +72,9 @@ pub(crate) struct Constraints {
 impl Constraints {
     /// # Errors
     ///
-    /// Kind `invalidParams` for a pin on a level other than `project`, or a
-    /// requirement other than `scopes`.
+    /// Kind `invalidParams` for a requirement other than `scopes`.
     pub(crate) fn parse(pins: &Pins, requirements: &[Requirement]) -> Result<Self, PluginError> {
         let mut problems = Vec::new();
-        for level in pins.keys().filter(|level| level.as_str() != PROJECT) {
-            problems.push(format!(
-                "pins has level {level:?}; this plugin's only level is \"project\""
-            ));
-        }
         let mut scopes = Vec::new();
         for requirement in requirements {
             match requirement {
@@ -389,18 +383,6 @@ impl UserClaim {
             Self::Subject => info.subject.as_deref(),
         }
     }
-}
-
-/// The most characters a message shows of a value it quotes.
-pub(crate) const MAX_QUOTED_CHARS: usize = 256;
-
-/// `text` quoted and escaped as `{:?}` shows it, cut to `max_chars` escaped
-/// characters.
-pub(crate) fn quoted(text: &str, max_chars: usize) -> String {
-    let mut chars = text.escape_debug();
-    let head: String = chars.by_ref().take(max_chars).collect();
-    let cut = if chars.next().is_some() { "…" } else { "" };
-    format!("\"{head}{cut}\"")
 }
 
 fn scopes_not_met(missing: &[String]) -> PluginError {

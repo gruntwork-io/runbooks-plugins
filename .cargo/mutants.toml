@@ -1,3 +1,5 @@
 test_tool = "nextest"
+# As `mise run test` builds: a mutant in code behind a feature is otherwise never compiled.
+all_features = true
 # A log line reaches only standard error, and tests never assert on log output.
 exclude_re = ['replace log with \(\)$']

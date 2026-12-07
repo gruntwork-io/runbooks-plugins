@@ -6,9 +6,10 @@ use std::error::Error;
 use std::path::Path;
 
 use runbooks_credential_azure::AzurePlugin;
-use runbooks_credential_azure::az::{DisplayName, Tenant};
+use runbooks_credential_azure::az::Tenant;
 use runbooks_credential_azure::service_principal::{Credential, FederatedToken, Secret};
 use runbooks_plugin_protocol::credential::ErrorKind;
+use runbooks_plugin_transport::DisplayName;
 use runbooks_plugin_transport::PluginError;
 use serde_json::{Map, Value, json};
 
@@ -263,12 +264,18 @@ async fn a_resume_that_fails_leaves_the_login_for_the_next() -> TestResult {
         json!({"tenant": CONTOSO, "subscription": PROD}),
     )
     .await?;
-    for (pins, found) in [(json!({"tenant": FABRIKAM}), false), (json!({}), true)] {
-        let mut resumed = start(&az, state.path()).await?;
-        let detected = resumed.result("detect", own_values(&values, &pins)).await?;
-        assert_eq!(at(&detected, "/found"), found, "{pins}: {detected}");
-        resumed.close().await?;
-    }
+    let mut resumed = start(&az, state.path()).await?;
+    let pinned = own_values(&values, &json!({"tenant": FABRIKAM}));
+    let response = resumed.call("detect", pinned).await?;
+    assert_eq!(error_kind(&response), Some("pinMismatch"), "{response}");
+    resumed.close().await?;
+
+    let mut resumed = start(&az, state.path()).await?;
+    let detected = resumed
+        .result("detect", own_values(&values, &json!({})))
+        .await?;
+    assert_eq!(at(&detected, "/found"), true, "{detected}");
+    resumed.close().await?;
     Ok(())
 }
 

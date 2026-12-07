@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use runbooks_plugin_protocol::credential::ErrorKind;
-use runbooks_plugin_transport::PluginError;
+use runbooks_plugin_transport::{DisplayName, MAX_QUOTED_CHARS, PluginError, quoted};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use time::OffsetDateTime;
@@ -26,6 +26,7 @@ use crate::id_token::IdTokens;
 use crate::ids::{ObjectId, SubscriptionId, TenantId, TenantRef};
 use crate::process_tree::{Killer, ProcessTree, STOP_GRACE};
 use crate::service_principal::{Credential, FederatedToken, Secret, ServicePrincipal};
+use crate::shown::{QUOTED_CHARS, shown_path};
 
 /// Where the error for a missing `az` sends the person to install it.
 pub const AZ_INSTALL_URL: &str = "https://learn.microsoft.com/cli/azure/install-azure-cli";
@@ -63,7 +64,24 @@ const QUIET: [(&str, &str); 5] = [
     ("AZURE_CORE_SURVEY_MESSAGE", "false"),
 ];
 
+/// Azure's tenant list, "Tenants - List" in
+/// <https://learn.microsoft.com/en-us/rest/api/resources/tenants/list?view=rest-resources-2022-12-01>.
 const TENANTS_URL: &str = "/tenants?api-version=2022-12-01";
+
+const TENANTS_COMMAND: &str = "az rest /tenants";
+
+/// A guard against a tenant list that never ends.
+const MAX_TENANT_PAGES: usize = 100;
+
+/// The most tenants kept from Azure's tenant list. `targets` answers 400 in
+/// one line under 1 MiB, even with each name and domain a [`DisplayName`]
+/// of 256 four-byte characters. The tenants `az account list` holds come on
+/// top, uncapped.
+const MAX_TENANTS: usize = 400;
+
+/// How long the tenant list's pages after the first may take, together, so
+/// a slow page holds up a sign-in no longer.
+const TENANT_PAGES_TIME: Duration = Duration::from_secs(30);
 
 /// `az`'s CA bundle in a sign-in's config directory.
 const CA_BUNDLE: &str = "ca-bundle.pem";
@@ -105,7 +123,7 @@ fn unwritable(path: &Path, error: &std::io::Error) -> PluginError {
         ErrorKind::Internal,
         format!(
             "az's CA bundle {} could not be written: {error}",
-            path.display()
+            shown_path(path)
         ),
     )
 }
@@ -203,36 +221,6 @@ impl Tenant {
     }
 }
 
-/// Most characters in a [`DisplayName`].
-pub const MAX_NAME_CHARS: usize = 256;
-
-/// A name a tenant's administrator chose, fit to show: no control
-/// characters, and at most [`MAX_NAME_CHARS`] characters, ending in `…` when
-/// cut.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DisplayName(String);
-
-impl DisplayName {
-    /// `raw` fit to show, or `None` when it holds nothing but control
-    /// characters.
-    #[must_use]
-    pub fn new(raw: &str) -> Option<Self> {
-        let mut shown = raw.chars().filter(|c| !c.is_control());
-        let mut name: String = shown.by_ref().take(MAX_NAME_CHARS).collect();
-        if shown.next().is_some() {
-            name.pop();
-            name.push('…');
-        }
-        (!name.is_empty()).then_some(Self(name))
-    }
-}
-
-impl fmt::Display for DisplayName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
 /// What an access token from `az account get-access-token` says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Token {
@@ -260,19 +248,7 @@ impl Refusal {
     #[must_use]
     pub fn of(text: &str) -> Option<Self> {
         let text = text.to_lowercase();
-        let by_code = text.split("aadsts").skip(1).find_map(|rest| {
-            let code = rest.split(|c: char| !c.is_ascii_digit()).next()?;
-            match code {
-                "50072" | "50074" | "50076" | "50078" | "50079" | "50158" => Some(Self::NeedsMfa),
-                "50132" | "50173" | "65001" | "70043" | "500133" | "700082" => {
-                    Some(Self::NeedsSignIn)
-                }
-                "50020" | "50034" | "50053" | "50057" | "50059" | "50128" | "53003" | "90002"
-                | "500011" | "530003" | "530032" => Some(Self::NoAccess),
-                _ => None,
-            }
-        });
-        by_code.or_else(|| {
+        Self::by_code(&text).or_else(|| {
             if text.contains("does not exist in tenant")
                 || text.contains("not found in the directory")
             {
@@ -284,6 +260,33 @@ impl Refusal {
                 None
             }
         })
+    }
+
+    /// The refusal lower-case `text` names by its AADSTS code.
+    fn by_code(text: &str) -> Option<Self> {
+        text.split("aadsts").skip(1).find_map(|rest| {
+            let code = rest.split(|c: char| !c.is_ascii_digit()).next()?;
+            match code {
+                "50072" | "50074" | "50076" | "50078" | "50079" | "50158" => Some(Self::NeedsMfa),
+                "50132" | "50173" | "65001" | "70043" | "500133" | "700082" => {
+                    Some(Self::NeedsSignIn)
+                }
+                "50020" | "50034" | "50053" | "50057" | "50059" | "50128" | "53003" | "90002"
+                | "500011" | "530003" | "530032" => Some(Self::NoAccess),
+                _ => None,
+            }
+        })
+    }
+
+    /// An error's kind for this refusal, and what it adds to say.
+    const fn kind(self) -> (ErrorKind, &'static str) {
+        match self {
+            Self::NeedsSignIn => (
+                ErrorKind::Expired,
+                " The Azure CLI sign-in has expired: sign in again.",
+            ),
+            Self::NeedsMfa | Self::NoAccess => (ErrorKind::AccessDenied, ""),
+        }
     }
 }
 
@@ -369,9 +372,13 @@ pub trait Az: Clone + Send + Sync + 'static {
         listing: Listing,
     ) -> impl Future<Output = Result<Accounts, PluginError>> + Send;
 
-    /// Every tenant the login can see, including those it is a guest in.
-    fn tenants(&self, dir: &AzDir)
-    -> impl Future<Output = Result<Vec<Tenant>, PluginError>> + Send;
+    /// The tenants the login can see, including those it is a guest in,
+    /// from Azure's tenant list in `cloud`.
+    fn tenants(
+        &self,
+        dir: &AzDir,
+        cloud: Option<Cloud>,
+    ) -> impl Future<Output = Result<TenantList, PluginError>> + Send;
 
     /// Makes `subscription` the default for a bare `az` in `dir`.
     fn set_subscription(
@@ -571,6 +578,137 @@ fn json<T: DeserializeOwned>(command: &str, stdout: &[u8]) -> Result<T, PluginEr
     })
 }
 
+/// One page of Azure's tenant list.
+#[derive(Deserialize)]
+struct TenantPage {
+    #[serde(default)]
+    value: Vec<RawTenant>,
+    #[serde(rename = "nextLink")]
+    next_link: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawTenant {
+    #[serde(rename = "tenantId")]
+    tenant_id: Option<String>,
+    #[serde(rename = "displayName")]
+    display_name: Option<String>,
+    #[serde(rename = "defaultDomain")]
+    default_domain: Option<String>,
+}
+
+impl RawTenant {
+    fn tenant(self) -> Option<Tenant> {
+        Some(Tenant {
+            id: TenantId::parse(self.tenant_id.as_deref()?)?,
+            display_name: self.display_name.as_deref().and_then(DisplayName::new),
+            domain: self.default_domain.as_deref().and_then(DisplayName::new),
+        })
+    }
+}
+
+/// Azure's tenant list, as far as the plugin read it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TenantList {
+    /// Every tenant it holds.
+    Complete(Vec<Tenant>),
+    /// The tenants read before the read stopped early.
+    Partial {
+        /// What it read.
+        tenants: Vec<Tenant>,
+        /// Why it stopped.
+        why: String,
+    },
+}
+
+/// Azure's tenant list, each page read from its URL by `read`: the first,
+/// then each page's `nextLink`. It stops early, keeping what it read, at a
+/// later page that fails, at a link [`next_page`] refuses, past
+/// [`MAX_TENANTS`] tenants, or once the pages after the first have taken
+/// [`TENANT_PAGES_TIME`].
+///
+/// # Errors
+///
+/// `read`'s, for the first page.
+async fn tenant_pages<F, Fut>(
+    resource_manager: Option<&str>,
+    mut read: F,
+) -> Result<TenantList, PluginError>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<TenantPage, PluginError>>,
+{
+    let mut asked = vec![TENANTS_URL.to_owned()];
+    let mut page = read(TENANTS_URL.to_owned()).await?;
+    let started = tokio::time::Instant::now();
+    let mut tenants = Vec::new();
+    let stopped = loop {
+        tenants.extend(page.value.into_iter().filter_map(RawTenant::tenant));
+        if tenants.len() > MAX_TENANTS {
+            tenants.truncate(MAX_TENANTS);
+            break Some(format!("it holds more than {MAX_TENANTS} tenants"));
+        }
+        let next = match next_page(page.next_link, resource_manager, &asked) {
+            Ok(Some(next)) => next,
+            Ok(None) => break None,
+            Err(refused) => break Some(refused),
+        };
+        asked.push(next.clone());
+        let left = TENANT_PAGES_TIME.saturating_sub(started.elapsed());
+        page = match tokio::time::timeout(left, read(next)).await {
+            Ok(Ok(page)) => page,
+            Ok(Err(error)) => {
+                break Some(format!(
+                    "a later page failed: {}",
+                    quoted(&error.to_string(), QUOTED_CHARS)
+                ));
+            }
+            Err(_) => {
+                let time = TENANT_PAGES_TIME.as_secs();
+                break Some(format!("its later pages took over {time} seconds"));
+            }
+        };
+    };
+    Ok(match stopped {
+        None => TenantList::Complete(tenants),
+        Some(why) => TenantList::Partial { tenants, why },
+    })
+}
+
+/// The page `link` names, `None` at the list's end, or why it isn't read:
+/// [`MAX_TENANT_PAGES`] pages were `asked` for already, it isn't a page on
+/// `resource_manager`, or it is one of them.
+fn next_page(
+    link: Option<String>,
+    resource_manager: Option<&str>,
+    asked: &[String],
+) -> Result<Option<String>, String> {
+    let Some(link) = link.filter(|link| !link.is_empty()) else {
+        return Ok(None);
+    };
+    if asked.len() >= MAX_TENANT_PAGES {
+        return Err(format!("it has more than {MAX_TENANT_PAGES} pages"));
+    }
+    let Some(resource_manager) = resource_manager else {
+        return Err("az's cloud is not one whose Resource Manager the plugin knows".to_owned());
+    };
+    // Its scheme, host and port exactly, with nothing az could read another
+    // way or fill in.
+    let on_resource_manager = link
+        .strip_prefix(resource_manager)
+        .is_some_and(|path| path.starts_with('/'))
+        && link
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && byte != b'{' && byte != b'}');
+    if !on_resource_manager {
+        return Err(format!("a next page is not on {resource_manager}"));
+    }
+    if asked.contains(&link) {
+        return Err("a next page links back to one already read".to_owned());
+    }
+    Ok(Some(link))
+}
+
 impl Az for AzCli {
     fn installed(&self) -> Result<(), PluginError> {
         self.program.as_ref().map(drop).ok_or_else(az_missing)
@@ -736,39 +874,17 @@ impl Az for AzCli {
         Ok(accounts_of(raw))
     }
 
-    async fn tenants(&self, dir: &AzDir) -> Result<Vec<Tenant>, PluginError> {
-        #[derive(Deserialize)]
-        struct Page {
-            #[serde(default)]
-            value: Vec<RawTenant>,
-        }
-        #[derive(Deserialize)]
-        struct RawTenant {
-            #[serde(rename = "tenantId")]
-            tenant_id: Option<String>,
-            #[serde(rename = "displayName")]
-            display_name: Option<String>,
-            #[serde(rename = "defaultDomain")]
-            default_domain: Option<String>,
-        }
-        let page: Page = self
-            .run_json(
+    async fn tenants(&self, dir: &AzDir, cloud: Option<Cloud>) -> Result<TenantList, PluginError> {
+        let resource_manager = cloud.map(Cloud::resource_manager);
+        tenant_pages(resource_manager, |url| async move {
+            self.run_json(
                 dir,
-                "az rest /tenants",
-                &["rest", "--method", "get", "--url", TENANTS_URL],
+                TENANTS_COMMAND,
+                &["rest", "--method", "get", "--url", &url],
             )
-            .await?;
-        Ok(page
-            .value
-            .into_iter()
-            .filter_map(|raw| {
-                Some(Tenant {
-                    id: TenantId::parse(raw.tenant_id.as_deref()?)?,
-                    display_name: raw.display_name.as_deref().and_then(DisplayName::new),
-                    domain: raw.default_domain.as_deref().and_then(DisplayName::new),
-                })
-            })
-            .collect())
+            .await
+        })
+        .await
     }
 
     async fn set_subscription(
@@ -962,7 +1078,7 @@ async fn read_federated_token(path: &Path) -> Result<Secret, PluginError> {
     let unusable = |why: &str| {
         PluginError::new(
             ErrorKind::InvalidParams,
-            format!("The federated token file {} {why}.", path.display()),
+            format!("The federated token file {} {why}.", shown_path(path)),
         )
     };
     let unreadable = |error: std::io::Error| unusable(&format!("could not be read ({error})"));
@@ -1024,16 +1140,12 @@ fn failure(command: &str, stderr: &[String]) -> PluginError {
             ErrorKind::Expired,
             " Azure CLI has no consent in this tenant: sign in again to consent, or ask an administrator if only they can.",
         )
+    } else if let Some(refusal) = Refusal::by_code(&text) {
+        refusal.kind()
     } else if says_no_login(&text) {
         (ErrorKind::NotSignedIn, " Sign in again.")
     } else if let Some(refusal) = Refusal::of(&text) {
-        match refusal {
-            Refusal::NeedsSignIn => (
-                ErrorKind::Expired,
-                " The Azure CLI sign-in has expired: sign in again.",
-            ),
-            Refusal::NeedsMfa | Refusal::NoAccess => (ErrorKind::AccessDenied, ""),
-        }
+        refusal.kind()
     } else if has(&["refresh token has expired"]) {
         (
             ErrorKind::Expired,
@@ -1057,32 +1169,41 @@ fn failure(command: &str, stderr: &[String]) -> PluginError {
     } else {
         (ErrorKind::Internal, "")
     };
-    PluginError::new(
-        kind,
-        format!(
-            "{command} failed: {}.{hint}",
-            error_line(stderr).trim_end_matches('.')
-        ),
-    )
+    let said = error_line(stderr).map_or_else(
+        || "az exited with an error".to_owned(),
+        |line| {
+            let line = before_the_ask(line).trim_end();
+            quoted(line.trim_end_matches('.'), MAX_QUOTED_CHARS)
+        },
+    );
+    PluginError::new(kind, format!("{command} failed: {said}.{hint}"))
+}
+
+/// `line` without a trailing `please run:`, in any case.
+fn before_the_ask(line: &str) -> &str {
+    const ASK: &str = "please run:";
+    line.len()
+        .checked_sub(ASK.len())
+        .and_then(|at| line.split_at_checked(at))
+        .filter(|(_, ask)| ask.eq_ignore_ascii_case(ASK))
+        .map_or(line, |(before, _)| before)
 }
 
 /// The line that says what went wrong: `az`'s `ERROR:` line, else the first
 /// `<name> ERROR` line of a wrapper such as a mise shim, else the last line
 /// that is not a warning.
-fn error_line(stderr: &[String]) -> &str {
+fn error_line(stderr: &[String]) -> Option<&str> {
     let mut lines = stderr
         .iter()
         .map(|line| line.trim())
         .filter(|line| !line.is_empty());
     if let Some(error) = lines.clone().find_map(|line| line.strip_prefix("ERROR:")) {
-        return error.trim();
+        return Some(error.trim());
     }
     if let Some(error) = lines.clone().find(|line| is_wrapper_error(line)) {
-        return error;
+        return Some(error);
     }
-    lines
-        .rfind(|line| !line.starts_with("WARNING:") && !line.contains("Warning:"))
-        .unwrap_or("az exited with an error")
+    lines.rfind(|line| !line.starts_with("WARNING:") && !line.contains("Warning:"))
 }
 
 /// `<name> ERROR <text>`, where `<name>` is ASCII letters, digits, `_` or `-`.
@@ -1175,31 +1296,21 @@ impl Tail {
 #[cfg(test)]
 mod tests {
     use runbooks_plugin_protocol::credential::ErrorKind;
-    use serde_json::json;
+    use runbooks_plugin_transport::PluginError;
+    use serde_json::{Value, json};
 
     use std::error::Error;
+    use std::future;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     #[cfg(unix)]
     use super::read_federated_token;
     use super::{
-        DeviceCode, DisplayName, RawAccount, Refusal, Tail, TenantId, accounts_of, failure,
-        parse_device_code, read_capped, read_stderr,
+        Cloud, DeviceCode, RawAccount, Refusal, TENANTS_URL, Tail, TenantId, TenantList,
+        TenantPage, accounts_of, failure, parse_device_code, read_capped, read_stderr,
+        tenant_pages,
     };
-
-    #[test]
-    fn a_display_name_drops_control_characters_and_is_cut_to_fit() {
-        let shown = |raw: &str| DisplayName::new(raw).map(|name| name.to_string());
-        let fits = "é".repeat(256);
-        let cut = format!("{}…", "é".repeat(255));
-        assert_eq!(
-            shown("Con\u{1b}[31mto\u{85}so\n").as_deref(),
-            Some("Con[31mtoso")
-        );
-        assert_eq!(shown(&fits), Some(fits.clone()));
-        assert_eq!(shown(&format!("{fits}é")), Some(cut));
-        assert_eq!(shown("\u{1b}\n"), None);
-        assert_eq!(shown(""), None);
-    }
 
     #[test]
     fn a_refusal_is_named_by_its_aadsts_code_or_its_words() {
@@ -1317,6 +1428,13 @@ mod tests {
             ),
             (
                 vec![
+                    "ERROR: AADSTS50076: Due to a configuration change made by your administrator, you must use multi-factor authentication.",
+                    "Please run 'az login' to setup account.",
+                ],
+                ErrorKind::AccessDenied,
+            ),
+            (
+                vec![
                     "ERROR: AADSTS50020: User account 'ana@contoso.com' from identity provider 'live.com' does not exist in tenant 'Fabrikam' and cannot access the application.",
                 ],
                 ErrorKind::AccessDenied,
@@ -1384,6 +1502,26 @@ mod tests {
         );
     }
 
+    /// An error line that asks to run the command on the next line ends
+    /// before the ask, in any case: the message leaves that line out.
+    #[test]
+    fn an_error_line_ends_before_asking_to_run_a_command() {
+        for ask in ["Please run:", "please run:"] {
+            let error = failure(
+                "az account get-access-token",
+                &stderr(&[
+                    &format!("ERROR: Interactive authentication is needed. {ask}"),
+                    "az login --scope https://management.core.windows.net//.default",
+                ]),
+            );
+            assert_eq!(error.kind(), ErrorKind::Expired);
+            assert_eq!(
+                error.message(),
+                "az account get-access-token failed: \"Interactive authentication is needed\". The Azure CLI sign-in has expired: sign in again."
+            );
+        }
+    }
+
     #[test]
     fn the_error_line_wins_over_warnings() {
         let error = failure(
@@ -1394,9 +1532,17 @@ mod tests {
                 "WARNING: later",
             ]),
         );
-        assert_eq!(error.message(), "az login failed: Something broke.");
+        assert_eq!(error.message(), "az login failed: \"Something broke\".");
         let error = failure("az login", &stderr(&["WARNING: only a warning"]));
         assert_eq!(error.message(), "az login failed: az exited with an error.");
+        let error = failure("az login", &stderr(&["ERROR: Bad\u{1b}[2J\u{202e}news"]));
+        assert_eq!(
+            error.message(),
+            r#"az login failed: "Bad\u{1b}[2J\u{202e}news"."#
+        );
+        let long = format!("ERROR: {}", "x".repeat(1_000_000));
+        let error = failure("az login", &stderr(&[&long]));
+        assert!(error.message().len() < 300, "{}", error.message().len());
         // Without an ERROR: line, the last line that is no Python warning.
         let error = failure(
             "az login",
@@ -1405,7 +1551,10 @@ mod tests {
                 "/opt/az/lib/python3.12/site-packages/x.py:1: UserWarning: deprecated",
             ]),
         );
-        assert_eq!(error.message(), "az login failed: The token is not valid.");
+        assert_eq!(
+            error.message(),
+            "az login failed: \"The token is not valid\"."
+        );
     }
 
     #[test]
@@ -1421,7 +1570,7 @@ mod tests {
         );
         assert_eq!(
             error.message(),
-            "az login failed: mise ERROR No version is set for shim: az."
+            "az login failed: \"mise ERROR No version is set for shim: az\"."
         );
     }
 
@@ -1438,7 +1587,7 @@ mod tests {
         );
         assert_eq!(
             error.message(),
-            "az account list failed: az_wrap-2 ERROR No az installed."
+            "az account list failed: \"az_wrap-2 ERROR No az installed\"."
         );
     }
 
@@ -1548,6 +1697,291 @@ mod tests {
         Ok(())
     }
 
+    const ARM: &str = "https://management.azure.com";
+
+    /// The URL of a later page of Azure's tenant list.
+    fn page_url(n: usize) -> String {
+        format!("{ARM}/tenants?api-version=2022-12-01&%24skiptoken={n}")
+    }
+
+    fn tenant_n(n: usize) -> String {
+        format!("{n:08x}-0000-4000-8000-000000000000")
+    }
+
+    fn page(tenants: &[&str], next: Option<&str>) -> Value {
+        let value: Vec<Value> = tenants.iter().map(|id| json!({"tenantId": id})).collect();
+        json!({"value": value, "nextLink": next})
+    }
+
+    /// A tenant list of `pages` pages, each linking to the next.
+    fn chain(pages: usize) -> Vec<(String, Value)> {
+        let url = |n: usize| {
+            if n == 0 {
+                TENANTS_URL.to_owned()
+            } else {
+                page_url(n)
+            }
+        };
+        (0..pages)
+            .map(|n| {
+                let next = (n + 1 < pages).then(|| page_url(n + 1));
+                (url(n), page(&[&tenant_n(n)], next.as_deref()))
+            })
+            .collect()
+    }
+
+    /// What [`tenant_pages`] read.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Read {
+        tenants: Vec<String>,
+        asked: Vec<String>,
+        /// Why it stopped before the list's end, if it did.
+        stopped: Option<String>,
+    }
+
+    /// Each tenant's id in `list`, and why it stopped early, if it did.
+    fn ids(list: TenantList) -> (Vec<String>, Option<String>) {
+        let (tenants, stopped) = match list {
+            TenantList::Complete(tenants) => (tenants, None),
+            TenantList::Partial { tenants, why } => (tenants, Some(why)),
+        };
+        let ids = tenants.iter().map(|t| t.id.to_string()).collect();
+        (ids, stopped)
+    }
+
+    /// The page at `url` in `pages`. A page not in `pages` fails.
+    fn page_at(pages: &[(String, Value)], url: &str) -> Result<TenantPage, PluginError> {
+        let page = pages
+            .iter()
+            .find(|(at, _)| at == url)
+            .map(|(_, page)| page.clone())
+            .ok_or_else(|| PluginError::new(ErrorKind::Network, "no such page"))?;
+        serde_json::from_value(page)
+            .map_err(|error| PluginError::new(ErrorKind::Internal, error.to_string()))
+    }
+
+    /// What [`tenant_pages`] reads from `pages`, by URL, on
+    /// `resource_manager`.
+    async fn read_pages(
+        pages: &[(String, Value)],
+        resource_manager: Option<&str>,
+    ) -> Result<Read, PluginError> {
+        let mut asked = Vec::new();
+        let read = |url: String| {
+            let page = page_at(pages, &url);
+            asked.push(url);
+            future::ready(page)
+        };
+        let (tenants, stopped) = ids(tenant_pages(resource_manager, read).await?);
+        Ok(Read {
+            tenants,
+            asked,
+            stopped,
+        })
+    }
+
+    /// "Tenants - List" pages its answer: each page's `value`, then the page
+    /// at its `nextLink`. A missing, null or empty `nextLink` ends it.
+    #[tokio::test]
+    async fn the_tenant_list_follows_each_next_link_to_its_end() -> Result<(), PluginError> {
+        let (one, two) = (tenant_n(1), tenant_n(2));
+        for end in [json!(null), json!("")] {
+            let pages = [
+                (TENANTS_URL.to_owned(), page(&[&one], Some(&page_url(2)))),
+                (
+                    page_url(2),
+                    json!({"value": [{"tenantId": two}], "nextLink": end}),
+                ),
+            ];
+            let read = Read {
+                tenants: vec![one.clone(), two.clone()],
+                asked: vec![TENANTS_URL.to_owned(), page_url(2)],
+                stopped: None,
+            };
+            assert_eq!(read_pages(&pages, Some(ARM)).await?, read, "{end}");
+        }
+        Ok(())
+    }
+
+    /// `az rest` attaches a token for whichever of the cloud's endpoints a
+    /// URL starts with, and fills `{subscriptionId}` in any URL, so the list
+    /// follows only a link to a page on the cloud's Resource Manager, in
+    /// visible ASCII with no braces.
+    #[tokio::test]
+    async fn a_next_link_off_resource_manager_is_never_asked_for() -> Result<(), PluginError> {
+        let on_arm = page_url(2);
+        let government = Some(Cloud::UsGovernment.resource_manager());
+        let off_arm = format!("a next page is not on {ARM}");
+        let cases = [
+            "https://management.azure.com/tenants\u{7f}",
+            "https://management.azure.com/tenants\t",
+            "https://management.azure.com/tenants\r",
+            "https://management.azure.com/tenants\0",
+            "https://management.azure.com/ténants",
+            "https://management.azure.com/subscriptions/{subscriptionId}",
+            "https://management.azure.com/tenants{",
+            "https://management.azure.com/tenants}",
+            "https://evil.example/tenants",
+            "https://management.azure.com:8443/tenants",
+            "https://management.azure.com.evil.example/tenants",
+            "https://management.azure.com@evil.example/tenants",
+            "https://management.azure.com./tenants",
+            "https://MANAGEMENT.azure.com/tenants",
+            "https://xn--mnagement-2fd.azure.com/tenants",
+            "https://management.azure.com/tenants\n?x=1",
+            "https://management.azure.com/ten ants",
+            "http://management.azure.com/tenants",
+            "/tenants?api-version=2022-12-01&%24skiptoken=2",
+            "//management.azure.com/tenants",
+            "file:///tenants",
+            "ftp://management.azure.com/tenants",
+            "data:application/json,{}",
+        ]
+        .map(|link| (link, Some(ARM), off_arm.clone()));
+        let unknown = "az's cloud is not one whose Resource Manager the plugin knows".to_owned();
+        let off_government =
+            "a next page is not on https://management.usgovcloudapi.net".to_owned();
+        let one = tenant_n(1);
+        for (link, resource_manager, why) in cases.into_iter().chain([
+            (on_arm.as_str(), None, unknown),
+            (on_arm.as_str(), government, off_government),
+        ]) {
+            let pages = [
+                (TENANTS_URL.to_owned(), page(&[&one], Some(link))),
+                (link.to_owned(), page(&[&tenant_n(2)], None)),
+            ];
+            let read = Read {
+                tenants: vec![one.clone()],
+                asked: vec![TENANTS_URL.to_owned()],
+                stopped: Some(why),
+            };
+            assert_eq!(
+                read_pages(&pages, resource_manager).await?,
+                read,
+                "{link:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A later page that fails, or a link back to a page already read,
+    /// stops the list, keeping the tenants read before it.
+    #[tokio::test]
+    async fn the_tenant_list_keeps_what_it_read_when_it_stops_early() -> Result<(), PluginError> {
+        let (one, two, three) = (tenant_n(1), tenant_n(2), tenant_n(3));
+        let failing = [(TENANTS_URL.to_owned(), page(&[&one], Some(&page_url(2))))];
+        let read = Read {
+            tenants: vec![one.clone()],
+            asked: vec![TENANTS_URL.to_owned(), page_url(2)],
+            stopped: Some("a later page failed: \"network: no such page\"".to_owned()),
+        };
+        assert_eq!(read_pages(&failing, Some(ARM)).await?, read);
+
+        let looping = [
+            (TENANTS_URL.to_owned(), page(&[&one], Some(&page_url(2)))),
+            (page_url(2), page(&[&two], Some(&page_url(3)))),
+            (page_url(3), page(&[&three], Some(&page_url(2)))),
+        ];
+        let read = Read {
+            tenants: vec![one, two, three],
+            asked: vec![TENANTS_URL.to_owned(), page_url(2), page_url(3)],
+            stopped: Some("a next page links back to one already read".to_owned()),
+        };
+        assert_eq!(read_pages(&looping, Some(ARM)).await?, read);
+        Ok(())
+    }
+
+    /// A later page's failure shows only the start of az's error.
+    #[tokio::test]
+    async fn a_later_page_failure_shows_only_the_start_of_azs_error() -> Result<(), PluginError> {
+        let pages = [(
+            TENANTS_URL.to_owned(),
+            page(&[&tenant_n(1)], Some(&page_url(2))),
+        )];
+        let long = |error: PluginError| PluginError::new(error.kind(), "\u{1b}".repeat(70_000));
+        let read = |url: String| future::ready(page_at(&pages, &url).map_err(long));
+        let (_, stopped) = ids(tenant_pages(Some(ARM), read).await?);
+        let shown = format!("\"network: {}\\…\"", "\\u{1b}".repeat(9));
+        assert_eq!(stopped, Some(format!("a later page failed: {shown}")));
+        Ok(())
+    }
+
+    /// The pages after the first get 30 seconds together, counted from the
+    /// first page's answer: a page still running when they're up stops the
+    /// list there, keeping what it read, and is left running nowhere.
+    #[tokio::test(start_paused = true)]
+    async fn the_tenant_list_gives_its_later_pages_30_seconds() -> Result<(), PluginError> {
+        let pages = chain(3);
+        let over = Some("its later pages took over 30 seconds".to_owned());
+        for (each, read, stopped, took) in [(14, 3, None, 68), (16, 2, over, 70)] {
+            let running = AtomicUsize::new(0);
+            let page = |url: String| timed_page(&pages, url, Duration::from_secs(each), &running);
+            let started = tokio::time::Instant::now();
+            let (tenants, why) = ids(tenant_pages(Some(ARM), page).await?);
+            assert_eq!(started.elapsed(), Duration::from_secs(took), "{each} s");
+            assert_eq!(running.load(Ordering::SeqCst), 0, "{each} s");
+            assert_eq!((tenants.len(), why), (read, stopped), "{each} s");
+        }
+        Ok(())
+    }
+
+    /// Counts itself in its counter while it lives.
+    struct Running<'a>(&'a AtomicUsize);
+
+    impl<'a> Running<'a> {
+        fn new(count: &'a AtomicUsize) -> Self {
+            count.fetch_add(1, Ordering::SeqCst);
+            Self(count)
+        }
+    }
+
+    impl Drop for Running<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// The page at `url` in `pages`, after 40 seconds for the first and
+    /// `later` for each after, counted in `running` while it is read.
+    async fn timed_page(
+        pages: &[(String, Value)],
+        url: String,
+        later: Duration,
+        running: &AtomicUsize,
+    ) -> Result<TenantPage, PluginError> {
+        let _running = Running::new(running);
+        let wait = if url == TENANTS_URL {
+            Duration::from_secs(40)
+        } else {
+            later
+        };
+        tokio::time::sleep(wait).await;
+        page_at(pages, &url)
+    }
+
+    /// The list reads at most 100 pages and keeps at most 400 tenants.
+    #[tokio::test]
+    async fn the_tenant_list_stops_at_its_page_and_tenant_caps() -> Result<(), PluginError> {
+        let pages_over = Some("it has more than 100 pages".to_owned());
+        for (pages, stopped) in [(100, None), (101, pages_over)] {
+            let read = read_pages(&chain(pages), Some(ARM)).await?;
+            assert_eq!((read.asked.len(), read.stopped), (100, stopped), "{pages}");
+        }
+        let tenants_over = Some("it holds more than 400 tenants".to_owned());
+        for (count, stopped) in [(400, None), (401, tenants_over)] {
+            let ids: Vec<String> = (0..count).map(tenant_n).collect();
+            let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+            let pages = [(TENANTS_URL.to_owned(), page(&ids, None))];
+            let read = read_pages(&pages, Some(ARM)).await?;
+            assert_eq!(
+                (read.tenants.len(), read.stopped),
+                (400, stopped),
+                "{count}"
+            );
+        }
+        Ok(())
+    }
+
     fn push(tail: &mut Tail, byte: u8, len: usize) {
         tail.push(&vec![byte; len], &mut |_line: &str| {});
     }
@@ -1582,7 +2016,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let fifo = dir.path().join("token");
         crate::fifo::make(&fifo)?;
-        let within = std::time::Duration::from_secs(5);
+        let within = Duration::from_secs(5);
         let read = crate::fifo::answer(&fifo, within, read_federated_token(&fifo)).await?;
         assert!(
             matches!(&read, Some(Err(e)) if e.kind() == ErrorKind::InvalidParams && e.message().contains("FIFO")),

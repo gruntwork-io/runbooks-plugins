@@ -1,26 +1,26 @@
 //! A call's pins, requirements and fields, parsed into the plugin's types.
-//! Every problem in one call is reported at once, each naming its key.
+//! Every problem in one call is reported at once, each naming its key. A
+//! field's value that does not parse is never shown: it may be a secret
+//! typed into the wrong field.
 
 use std::collections::HashMap;
 
 use runbooks_plugin_protocol::credential::{
     ErrorKind, Pins as WirePins, ReachParams, Requirement, RequirementRolesItem, SignInToParams,
 };
-use runbooks_plugin_transport::{PluginError, shown_name};
+use runbooks_plugin_transport::{PluginError, listed, quoted, shown_name};
 
 use std::path::PathBuf;
 
 use crate::choose::Choice;
 use crate::describe::{
-    self, CERTIFICATE_FIELD, CLIENT_ID_FIELD, CLIENT_SECRET_FIELD, FEDERATED_TOKEN_FIELD,
+    CERTIFICATE_FIELD, CLIENT_ID_FIELD, CLIENT_SECRET_FIELD, FEDERATED_TOKEN_FIELD,
     SUBSCRIPTION_LEVEL, TENANT_FIELD, TENANT_LEVEL,
 };
 use crate::ids::{ClientId, SubscriptionId, TenantId, TenantRef};
 use crate::roles::RoleRequirement;
-use crate::service_principal::{
-    Credential, FederatedToken, Secret, ServicePrincipal, is_pkcs12, pkcs12_message,
-};
-use crate::session::SignInMethod;
+use crate::service_principal::{Credential, FederatedToken, Secret, ServicePrincipal, is_pkcs12};
+use crate::shown::{LISTED_ITEMS, QUOTED_CHARS};
 
 /// What `detect` and `signIn` check a credential against, before a tenant
 /// domain is resolved.
@@ -50,7 +50,7 @@ impl Problems {
         }
         Err(PluginError::new(
             ErrorKind::InvalidParams,
-            format!("{call}: {}", self.0.join("; ")),
+            format!("{call}: {}", listed(&self.0, "; ", LISTED_ITEMS)),
         ))
     }
 }
@@ -66,36 +66,36 @@ pub(crate) fn tenant(value: &str, key: &str, problems: &mut Problems) -> Option<
     let value = given(value)?;
     let parsed = TenantRef::parse(value);
     if parsed.is_none() {
-        problems.add(format!("{key} must be {TENANT_EXPECTED}, not {value:?}"));
+        problems.add(format!(
+            "{key} must be {TENANT_EXPECTED}, not {}",
+            quoted(value, QUOTED_CHARS)
+        ));
     }
     parsed
 }
 
 /// # Errors
 ///
-/// `invalidParams` for a pin on a level the plugin does not declare, a
-/// tenant pin that is not a tenant, or a requirement kind other than roles.
+/// `invalidParams` for a tenant pin that is not a tenant, or a requirement
+/// kind other than roles.
 pub(crate) fn constraints(
     call: &str,
     pins: &WirePins,
     requirements: &[Requirement],
 ) -> Result<Constraints, PluginError> {
     let mut problems = Problems::default();
-    let mut constraints = Constraints::default();
-    let mut levels: Vec<&String> = pins.0.keys().collect();
-    levels.sort();
-    for level in levels {
-        let value = pins.0.get(level).map_or("", String::as_str);
-        match level.as_str() {
-            TENANT_LEVEL => {
-                constraints.tenant = tenant(value, "pins.tenant", &mut problems);
-            }
-            SUBSCRIPTION_LEVEL => constraints.subscription = given(value).map(str::to_owned),
-            other => problems.add(format!(
-                "pins.{other} is not a level: the levels are {TENANT_LEVEL} and {SUBSCRIPTION_LEVEL}"
-            )),
-        }
-    }
+    let mut constraints = Constraints {
+        tenant: pins
+            .0
+            .get(TENANT_LEVEL)
+            .and_then(|value| tenant(value, "pins.tenant", &mut problems)),
+        subscription: pins
+            .0
+            .get(SUBSCRIPTION_LEVEL)
+            .and_then(|value| given(value))
+            .map(str::to_owned),
+        ..Constraints::default()
+    };
     for requirement in requirements {
         match requirement {
             Requirement::Roles { roles } => add_roles(roles, &mut constraints.roles, &mut problems),
@@ -134,11 +134,18 @@ pub(crate) fn login_tenant(
     fields: &HashMap<String, String>,
     constraints: &Constraints,
 ) -> Result<Option<TenantRef>, PluginError> {
-    let mut problems = Problems::default();
     let typed = fields
         .get(TENANT_FIELD)
-        .and_then(|value| tenant(value, &format!("fields.{TENANT_FIELD}"), &mut problems));
-    problems.check("signIn")?;
+        .and_then(|value| given(value))
+        .map(|value| {
+            TenantRef::parse(value).ok_or_else(|| {
+                invalid(
+                    "signIn",
+                    &format!("fields.{TENANT_FIELD} must be {TENANT_EXPECTED}"),
+                )
+            })
+        })
+        .transpose()?;
     match (&constraints.tenant, typed) {
         (Some(pin), Some(typed)) if pin != &typed => Err(PluginError::new(
             ErrorKind::PinMismatch,
@@ -147,38 +154,6 @@ pub(crate) fn login_tenant(
         (Some(pin), _) => Ok(Some(pin.clone())),
         (None, typed) => Ok(typed),
     }
-}
-
-/// # Errors
-///
-/// `invalidParams` naming each field that `method` does not have.
-pub(crate) fn known_fields(
-    method: SignInMethod,
-    fields: &HashMap<String, String>,
-) -> Result<(), PluginError> {
-    let known: Vec<String> = describe::method(method, None)
-        .fields
-        .into_iter()
-        .map(|field| field.name)
-        .collect();
-    let mut unknown: Vec<&str> = fields
-        .keys()
-        .filter(|name| !known.contains(name))
-        .map(|name| shown_name(name))
-        .collect();
-    if unknown.is_empty() {
-        return Ok(());
-    }
-    unknown.sort_unstable();
-    Err(PluginError::new(
-        ErrorKind::InvalidParams,
-        format!(
-            "signIn: the {} method has no field {}; its fields are {}",
-            method.name(),
-            unknown.join(", "),
-            known.join(", ")
-        ),
-    ))
 }
 
 /// A service principal from `signIn`'s fields. The tenant is the pinned
@@ -200,9 +175,7 @@ pub(crate) fn service_principal(
         || Err(format!("fields.{CLIENT_ID_FIELD} is required")),
         |value| {
             ClientId::parse(value).ok_or_else(|| {
-                format!(
-                    "fields.{CLIENT_ID_FIELD} must be the app's client ID, a GUID, not {value:?}"
-                )
+                format!("fields.{CLIENT_ID_FIELD} must be the app's client ID, a GUID")
             })
         },
     );
@@ -217,12 +190,10 @@ pub(crate) fn service_principal(
         )),
         (Some(secret), None, None) => Ok(Credential::Secret(Secret::new(secret.clone()))),
         (None, Some(path), None) if is_pkcs12(&path) => Err(format!(
-            "fields.{CERTIFICATE_FIELD}: {}",
-            pkcs12_message(&path)
+            "fields.{CERTIFICATE_FIELD}: The Azure CLI takes a PEM certificate, not a PKCS#12 file. Convert it with openssl pkcs12 -in <file> -out <file>.pem -nodes."
         )),
         (None, Some(path), None) if !path.is_absolute() => Err(format!(
-            "fields.{CERTIFICATE_FIELD} must be an absolute path, not {}",
-            path.display()
+            "fields.{CERTIFICATE_FIELD} must be an absolute path to a PEM certificate"
         )),
         (None, Some(path), None) => Ok(Credential::Certificate(path)),
         (None, None, Some(token)) => Ok(Credential::FederatedToken(FederatedToken::Given(
@@ -260,14 +231,11 @@ pub const MAX_REACH_IDS: usize = 100;
 ///
 /// # Errors
 ///
-/// `invalidParams` for a level other than the tenant level, or more than
-/// [`MAX_REACH_IDS`] ids.
+/// `invalidParams` for more than [`MAX_REACH_IDS`] ids.
 pub(crate) fn reach_ids(params: &ReachParams) -> Result<Vec<Option<TenantRef>>, PluginError> {
-    const CALL: &str = "reach";
-    reach_level(CALL, &params.level)?;
     if params.ids.len() > MAX_REACH_IDS {
         return Err(invalid(
-            CALL,
+            "reach",
             &format!(
                 "ids holds {} ids, more than {MAX_REACH_IDS}",
                 params.ids.len()
@@ -285,30 +253,14 @@ pub(crate) fn reach_ids(params: &ReachParams) -> Result<Vec<Option<TenantRef>>, 
 ///
 /// # Errors
 ///
-/// `invalidParams` for a level other than the tenant level, or an id that
-/// is neither a GUID nor a domain.
+/// `invalidParams` for an id that is neither a GUID nor a domain.
 pub(crate) fn sign_in_to_tenant(params: &SignInToParams) -> Result<TenantRef, PluginError> {
-    const CALL: &str = "signInTo";
-    reach_level(CALL, &params.level)?;
     TenantRef::parse(&params.id).ok_or_else(|| {
         invalid(
-            CALL,
+            "signInTo",
             &format!("id is {}, not {TENANT_EXPECTED}", shown_name(&params.id)),
         )
     })
-}
-
-fn reach_level(call: &str, level: &str) -> Result<(), PluginError> {
-    if level == TENANT_LEVEL {
-        return Ok(());
-    }
-    Err(invalid(
-        call,
-        &format!(
-            "level {} does not offer reach: only {TENANT_LEVEL} does",
-            shown_name(level)
-        ),
-    ))
 }
 
 fn invalid(call: &str, problem: &str) -> PluginError {
@@ -320,35 +272,25 @@ fn invalid(call: &str, problem: &str) -> PluginError {
 ///
 /// # Errors
 ///
-/// `invalidParams` for a level the plugin does not declare, a missing
-/// level, a null tenant (that level is not optional), or an id that is not
-/// a GUID.
+/// `invalidParams` for a missing level or an id that is not a GUID.
 pub(crate) fn choice(
     targets: &HashMap<String, Option<String>>,
 ) -> Result<(TenantId, Option<SubscriptionId>), PluginError> {
     let mut problems = Problems::default();
-    let mut levels: Vec<&String> = targets.keys().collect();
-    levels.sort();
-    for level in levels {
-        if level != TENANT_LEVEL && level != SUBSCRIPTION_LEVEL {
-            problems.add(format!(
-                "targets.{level} is not a level: the levels are {TENANT_LEVEL} and {SUBSCRIPTION_LEVEL}"
-            ));
-        }
-    }
-    let tenant = targets.get(TENANT_LEVEL).map_or_else(
-        || Err(format!("targets.{TENANT_LEVEL} is required")),
-        |id| {
-            let id = id.as_deref().ok_or_else(|| {
-                format!(
-                    "targets.{TENANT_LEVEL} is null, but the {TENANT_LEVEL} level is not optional"
-                )
-            })?;
-            TenantId::parse(id).ok_or_else(|| {
-                format!("targets.{TENANT_LEVEL} must be a tenant id from targets, not {id:?}")
-            })
-        },
-    );
+    let tenant = targets
+        .get(TENANT_LEVEL)
+        .and_then(Option::as_deref)
+        .map_or_else(
+            || Err(format!("targets.{TENANT_LEVEL} is required")),
+            |id| {
+                TenantId::parse(id).ok_or_else(|| {
+                    format!(
+                        "targets.{TENANT_LEVEL} must be a tenant id from targets, not {}",
+                        quoted(id, QUOTED_CHARS)
+                    )
+                })
+            },
+        );
     let subscription = targets.get(SUBSCRIPTION_LEVEL).map_or_else(
         || {
             Err(format!(
@@ -360,7 +302,8 @@ pub(crate) fn choice(
                 .map(|id| {
                     SubscriptionId::parse(id).ok_or_else(|| {
                         format!(
-                            "targets.{SUBSCRIPTION_LEVEL} must be a subscription id from targets, not {id:?}"
+                            "targets.{SUBSCRIPTION_LEVEL} must be a subscription id from targets, not {}",
+                            quoted(id, QUOTED_CHARS)
                         )
                     })
                 })
@@ -482,7 +425,7 @@ mod tests {
                     ("tenantId", TENANT),
                     ("clientCertificatePath", "/sp.pfx"),
                 ]),
-                vec!["PEM certificate, not /sp.pfx"],
+                vec!["takes a PEM certificate, not a PKCS#12 file"],
             ),
             (
                 map(&[
@@ -532,7 +475,7 @@ mod tests {
     fn every_problem_is_reported_with_its_key() -> Result<(), Box<dyn std::error::Error>> {
         let error = constraints(
             "signIn",
-            &Pins(map(&[("tenant", "not a tenant"), ("account", "1")])),
+            &Pins(map(&[("tenant", "not a tenant")])),
             &[
                 Requirement::Scopes {
                     scopes: vec!["x".to_owned()],
@@ -549,13 +492,7 @@ mod tests {
         .ok_or("the params were accepted")?;
         assert_eq!(error.kind(), ErrorKind::InvalidParams);
         let message = error.message();
-        for part in [
-            "pins.account",
-            "pins.tenant",
-            "\"not a tenant\"",
-            "scopes",
-            "no name",
-        ] {
+        for part in ["pins.tenant", "\"not a tenant\"", "scopes", "no name"] {
             assert!(message.contains(part), "{part} in {message}");
         }
         Ok(())
@@ -596,19 +533,12 @@ mod tests {
     }
 
     #[test]
-    fn a_choice_needs_a_tenant_and_declared_levels() -> Result<(), Box<dyn std::error::Error>> {
-        let error = choice(&targets(&[
-            ("subscription", Some("x")),
-            ("role", Some("y")),
-        ]))
-        .err()
-        .ok_or("the choice was accepted")?;
+    fn a_choice_needs_a_tenant() -> Result<(), Box<dyn std::error::Error>> {
+        let error = choice(&targets(&[("subscription", Some("x"))]))
+            .err()
+            .ok_or("the choice was accepted")?;
         let message = error.message();
-        for part in [
-            "targets.role",
-            "targets.tenant is required",
-            "targets.subscription",
-        ] {
+        for part in ["targets.tenant is required", "targets.subscription"] {
             assert!(message.contains(part), "{part} in {message}");
         }
         choice(&targets(&[
@@ -634,9 +564,7 @@ mod tests {
             .ok_or("a null tenant was accepted")?;
         assert_eq!(error.kind(), ErrorKind::InvalidParams);
         assert!(
-            error
-                .message()
-                .contains("targets.tenant is null, but the tenant level is not optional"),
+            error.message().contains("targets.tenant is required"),
             "{}",
             error.message()
         );
