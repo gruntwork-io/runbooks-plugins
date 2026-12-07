@@ -27,8 +27,8 @@
 //!   Identity Center role are not checked: they are for the account and
 //!   role already checked.
 //! - **Pins** are keyed by level: `account` (`ssoAccountId`) and `role`
-//!   (`ssoRoleName`). A credential that does not match fails with
-//!   `pinMismatch`.
+//!   (`ssoRoleName`). A credential that does not match fails a sign-in
+//!   with `pinMismatch`, and detection passes over it for the next source.
 //! - **A run gets** `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
 //!   `AWS_SESSION_TOKEN` and `AWS_REGION`, as env and as outputs, and
 //!   `AWS_CREDENTIAL_EXPIRATION` when the keys expire.
