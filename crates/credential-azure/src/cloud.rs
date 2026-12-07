@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 
 use runbooks_plugin_protocol::credential::ErrorKind;
-use runbooks_plugin_transport::{PluginError, shown_name};
+use runbooks_plugin_transport::{PluginError, listed, shown_name};
+
+use crate::shown::LISTED_ITEMS;
 
 /// The setting that names the block's cloud.
 const SETTING: &str = "cloud";
@@ -58,7 +60,7 @@ impl Cloud {
                 ErrorKind::InvalidParams,
                 format!(
                     "configure: Azure has no setting {}: its only setting is {SETTING}",
-                    unknown.join(", ")
+                    listed(&unknown, ", ", LISTED_ITEMS)
                 ),
             ));
         }

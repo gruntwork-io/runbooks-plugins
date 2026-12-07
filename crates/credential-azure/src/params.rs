@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use runbooks_plugin_protocol::credential::{
     ErrorKind, Pins as WirePins, ReachParams, Requirement, RequirementRolesItem, SignInToParams,
 };
-use runbooks_plugin_transport::{PluginError, quoted, shown_name};
+use runbooks_plugin_transport::{PluginError, listed, quoted, shown_name};
 
 use std::path::PathBuf;
 
@@ -20,7 +20,7 @@ use crate::describe::{
 use crate::ids::{ClientId, SubscriptionId, TenantId, TenantRef};
 use crate::roles::RoleRequirement;
 use crate::service_principal::{Credential, FederatedToken, Secret, ServicePrincipal, is_pkcs12};
-use crate::shown::QUOTED_CHARS;
+use crate::shown::{LISTED_ITEMS, QUOTED_CHARS};
 
 /// What `detect` and `signIn` check a credential against, before a tenant
 /// domain is resolved.
@@ -50,7 +50,7 @@ impl Problems {
         }
         Err(PluginError::new(
             ErrorKind::InvalidParams,
-            format!("{call}: {}", self.0.join("; ")),
+            format!("{call}: {}", listed(&self.0, "; ", LISTED_ITEMS)),
         ))
     }
 }

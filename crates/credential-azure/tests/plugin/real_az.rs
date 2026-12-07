@@ -615,6 +615,54 @@ async fn a_local_login_az_cannot_use_is_not_found() -> TestResult {
     Ok(())
 }
 
+/// An error quotes only the start of a long path from the app or the
+/// environment: the state directory and a federated token file.
+#[tokio::test]
+async fn an_error_quotes_only_the_start_of_a_long_path() -> TestResult {
+    let long = format!("/abs/path/{}", "é".repeat(100_000));
+    let (scripted, state, local) = (
+        ScriptedAz::new()?,
+        tempfile::tempdir()?,
+        tempfile::tempdir()?,
+    );
+    fs::write(local.path().join("azureProfile.json"), "{}")?;
+    let vars = [
+        ("AZURE_CONFIG_DIR", local.path().as_os_str()),
+        ("AZURE_CLIENT_ID", CLIENT.as_ref()),
+        ("AZURE_TENANT_ID", CONTOSO.as_ref()),
+        ("AZURE_FEDERATED_TOKEN_FILE", long.as_ref()),
+    ]
+    .map(|(name, value)| (name.into(), value.to_owned()));
+    let plugin = || AzurePlugin::new(host(vars.clone()), installed(&scripted), now);
+    let mut answers = Vec::new();
+
+    let mut app = App::start(plugin())?;
+    app.configure(state.path()).await?;
+    let env = detect_params(&json!([{"kind": "env"}]), &json!({}), &json!([]));
+    answers.push(app.call("detect", env).await?);
+
+    let mut app = App::start(plugin())?;
+    app.call("configure", configure_params(Path::new(&long), &json!({}))?)
+        .await?;
+    let cli = detect_params(
+        &json!([{"kind": "named", "name": "cli"}]),
+        &json!({}),
+        &json!([]),
+    );
+    answers.push(app.call("detect", cli).await?);
+
+    for answer in answers {
+        let message = error_message(&answer).ok_or("an error")?;
+        assert!(
+            message.len() < 4096,
+            "{} bytes: {}",
+            message.len(),
+            message.chars().take(200).collect::<String>()
+        );
+    }
+    Ok(())
+}
+
 /// Scripted answers for one sign-in as ana@contoso.com, in a cloud az
 /// names `cloud` (as `az cloud show` prints it).
 fn signs_in_to(cloud: &str) -> Result<ScriptedAz, Box<dyn Error>> {

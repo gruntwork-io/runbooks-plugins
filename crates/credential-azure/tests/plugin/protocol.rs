@@ -332,6 +332,13 @@ async fn every_env_value_is_a_declared_name_and_only_names_go_to_outputs() -> Te
 #[tokio::test]
 async fn an_error_quotes_only_the_start_of_a_long_value() -> TestResult {
     let long = "é".repeat(100_000);
+    let az = FakeAz::new(World::one_subscription()?);
+    let mut unconfigured = App::start(AzurePlugin::new(host([]), az, now))?;
+    let settings = configure_params(Path::new("/abs/path"), &many_keys(70_000))?;
+    let response = unconfigured.call("configure", settings).await?;
+    assert_eq!(error_kind(&response), Some("invalidParams"), "configure");
+    let mut messages = vec![error_message(&response).unwrap_or_default().to_owned()];
+
     let mut fixture = Fixture::new(World::one_subscription()?).await?;
     fixture.log_in_locally()?;
     fixture.app.result("detect", cli_detect()).await?;
@@ -374,18 +381,58 @@ async fn an_error_quotes_only_the_start_of_a_long_value() -> TestResult {
                 &json!({"subscription": long}),
             ),
         ),
+        (
+            "detect",
+            detect_params(&cli, &json!({}), &roles(&long, "/")),
+        ),
+        (
+            "detect",
+            detect_params(&cli, &json!({}), &roles("Owner", &long)),
+        ),
+        (
+            "detect",
+            detect_params(&cli, &json!({}), &roles("\u{1b}[2J\nOwner\u{202e}", "/")),
+        ),
+        (
+            "detect",
+            detect_params(&cli, &json!({}), &nameless_roles(60_000)),
+        ),
     ];
     for (method, params) in calls {
         let response = fixture.app.call(method, params).await?;
-        let message = error_message(&response).unwrap_or_default();
+        // The transport answers internal in place of a line past its limit.
+        assert_ne!(error_kind(&response), Some("internal"), "{method}");
+        messages.push(error_message(&response).unwrap_or_default().to_owned());
+    }
+    for message in messages {
         assert!(
-            !message.is_empty() && message.len() < 512,
-            "{method}: {} bytes: {}",
+            !message.is_empty()
+                && message.len() < 2048
+                && !message.contains(['\u{1b}', '\n', '\u{202e}']),
+            "{} bytes: {}",
             message.len(),
             message.chars().take(200).collect::<String>()
         );
     }
     Ok(())
+}
+
+/// A requirement of `role` at `scope`.
+fn roles(role: &str, scope: &str) -> Value {
+    json!([{"kind": "roles", "roles": [{"role": role, "scope": scope}]}])
+}
+
+/// `count` required roles with no name.
+fn nameless_roles(count: usize) -> Value {
+    json!([{"kind": "roles", "roles": vec![json!({"role": ""}); count]}])
+}
+
+/// An object with `count` keys that name no setting.
+fn many_keys(count: usize) -> Value {
+    (0..count)
+        .map(|n| (format!("k{n}"), json!("x")))
+        .collect::<serde_json::Map<_, _>>()
+        .into()
 }
 
 #[tokio::test]
@@ -712,7 +759,7 @@ async fn a_missing_role_fails_select_and_another_subscription_can_be_chosen() ->
     );
     let message = error_message(&response).unwrap_or_default();
     assert!(
-        message.contains(&format!("owner at /subscriptions/{PROD}")),
+        message.contains(&format!("\"owner\" at \"/subscriptions/{PROD}\"")),
         "{message}"
     );
     let env = fixture.app.call("env", json!({})).await?;

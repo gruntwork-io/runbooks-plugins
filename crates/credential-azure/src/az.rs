@@ -26,6 +26,7 @@ use crate::id_token::IdTokens;
 use crate::ids::{ObjectId, SubscriptionId, TenantId, TenantRef};
 use crate::process_tree::{Killer, ProcessTree, STOP_GRACE};
 use crate::service_principal::{Credential, FederatedToken, Secret, ServicePrincipal};
+use crate::shown::shown_path;
 
 /// Where the error for a missing `az` sends the person to install it.
 pub const AZ_INSTALL_URL: &str = "https://learn.microsoft.com/cli/azure/install-azure-cli";
@@ -105,7 +106,7 @@ fn unwritable(path: &Path, error: &std::io::Error) -> PluginError {
         ErrorKind::Internal,
         format!(
             "az's CA bundle {} could not be written: {error}",
-            path.display()
+            shown_path(path)
         ),
     )
 }
@@ -932,7 +933,7 @@ async fn read_federated_token(path: &Path) -> Result<Secret, PluginError> {
     let unusable = |why: &str| {
         PluginError::new(
             ErrorKind::InvalidParams,
-            format!("The federated token file {} {why}.", path.display()),
+            format!("The federated token file {} {why}.", shown_path(path)),
         )
     };
     let unreadable = |error: std::io::Error| unusable(&format!("could not be read ({error})"));

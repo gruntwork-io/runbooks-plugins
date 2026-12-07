@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use runbooks_plugin_protocol::credential::ErrorKind;
 use runbooks_plugin_transport::{OwnerOnly, PathKind, PluginError};
 
+use crate::shown::shown_path;
+
 /// Every sign-in directory's name starts with this, so `signOut` can find
 /// them all, including any an earlier process left behind.
 const PREFIX: &str = "az-";
@@ -97,7 +99,10 @@ impl StateDir {
                     let _partial = fs::remove_dir_all(&dir);
                     Err(PluginError::new(
                         ErrorKind::Internal,
-                        format!("copying the Azure CLI login in {}: {error}", from.display()),
+                        format!(
+                            "copying the Azure CLI login in {}: {error}",
+                            shown_path(&from)
+                        ),
                     ))
                 }
             }
@@ -201,7 +206,7 @@ async fn blocking<T: Send + 'static>(
 fn state_error(path: &Path, error: &io::Error) -> PluginError {
     PluginError::new(
         ErrorKind::Internal,
-        format!("the state directory {}: {error}", path.display()),
+        format!("the state directory {}: {error}", shown_path(path)),
     )
 }
 
@@ -243,7 +248,7 @@ fn create_private_dir(state_dir: &StateDir) -> Result<PathBuf, PluginError> {
         ErrorKind::Internal,
         format!(
             "the state directory {} already holds {MAX_ATTEMPTS} sign-in directories: sign out to clear them",
-            state.display()
+            shown_path(state)
         ),
     ))
 }
@@ -259,7 +264,7 @@ fn restrict_or_remove(dir: &Path, owner_only: &OwnerOnly) -> Result<(), PluginEr
             Err(error) => format!("could not be read: {error}"),
         },
     };
-    let message = format!("the sign-in directory {} {problem}", dir.display());
+    let message = format!("the sign-in directory {} {problem}", shown_path(dir));
     let message = match fs::remove_dir_all(dir) {
         Ok(()) => message,
         Err(removal) => format!("{message}; removing it failed too: {removal}"),

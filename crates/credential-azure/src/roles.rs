@@ -1,9 +1,10 @@
 //! `requiredRoles`: the Azure roles the signed-in principal must hold.
 
 use runbooks_plugin_protocol::credential::{Requirement, RequirementRolesItem};
-use runbooks_plugin_transport::PluginError;
+use runbooks_plugin_transport::{PluginError, listed, quoted};
 
 use crate::ids::SubscriptionId;
+use crate::shown::{LISTED_ITEMS, QUOTED_CHARS};
 
 /// The scope a role defaults to: the chosen subscription.
 pub(crate) const SUBSCRIPTION_SCOPE: &str = "subscription";
@@ -60,9 +61,12 @@ pub(crate) struct MissingRole {
 pub(crate) fn unmet(missing: &[MissingRole], principal: &str) -> PluginError {
     let list: Vec<String> = missing
         .iter()
-        .map(|m| match m.scope.as_str() {
-            SUBSCRIPTION_SCOPE => format!("{} at the subscription (none chosen)", m.role),
-            scope => format!("{} at {scope}", m.role),
+        .map(|m| {
+            let role = quoted(&m.role, QUOTED_CHARS);
+            match m.scope.as_str() {
+                SUBSCRIPTION_SCOPE => format!("{role} at the subscription (none chosen)"),
+                scope => format!("{role} at {}", quoted(scope, QUOTED_CHARS)),
+            }
         })
         .collect();
     let plural = missing.len() > 1;
@@ -72,7 +76,7 @@ pub(crate) fn unmet(missing: &[MissingRole], principal: &str) -> PluginError {
     let message = format!(
         "{principal} is missing the required role{}: {}. Ask an administrator to assign {}, then sign in again.{}",
         if plural { "s" } else { "" },
-        list.join(", "),
+        listed(&list, ", ", LISTED_ITEMS),
         if plural { "them" } else { "it" },
         if elevate {
             " For User Access Administrator at /, a Global Administrator can turn on \"Access management for Azure resources\" in Entra ID > Properties, then sign in again."
@@ -134,7 +138,7 @@ mod tests {
         );
         assert_eq!(error.kind(), ErrorKind::RequirementNotMet);
         let message = error.message();
-        assert!(message.starts_with("ana@contoso.com is missing the required roles: User Access Administrator at /, Owner at the subscription (none chosen)."), "{message}");
+        assert!(message.starts_with("ana@contoso.com is missing the required roles: \"User Access Administrator\" at \"/\", \"Owner\" at the subscription (none chosen)."), "{message}");
         assert!(
             message.contains("Access management for Azure resources"),
             "{message}"
@@ -156,7 +160,7 @@ mod tests {
             assert_eq!(
                 unmet(&missing, "ana@contoso.com").message(),
                 format!(
-                    "ana@contoso.com is missing the required role: {role} at {scope}. Ask an administrator to assign it, then sign in again."
+                    "ana@contoso.com is missing the required role: {role:?} at {scope:?}. Ask an administrator to assign it, then sign in again."
                 )
             );
         }
