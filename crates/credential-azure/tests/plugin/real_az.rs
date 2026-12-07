@@ -619,7 +619,15 @@ async fn a_local_login_az_cannot_use_is_not_found() -> TestResult {
 /// environment: the state directory and a federated token file.
 #[tokio::test]
 async fn an_error_quotes_only_the_start_of_a_long_path() -> TestResult {
-    let long = format!("/abs/path/{}", "é".repeat(100_000));
+    let root = Path::new(if cfg!(windows) {
+        r"C:\abs\path"
+    } else {
+        "/abs/path"
+    });
+    let long = root
+        .join("é".repeat(100_000))
+        .to_string_lossy()
+        .into_owned();
     let (scripted, state, local) = (
         ScriptedAz::new()?,
         tempfile::tempdir()?,
