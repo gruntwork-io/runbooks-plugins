@@ -571,34 +571,39 @@ async fn env_renews_a_federated_token_file_or_request_within_the_refresh_window(
 }
 
 /// A federated token given as is can't be renewed: once its sign-in has
-/// expired, env answers expired.
+/// expired, env answers expired. A second before, env still answers.
 #[tokio::test]
 async fn env_answers_expired_once_a_given_federated_token_lapses() -> TestResult {
-    let mut world = World::service_principal()?;
-    world.expires_at = Some(now());
-    let mut fixture = Fixture::new(world, &[]).await?;
-    let typed = fields(&[
-        ("clientId", CLIENT),
-        ("tenantId", CONTOSO),
-        ("federatedToken", FEDERATED_TOKEN),
-    ]);
-    fixture
-        .app
-        .result(
-            "signIn",
-            sign_in_params("service_principal", &typed, &json!({})),
-        )
-        .await?;
-    fixture
-        .app
-        .result(
-            "select",
-            json!({"targets": {"tenant": CONTOSO, "subscription": PROD}}),
-        )
-        .await?;
-    let env = fixture.app.call("env", json!({})).await?;
-    assert_eq!(error_kind(&env), Some("expired"), "{env}");
-    assert_eq!(fixture.logins().len(), 1);
+    for (expires_at, refused) in [
+        (now() + Duration::seconds(1), None),
+        (now(), Some("expired")),
+    ] {
+        let mut world = World::service_principal()?;
+        world.expires_at = Some(expires_at);
+        let mut fixture = Fixture::new(world, &[]).await?;
+        let typed = fields(&[
+            ("clientId", CLIENT),
+            ("tenantId", CONTOSO),
+            ("federatedToken", FEDERATED_TOKEN),
+        ]);
+        fixture
+            .app
+            .result(
+                "signIn",
+                sign_in_params("service_principal", &typed, &json!({})),
+            )
+            .await?;
+        fixture
+            .app
+            .result(
+                "select",
+                json!({"targets": {"tenant": CONTOSO, "subscription": PROD}}),
+            )
+            .await?;
+        let env = fixture.app.call("env", json!({})).await?;
+        assert_eq!(error_kind(&env), refused, "{env}");
+        assert_eq!(fixture.logins().len(), 1);
+    }
     Ok(())
 }
 

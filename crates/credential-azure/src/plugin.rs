@@ -11,6 +11,9 @@
 //!   requested. `az` refreshes its other tokens during the run. A federated
 //!   token given as is can't be renewed: once its sign-in expires, `env`
 //!   answers `expired`.
+//! - A sign-in expires when `az` stops serving its token, 5 minutes before
+//!   the token's own expiry: that is the time `expiresAt` and an `expired`
+//!   answer show.
 //! - A service principal signs in through `az` too, so a script's bare `az`
 //!   works; `env` adds its credential for the tools that read it directly.
 
