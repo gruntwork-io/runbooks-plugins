@@ -581,7 +581,21 @@ struct App {
 }
 
 impl App {
+    /// The plugin, configured with no settings.
     async fn start(aws: FakeAws, env: Environment) -> Result<Self, Box<dyn Error>> {
+        let mut app = Self::serving(aws, env)?;
+        let configured = app
+            .call(
+                "configure",
+                json!({"protocolVersion": PROTOCOL_VERSION, "caller": "runbooks/0.31.0", "stateDir": std::env::temp_dir(), "callTimeoutsMillis": runbooks_limits()}),
+            )
+            .await?;
+        assert_valid("configureResult", &at(&configured, "/result"))?;
+        Ok(app)
+    }
+
+    /// The plugin, not yet configured.
+    fn serving(aws: FakeAws, env: Environment) -> Result<Self, Box<dyn Error>> {
         let (stdin, plugin_stdin) = duplex(64 * 1024);
         let (plugin_stdout, stdout) = duplex(64 * 1024);
         let message = json!({ "oneOf": [
@@ -591,7 +605,7 @@ impl App {
         ]});
         let clock = FixedClock(OffsetDateTime::parse(NOW, &Rfc3339)?);
         let plugin = AwsPlugin::new(connect(aws), clock, env);
-        let mut app = Self {
+        Ok(Self {
             stdin: Some(stdin),
             stdout: BufReader::new(stdout).lines(),
             _serve: tokio::spawn(serve(plugin, plugin_stdin, plugin_stdout)),
@@ -602,15 +616,7 @@ impl App {
             notifications: Vec::new(),
             written: Vec::new(),
             wait: WAIT,
-        };
-        let configured = app
-            .call(
-                "configure",
-                json!({"protocolVersion": PROTOCOL_VERSION, "caller": "runbooks/0.31.0", "stateDir": std::env::temp_dir(), "callTimeoutsMillis": runbooks_limits()}),
-            )
-            .await?;
-        assert_valid("configureResult", &at(&configured, "/result"))?;
-        Ok(app)
+        })
     }
 
     /// Sends a request without waiting for its response.
@@ -829,7 +835,7 @@ async fn the_blocks_default_region_is_the_runs_when_nothing_else_names_one() -> 
         ("AWS_ACCESS_KEY_ID", "AKIAGOV"),
         ("AWS_SECRET_ACCESS_KEY", SECRET),
     ]);
-    let mut app = App::start(aws.clone(), env).await?;
+    let mut app = App::serving(aws.clone(), env)?;
     app.ok(
         "configure",
         configure_params(&json!({"defaultRegion": "us-gov-east-1"})),
@@ -870,7 +876,7 @@ async fn the_blocks_default_region_is_the_runs_when_nothing_else_names_one() -> 
 /// Every problem with the settings at once, each by name.
 #[tokio::test]
 async fn settings_aws_does_not_have_or_a_bad_region_are_refused_by_name() -> TestResult {
-    let mut app = App::start(FakeAws::default(), Environment::default()).await?;
+    let mut app = App::serving(FakeAws::default(), Environment::default())?;
     let hidden =
         "AWS has no setting (a name that is not an identifier): its only setting is defaultRegion";
     for (settings, says, never) in [
@@ -930,12 +936,13 @@ fn network_params(network: &[(&str, &str)]) -> Result<Value, Box<dyn Error>> {
 #[tokio::test]
 async fn configure_refuses_a_ca_bundle_or_proxy_it_cannot_use_by_name() -> TestResult {
     let aws = FakeAws::default();
-    let mut app = App::start(aws.clone(), Environment::default()).await?;
+    App::start(aws.clone(), Environment::default()).await?;
     assert_eq!(
         aws.network()
             .map(|network| (network.ca_bundle, network.proxy)),
         Some((None, None))
     );
+    let mut app = App::serving(aws.clone(), Environment::default())?;
 
     let dir = tempfile::tempdir()?;
     let file = |name: &str, bytes: &[u8]| -> Result<String, Box<dyn Error>> {
@@ -1013,12 +1020,13 @@ async fn configure_refuses_a_ca_bundle_or_proxy_it_cannot_use_by_name() -> TestR
     let mut padded = fs::read(bundle)?;
     padded.resize(1024 * 1024, b'\n');
     let padded = file("padded.pem", &padded)?;
-    app.ok(
-        "configure",
-        network_params(&[("caBundleFile", padded.as_str())])?,
-        "configureResult",
-    )
-    .await?;
+    App::serving(aws, Environment::default())?
+        .ok(
+            "configure",
+            network_params(&[("caBundleFile", padded.as_str())])?,
+            "configureResult",
+        )
+        .await?;
     Ok(())
 }
 

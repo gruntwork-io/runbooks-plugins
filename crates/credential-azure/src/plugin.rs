@@ -109,7 +109,6 @@ impl<C: Connect> fmt::Debug for AzurePlugin<C> {
 struct Configured<A> {
     az: A,
     state: StateDir,
-    network: Network,
     cloud: Option<Cloud>,
 }
 
@@ -938,35 +937,22 @@ fn not_signed_in() -> PluginError {
 
 impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
     async fn configure(&self, params: ConfigureParams) -> Result<ConfigureResult, PluginError> {
-        let state_dir = PathBuf::from(&params.state_dir);
         let cloud = Cloud::of_settings(&params.settings)?;
-        let network = Network {
-            ca_bundle_file: params.ca_bundle_file.map(PathBuf::from),
-            proxy: params.proxy,
-        };
         let configured = if let Some(configured) = self.configured.get() {
             configured
         } else {
+            let network = Network {
+                ca_bundle_file: params.ca_bundle_file.map(PathBuf::from),
+                proxy: params.proxy,
+            };
             let az = self.connect.connect(&network).await?;
-            // Of configures at once, the first to connect is kept.
             self.configured.get_or_init(|| Configured {
                 az,
-                state: StateDir::new(state_dir.clone(), self.host.owner_only()),
-                network: network.clone(),
+                state: StateDir::new(PathBuf::from(&params.state_dir), self.host.owner_only()),
                 cloud,
             })
         };
-        if configured.state.path() == state_dir
-            && configured.network == network
-            && configured.cloud == cloud
-        {
-            Ok(describe::configure_result(&configured.az))
-        } else {
-            Err(PluginError::new(
-                ErrorKind::InvalidParams,
-                "configure: this plugin is already configured with another stateDir, network or cloud: start a new process for another block",
-            ))
-        }
+        Ok(describe::configure_result(&configured.az))
     }
 
     async fn detect(&self, params: DetectParams) -> Result<DetectResult, PluginError> {

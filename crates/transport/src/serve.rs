@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, mpsc};
 use tokio::task::{self, JoinError, JoinSet};
 use tokio::time;
 
@@ -79,7 +79,7 @@ where
         lines,
         running: JoinSet::new(),
         open: HashMap::new(),
-        limits: Arc::default(),
+        configured: Arc::default(),
     };
     let write = async { write_lines(queue, output).await.map_err(ServeError::Write) };
     tokio::try_join!(calls.run(BufReader::new(input)), write)?;
@@ -111,7 +111,24 @@ async fn write_lines<W: AsyncWrite + Unpin>(
 type Outcome = Result<Map<String, Value>, PluginError>;
 
 /// The app's limit on each method's answer: `configure`'s `callTimeoutsMillis`.
-struct Limits(HashMap<String, NonZeroU64>);
+type Limits = HashMap<String, NonZeroU64>;
+
+#[derive(Default)]
+struct Configured {
+    /// Set by the first `configure` that succeeds, before its response is
+    /// written, so the app cannot send a call that finds them unset after
+    /// reading that response.
+    params: OnceLock<ConfigureParams>,
+    /// Held through each `configure`, so each is held to the params of the
+    /// first to succeed.
+    one_at_a_time: Mutex<()>,
+}
+
+impl Configured {
+    fn limits(&self) -> Option<&Limits> {
+        self.params.get().map(|params| &params.call_timeouts_millis)
+    }
+}
 
 struct Calls<P> {
     plugin: Arc<P>,
@@ -120,10 +137,7 @@ struct Calls<P> {
     /// The request id of every task in `running`, so a call whose task
     /// panicked is still answered.
     open: HashMap<task::Id, Id>,
-    /// Set by the first `configure` that succeeds, before its response is
-    /// written, so the app cannot send a call that finds them unset after
-    /// reading that response.
-    limits: Arc<OnceLock<Limits>>,
+    configured: Arc<Configured>,
 }
 
 impl<P: CredentialPlugin> Calls<P> {
@@ -154,7 +168,7 @@ impl<P: CredentialPlugin> Calls<P> {
         match request {
             Err(rejection) => self.write(wire::rejection_line(rejection)?).await,
             Ok(Request { id, method, .. })
-                if self.limits.get().is_none() && method != RpcMethod::Configure =>
+                if self.configured.params.get().is_none() && method != RpcMethod::Configure =>
             {
                 let error = PluginError::new(
                     ErrorKind::NotConfigured,
@@ -166,7 +180,7 @@ impl<P: CredentialPlugin> Calls<P> {
                 let prompts = Prompts::new(id.clone(), self.lines.clone());
                 let task = self.running.spawn(call(
                     Arc::clone(&self.plugin),
-                    Arc::clone(&self.limits),
+                    Arc::clone(&self.configured),
                     method,
                     params,
                     prompts,
@@ -220,11 +234,10 @@ impl<P: CredentialPlugin> Calls<P> {
 
 /// One call, within the app's limit on its method: its params parsed into
 /// the method's type, the plugin's answer, and that answer as the response's
-/// `result`. A `configure` is held to the limits it brings, and sets them for
-/// every later call once it succeeds.
+/// `result`.
 async fn call<P: CredentialPlugin>(
     plugin: Arc<P>,
-    limits: Arc<OnceLock<Limits>>,
+    configured: Arc<Configured>,
     method: RpcMethod,
     params: Map<String, Value>,
     prompts: Prompts,
@@ -232,23 +245,7 @@ async fn call<P: CredentialPlugin>(
     let answer = Box::pin(async {
         match method {
             RpcMethod::Configure => {
-                let params: ConfigureParams = parse(method, params)?;
-                if params.protocol_version != PROTOCOL_VERSION {
-                    return Err(PluginError::new(
-                        ErrorKind::UnsupportedProtocolVersion,
-                        format!(
-                            "protocol version {:?} is not supported: this plugin speaks {PROTOCOL_VERSION:?}",
-                            params.protocol_version
-                        ),
-                    ));
-                }
-                configure::check(&params)?;
-                let asked = Limits(params.call_timeouts_millis.clone());
-                let answer =
-                    within(Some(&asked), method, Box::pin(plugin.configure(params))).await?;
-                let result = result(method, answer)?;
-                limits.get_or_init(|| asked);
-                Ok(result)
+                answer_configure(&*plugin, &configured, parse(method, params)?).await
             }
             RpcMethod::Detect => result(method, plugin.detect(parse(method, params)?).await?),
             RpcMethod::SignIn => result(
@@ -266,7 +263,48 @@ async fn call<P: CredentialPlugin>(
             RpcMethod::SignOut => result(method, plugin.sign_out().await?),
         }
     });
-    within(limits.get(), method, answer).await
+    within(configured.limits(), method, answer).await
+}
+
+/// A `configure`, held to the limits it brings. Once one has succeeded, a
+/// later one must bring the same params, and the plugin answers it again.
+async fn answer_configure<P: CredentialPlugin>(
+    plugin: &P,
+    configured: &Configured,
+    params: ConfigureParams,
+) -> Outcome {
+    if params.protocol_version != PROTOCOL_VERSION {
+        return Err(PluginError::new(
+            ErrorKind::UnsupportedProtocolVersion,
+            format!(
+                "protocol version {:?} is not supported: this plugin speaks {PROTOCOL_VERSION:?}",
+                params.protocol_version
+            ),
+        ));
+    }
+    configure::check(&params)?;
+    let _alone = configured.one_at_a_time.lock().await;
+    if configured
+        .params
+        .get()
+        .is_some_and(|first| *first != params)
+    {
+        return Err(PluginError::new(
+            ErrorKind::InvalidParams,
+            "this plugin is already configured with other params: start a new process for another block",
+        ));
+    }
+    let asked = params.clone();
+    let method = RpcMethod::Configure;
+    let answer = within(
+        Some(&asked.call_timeouts_millis),
+        method,
+        Box::pin(plugin.configure(params)),
+    )
+    .await?;
+    let result = result(method, answer)?;
+    configured.params.get_or_init(|| asked);
+    Ok(result)
 }
 
 /// A method's answer, boxed so the futures and stack frames that wait on it
@@ -280,7 +318,7 @@ async fn within<T>(
     method: RpcMethod,
     answer: Answer<'_, T>,
 ) -> Result<T, PluginError> {
-    let Some(limit) = limits.and_then(|limits| limits.0.get(method.name())) else {
+    let Some(limit) = limits.and_then(|limits| limits.get(method.name())) else {
         return answer.await;
     };
     let wait = Duration::from_millis(limit.get()).saturating_sub(ANSWER_BEFORE_LIMIT);

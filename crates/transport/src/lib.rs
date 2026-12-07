@@ -11,6 +11,9 @@
 //!   gets `unsupportedProtocolVersion`. One whose `stateDir` is not absolute,
 //!   or whose `proxy` is not an http or https URL with a host, gets
 //!   `invalidParams` before the plugin sees it.
+//! - Configures run one at a time. Once one has succeeded, a later one with
+//!   other params gets `invalidParams`; one with the same params is answered
+//!   by the plugin again.
 //! - A call still running a second before the app's limit on its method,
 //!   from `configure`'s `callTimeoutsMillis`, is cancelled and gets error
 //!   kind `timedOut`. A `configure` is held to the limit it brings.

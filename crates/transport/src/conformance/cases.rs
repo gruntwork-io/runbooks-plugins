@@ -16,6 +16,8 @@ pub(super) enum Case {
     ZeroCallTimeout,
     RelativeStateDir,
     UnusableProxy,
+    ConfigureAgain,
+    ConfigureElsewhere,
     MissingCaBundle,
     CaBundleDirectory,
     CaBundleWithoutCertificate,
@@ -27,13 +29,15 @@ pub(super) enum Case {
     SignOutBeforeSignIn,
 }
 
-pub(super) const CASES: [Case; 15] = [
+pub(super) const CASES: [Case; 17] = [
     Case::AnotherProtocolVersion,
     Case::BeforeConfigure,
     Case::UnknownSetting,
     Case::ZeroCallTimeout,
     Case::RelativeStateDir,
     Case::UnusableProxy,
+    Case::ConfigureAgain,
+    Case::ConfigureElsewhere,
     Case::MissingCaBundle,
     Case::CaBundleDirectory,
     Case::CaBundleWithoutCertificate,
@@ -67,6 +71,16 @@ impl Case {
                 refuses_configure(plugin, ("stateDir", json!("state")), INVALID).await
             }
             Self::UnusableProxy => unusable_proxy(plugin).await,
+            Self::ConfigureAgain => {
+                plugin.configure().await?;
+                plugin.configure().await?;
+                Ok(())
+            }
+            Self::ConfigureElsewhere => {
+                plugin.configure().await?;
+                let elsewhere = json!(text(&plugin.dir.join("elsewhere"))?);
+                refuses_configure(plugin, ("stateDir", elsewhere), INVALID).await
+            }
             Self::MissingCaBundle => {
                 let missing = plugin.dir.join("missing.pem");
                 refuses_ca_bundle(plugin, &missing).await

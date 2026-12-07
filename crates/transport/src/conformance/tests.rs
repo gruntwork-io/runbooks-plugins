@@ -39,7 +39,7 @@ async fn answer_lines(
     mut output: DuplexStream,
 ) -> io::Result<()> {
     let mut lines = BufReader::new(input).lines();
-    let mut configured = false;
+    let mut configured = None;
     while let Some(line) = lines.next_line().await? {
         let request: Value = serde_json::from_str(&line)?;
         let id = request.get("id").cloned().unwrap_or(Value::Null);
@@ -57,15 +57,27 @@ async fn answer_lines(
     Ok(())
 }
 
-fn answer(fault: Fault, configured: &mut bool, request: &Value) -> Result<Value, ErrorKind> {
+/// `configured` holds the params of the first `configure` to succeed.
+fn answer(
+    fault: Fault,
+    configured: &mut Option<Value>,
+    request: &Value,
+) -> Result<Value, ErrorKind> {
     let method = request.get("method").and_then(Value::as_str);
     let params = request.get("params").unwrap_or(&Value::Null);
     if method == Some("configure") {
         configure(fault, params)?;
-        *configured = true;
+        match configured {
+            Some(first) if first != params && keeps(fault, Case::ConfigureElsewhere) => {
+                return Err(ErrorKind::InvalidParams);
+            }
+            Some(_) if !keeps(fault, Case::ConfigureAgain) => return Err(ErrorKind::InvalidParams),
+            Some(_) => {}
+            None => *configured = Some(params.clone()),
+        }
         return Ok(configure_result());
     }
-    if !*configured && keeps(fault, Case::BeforeConfigure) {
+    if configured.is_none() && keeps(fault, Case::BeforeConfigure) {
         return Err(ErrorKind::NotConfigured);
     }
     let text = |pointer| params.pointer(pointer).and_then(Value::as_str);

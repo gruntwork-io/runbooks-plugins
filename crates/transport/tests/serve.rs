@@ -495,6 +495,71 @@ async fn configure_refuses_a_relative_state_dir_and_a_proxy_that_is_not_an_http_
     Ok(())
 }
 
+/// The plugin answers a later configure again, so it can read again what it
+/// lists, but only with the params of the first to succeed.
+#[tokio::test]
+async fn a_later_configure_must_bring_the_first_ones_params() -> TestResult {
+    let fake = Fake::default();
+    let configures = Arc::clone(&fake.configures);
+    let mut app = App::start(fake)?;
+    app.configure().await?;
+    let mut params = configure_params(PROTOCOL_VERSION, CALLER, &runbooks_limits());
+    let fields = params.as_object_mut().ok_or("params are an object")?;
+    // No settings are the same as empty ones.
+    fields.insert("settings".to_owned(), json!({}));
+    let response = app.call(json!(1), "configure", params.clone()).await?;
+    assert_eq!(
+        at(&response, "/result/protocolVersion"),
+        PROTOCOL_VERSION,
+        "{response}"
+    );
+    assert_eq!(configures.load(Ordering::SeqCst), 2);
+
+    for (id, (name, value)) in (2..).zip([
+        ("stateDir", json!(std::env::temp_dir().join("block-2"))),
+        ("proxy", json!("http://proxy.example.com:3128")),
+        ("settings", json!({"defaultRegion": "us-east-1"})),
+        ("callTimeoutsMillis", json!({"configure": 1_000})),
+    ]) {
+        let mut other = params.clone();
+        let fields = other.as_object_mut().ok_or("params are an object")?;
+        fields.insert(name.to_owned(), value);
+        let response = app.call(json!(id), "configure", other).await?;
+        assert_error(&response, &json!(id), -32602, "invalidParams");
+    }
+    assert_eq!(configures.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+/// Configures run one at a time, so one sent while another runs is held to
+/// that one's params once it succeeds.
+#[tokio::test(start_paused = true)]
+async fn a_configure_sent_while_another_runs_waits_for_it() -> TestResult {
+    let fake = Fake::default();
+    let release = Arc::clone(&fake.release);
+    let configures = Arc::clone(&fake.configures);
+    let mut app = App::start(fake)?;
+    let hanging = configure_params(PROTOCOL_VERSION, HANGING_CALLER, &runbooks_limits());
+    app.request(json!(1), "configure", hanging).await?;
+    let other = configure_params(PROTOCOL_VERSION, CALLER, &runbooks_limits());
+    app.request(json!(2), "configure", other).await?;
+    // Paused time passes only once every task waits.
+    let answered = timeout(Duration::from_secs(1), app.receive()).await;
+    assert!(answered.is_err(), "{answered:?}");
+    assert_eq!(configures.load(Ordering::SeqCst), 1);
+    release.notify_one();
+
+    let first = app.receive().await?;
+    assert_eq!(
+        (at(&first, "/id"), at(&first, "/result/protocolVersion")),
+        (json!(1), json!(PROTOCOL_VERSION)),
+        "{first}"
+    );
+    assert_error(&app.receive().await?, &json!(2), -32602, "invalidParams");
+    assert_eq!(configures.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
 #[tokio::test]
 async fn unknown_fields_are_ignored() -> TestResult {
     let mut app = App::start(Fake::default())?;

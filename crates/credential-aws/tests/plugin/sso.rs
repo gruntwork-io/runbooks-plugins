@@ -175,7 +175,8 @@ async fn without_a_default_region_field_a_run_gets_the_blocks() -> TestResult {
         .account(ACCOUNT, "Production", &["deploy"])?
         .role_keys(ACCOUNT, "deploy", vec![Ok(keys("ASIASSO", IN_AN_HOUR))])
         .caller("ASIASSO", ACCOUNT, SSO_ARN)?;
-    let mut app = paused(aws.clone()).await?;
+    let mut app = App::serving(aws.clone(), Environment::default())?;
+    app.wait = PAUSED_WAIT;
     app.ok(
         "configure",
         configure_params(&json!({"defaultRegion": "ap-southeast-2"})),
