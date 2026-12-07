@@ -20,6 +20,7 @@ use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
 use aws_smithy_http_client::tls::{self, TlsContext, TrustStore};
 use aws_smithy_http_client::{Builder, ConnectorBuilder};
 use aws_types::SdkConfig;
+use runbooks_plugin_transport::{DisplayName, MAX_QUOTED_CHARS, quoted, shown_name};
 use rustls::RootCertStore;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
@@ -201,12 +202,11 @@ impl Aws for SdkAws {
             .and_then(|account| AccountId::parse(account).ok())
             .ok_or_else(|| unexpected("a 12-digit Account"))?;
 
-        let iam = aws_sdk_iam::Client::from_conf(
-            aws_sdk_iam::config::Builder::from(&self.shared)
-                .region(sdk_region(region))
-                .credentials_provider(sdk_credentials(credentials))
-                .build(),
-        );
+        let mut iam = aws_sdk_iam::config::Builder::from(&self.shared)
+            .region(sdk_region(region))
+            .credentials_provider(sdk_credentials(credentials));
+        iam.set_endpoint_url(self.endpoint.clone());
+        let iam = aws_sdk_iam::Client::from_conf(iam.build());
         // The alias only names the account on the identity card. Keys that
         // may not call iam:ListAccountAliases still sign in.
         let alias = iam
@@ -214,7 +214,13 @@ impl Aws for SdkAws {
             .send()
             .await
             .ok()
-            .and_then(|aliases| aliases.account_aliases().first().cloned());
+            .and_then(|aliases| {
+                aliases
+                    .account_aliases()
+                    .first()
+                    .and_then(|alias| DisplayName::new(alias))
+                    .map(|alias| alias.to_string())
+            });
 
         Ok(CallerIdentity {
             account,
@@ -378,8 +384,8 @@ impl Aws for SdkAws {
                 let id = AccountId::parse(account.account_id()?).ok()?;
                 let name = account
                     .account_name()
-                    .filter(|name| !name.is_empty())
-                    .map_or_else(|| id.to_string(), str::to_owned);
+                    .and_then(DisplayName::new)
+                    .map_or_else(|| id.to_string(), |name| name.to_string());
                 Some(SsoAccount { id, name })
             }));
             next_token = page.next_token().map(str::to_owned);
@@ -620,9 +626,12 @@ where
             let server_error = error
                 .raw_response()
                 .is_some_and(|response| response.status().is_server_error());
+            let shown = error.code().map_or(code, shown_name);
             let detail = match error.message() {
-                Some(message) if !message.is_empty() => format!("{code}: {message}"),
-                _ => code.to_owned(),
+                Some(message) if !message.is_empty() => {
+                    format!("{shown}: {}", quoted(message, MAX_QUOTED_CHARS))
+                }
+                _ => shown.to_owned(),
             };
             (kind_of_code(code, server_error), detail)
         }
@@ -793,13 +802,23 @@ mod tests {
         )?;
         assert_eq!(
             error.to_string(),
-            "STS: InvalidClientTokenId: The security token included in the request is invalid."
+            "STS: InvalidClientTokenId: \"The security token included in the request is invalid.\""
         );
         assert_eq!(
             answered(403, "AccessDenied", Some(""))?.detail,
             "AccessDenied"
         );
         assert_eq!(answered(403, "AccessDenied", None)?.detail, "AccessDenied");
+        assert_eq!(
+            answered(400, "Throttling", Some("slow\u{1b}[2J\ndown"))?.detail,
+            r#"Throttling: "slow\u{1b}[2J\ndown""#
+        );
+        assert_eq!(
+            answered(400, "Bad\u{1b}[2JCode", None)?.detail,
+            "(a name that is not an identifier)"
+        );
+        let long = answered(400, "Throttling", Some(&"x".repeat(1_000_000)))?;
+        assert!(long.detail.len() < 300, "{} bytes", long.detail.len());
         Ok(())
     }
 
@@ -1025,7 +1044,7 @@ mod tests {
             "/assignment/accounts" => json(
                 200,
                 None,
-                r#"{"accountList":[{"accountId":"123456789012","accountName":"Production"}],"nextToken":"more"}"#,
+                r#"{"accountList":[{"accountId":"123456789012","accountName":"Produc\u001btion\n"}],"nextToken":"more"}"#,
             ),
             "/assignment/roles" if second_page => {
                 json(200, None, r#"{"roleList":[{"roleName":"admin"}]}"#)
@@ -1251,6 +1270,33 @@ mod tests {
         }
     }
 
+    /// STS's caller and IAM's account alias, which holds control characters,
+    /// ESC as XML writes it, and a format character.
+    fn caller_with_alias(_target: &str, body: &str) -> String {
+        if body.contains("Action=ListAccountAliases") {
+            xml(
+                200,
+                "<ListAccountAliasesResponse><ListAccountAliasesResult><IsTruncated>false</IsTruncated><AccountAliases><member>dev&#x1b;[2J\u{85}ops\u{202e}x</member></AccountAliases></ListAccountAliasesResult></ListAccountAliasesResponse>",
+            )
+        } else {
+            xml(
+                200,
+                "<GetCallerIdentityResponse><GetCallerIdentityResult><Arn>arn:aws:iam::123456789012:user/someone</Arn><Account>123456789012</Account></GetCallerIdentityResult></GetCallerIdentityResponse>",
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn an_account_alias_drops_control_characters() -> TestResult {
+        let aws = FakeSso::start(caller_with_alias)?;
+        let caller = aws
+            .aws
+            .caller_identity(&signing_keys(), &Region::parse("us-east-1")?)
+            .await?;
+        assert_eq!(caller.alias.as_deref(), Some("dev[2Jops\u{202e}x"));
+        Ok(())
+    }
+
     fn xml(status: u16, body: &str) -> String {
         format!(
             "HTTP/1.1 {status} Fake\r\ncontent-type: text/xml\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -1365,17 +1411,17 @@ mod tests {
             (
                 "forbidden",
                 AwsErrorKind::Refused,
-                "ForbiddenException: No access",
+                "ForbiddenException: \"No access\"",
             ),
             (
                 "revoked",
                 AwsErrorKind::Expired,
-                "UnauthorizedException: Session token not found or invalid",
+                "UnauthorizedException: \"Session token not found or invalid\"",
             ),
             (
                 "gone",
                 AwsErrorKind::NotFound,
-                "ResourceNotFoundException: Could not find account",
+                "ResourceNotFoundException: \"Could not find account\"",
             ),
         ] {
             let error = sso
