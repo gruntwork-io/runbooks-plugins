@@ -19,7 +19,12 @@
 //!   That is how a sign-in is cancelled.
 //! - Only `env` returns secret values. The transport's own error messages
 //!   never repeat a value from a request.
+//!
+//! The `conformance` feature adds `conformance::check`: the rules every
+//! credential plugin keeps alike, which each plugin runs against its binary.
 
+#[cfg(feature = "conformance")]
+pub mod conformance;
 mod error;
 mod line;
 mod owner_only;

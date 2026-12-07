@@ -8,10 +8,15 @@ repository.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# The contract tests each credential plugin runs against its own binary.
+conformance = ["dep:tempfile", "tokio/process"]
+
 [dependencies]
 runbooks-plugin-protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "rt", "sync", "time"] }
 

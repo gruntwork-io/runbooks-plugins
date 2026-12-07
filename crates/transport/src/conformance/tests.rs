@@ -1,0 +1,217 @@
+use std::error::Error;
+use std::path::Path;
+use std::{fs, future, io};
+
+use runbooks_plugin_protocol::PROTOCOL_VERSION;
+use runbooks_plugin_protocol::credential::{DetectParams, ErrorKind, Requirement, Source};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex};
+
+use super::cases::{CASES, Case};
+use super::{Failure, Failures, Plugin, check, check_with};
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+/// The rule the fake breaks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    None,
+    Breaks(Case),
+    KeepsRunning,
+}
+
+fn keeps(fault: Fault, case: Case) -> bool {
+    fault != Fault::Breaks(case)
+}
+
+/// A plugin over in-memory pipes that keeps every rule but `fault`'s.
+fn fake(fault: Fault, dir: &Path) -> Plugin {
+    let (input, fake_input) = duplex(64 * 1024);
+    let (fake_output, output) = duplex(64 * 1024);
+    let answering = tokio::spawn(answer_lines(fault, fake_input, fake_output));
+    let exited = async move { answering.await.map_err(io::Error::other)? };
+    Plugin::new(Box::new(input), Box::new(output), Box::pin(exited), dir)
+}
+
+async fn answer_lines(
+    fault: Fault,
+    input: DuplexStream,
+    mut output: DuplexStream,
+) -> io::Result<()> {
+    let mut lines = BufReader::new(input).lines();
+    let mut configured = false;
+    while let Some(line) = lines.next_line().await? {
+        let request: Value = serde_json::from_str(&line)?;
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        let response = match answer(fault, &mut configured, &request) {
+            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+            Err(kind) => json!({"jsonrpc": "2.0", "id": id, "error": {
+                "code": -32000, "message": "fake", "data": {"kind": kind},
+            }}),
+        };
+        output.write_all(format!("{response}\n").as_bytes()).await?;
+    }
+    if fault == Fault::KeepsRunning {
+        future::pending::<()>().await;
+    }
+    Ok(())
+}
+
+fn answer(fault: Fault, configured: &mut bool, request: &Value) -> Result<Value, ErrorKind> {
+    let method = request.get("method").and_then(Value::as_str);
+    let params = request.get("params").unwrap_or(&Value::Null);
+    if method == Some("configure") {
+        configure(fault, params)?;
+        *configured = true;
+        return Ok(configure_result());
+    }
+    if !*configured && keeps(fault, Case::BeforeConfigure) {
+        return Err(ErrorKind::NotConfigured);
+    }
+    let text = |pointer| params.pointer(pointer).and_then(Value::as_str);
+    match method {
+        Some("signIn")
+            if text("/method") != Some("key") && keeps(fault, Case::UnknownSignInMethod) =>
+        {
+            Err(ErrorKind::InvalidParams)
+        }
+        Some("detect") => detect(fault, params),
+        Some("reach" | "signInTo")
+            if text("/level") != Some("tenant") && keeps(fault, Case::LevelWithoutReach) =>
+        {
+            Err(ErrorKind::InvalidParams)
+        }
+        Some("env") if !keeps(fault, Case::EnvBeforeSignIn) => Ok(json!({})),
+        Some("signOut") if keeps(fault, Case::SignOutBeforeSignIn) => Ok(json!({})),
+        _ => Err(ErrorKind::NotSignedIn),
+    }
+}
+
+fn configure(fault: Fault, params: &Value) -> Result<(), ErrorKind> {
+    if params.pointer("/protocolVersion").and_then(Value::as_str) != Some(PROTOCOL_VERSION)
+        && keeps(fault, Case::AnotherProtocolVersion)
+    {
+        return Err(ErrorKind::UnsupportedProtocolVersion);
+    }
+    let object = |pointer| params.pointer(pointer).and_then(Value::as_object);
+    let zero = object("/callTimeoutsMillis")
+        .is_some_and(|limits| limits.values().any(|limit| limit.as_u64() == Some(0)));
+    let settings = object("/settings").is_some_and(|settings| !settings.is_empty());
+    let ca_bundle = params.pointer("/caBundleFile").and_then(Value::as_str);
+    if (zero && keeps(fault, Case::ZeroCallTimeout))
+        || (settings && keeps(fault, Case::UnknownSetting))
+        || ca_bundle.is_some_and(|path| !ca_bundle_accepted(fault, Path::new(path)))
+    {
+        return Err(ErrorKind::InvalidParams);
+    }
+    Ok(())
+}
+
+fn ca_bundle_accepted(fault: Fault, path: &Path) -> bool {
+    match fs::metadata(path) {
+        Err(_missing) => !keeps(fault, Case::MissingCaBundle),
+        Ok(found) if found.is_dir() => !keeps(fault, Case::CaBundleDirectory),
+        Ok(_file) => {
+            fs::read_to_string(path).is_ok_and(|pem| pem.contains("-----BEGIN CERTIFICATE-----"))
+                || !keeps(fault, Case::CaBundleWithoutCertificate)
+        }
+    }
+}
+
+fn detect(fault: Fault, params: &Value) -> Result<Value, ErrorKind> {
+    let params: DetectParams =
+        serde_json::from_value(params.clone()).map_err(|_malformed| ErrorKind::InvalidParams)?;
+    let unknown_source = params
+        .sources
+        .iter()
+        .any(|source| matches!(source, Source::Named { name } if name != "cli"));
+    let undeclared = params
+        .requirements
+        .iter()
+        .any(|requirement| matches!(requirement, Requirement::Roles { .. }));
+    if (unknown_source && keeps(fault, Case::UnknownNamedSource))
+        || (undeclared && keeps(fault, Case::UndeclaredRequirementKind))
+    {
+        return Err(ErrorKind::InvalidParams);
+    }
+    Ok(json!({"found": false}))
+}
+
+fn configure_result() -> Value {
+    json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "driverVersion": "0",
+        "methods": [{"name": "key", "label": "Key", "fields": []}],
+        "levels": [
+            {"name": "tenant", "label": "Tenant", "chosen": "afterSignIn", "reach": true},
+            {"name": "project", "label": "Project", "chosen": "afterSignIn"},
+        ],
+        "sources": ["cli"],
+        "requirements": ["scopes"],
+        "names": [],
+    })
+}
+
+async fn check_fake(fault: Fault) -> Result<(), Failures> {
+    check_with(|dir| Ok(fake(fault, dir))).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_plugin_that_keeps_every_rule_passes() -> Result<(), Failures> {
+    check_fake(Fault::None).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_broken_rule_fails_its_own_case_and_no_other() {
+    for case in CASES {
+        let failed: Vec<Case> = match check_fake(Fault::Breaks(case)).await {
+            Ok(()) => Vec::new(),
+            Err(failures) => failures.0.iter().map(|(failed, _)| *failed).collect(),
+        };
+        assert_eq!(failed, [case]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_plugin_that_outlives_its_input_fails_every_case() -> TestResult {
+    let Err(failures) = check_fake(Fault::KeepsRunning).await else {
+        return Err("a plugin that kept running passed".into());
+    };
+    let kept: Vec<Case> = failures
+        .0
+        .iter()
+        .filter(|(_, failure)| matches!(failure, Failure::KeptRunning))
+        .map(|(case, _)| *case)
+        .collect();
+    assert_eq!(kept, CASES);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_binary_that_cannot_start_fails_every_case() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let Err(failures) = check(&dir.path().join("missing")).await else {
+        return Err("a missing binary passed".into());
+    };
+    let failed: Vec<Case> = failures
+        .0
+        .iter()
+        .filter(|(_, failure)| matches!(failure, Failure::Io(_)))
+        .map(|(case, _)| *case)
+        .collect();
+    assert_eq!(failed, CASES);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failure_shows_its_case_the_request_and_what_was_expected() -> TestResult {
+    let Err(failures) = check_fake(Fault::Breaks(Case::UnknownSetting)).await else {
+        return Err("a plugin that took an unknown setting passed".into());
+    };
+    let shown = failures.to_string();
+    assert_eq!(format!("{failures:?}"), shown);
+    for part in ["UnknownSetting", "noSuchSetting", "invalidParams"] {
+        assert!(shown.contains(part), "{shown}");
+    }
+    Ok(())
+}
