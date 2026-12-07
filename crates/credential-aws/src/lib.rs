@@ -25,8 +25,9 @@
 //!   field's choices. When it lists some, signing in with another is
 //!   refused; when it lists none, a sign-in takes any profile the files have.
 //! - The credential a sign-in or detection gives is checked with STS
-//!   `GetCallerIdentity`, in the home region of its region's partition,
-//!   before it is used. Then Account `GetRegionOptStatus` says whether the
+//!   `GetCallerIdentity` before it is used, in the home region of the
+//!   partition of the SSO region for an IAM Identity Center role, else of
+//!   the run's region. Then Account `GetRegionOptStatus` says whether the
 //!   account has enabled the run's region: if not, the identity warns. A
 //!   check that fails warns of nothing. Fresh keys `env` gets for an IAM
 //!   Identity Center role are not checked: they are for the account and

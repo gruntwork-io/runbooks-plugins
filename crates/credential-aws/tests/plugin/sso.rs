@@ -206,6 +206,26 @@ async fn without_a_default_region_field_a_run_gets_the_blocks() -> TestResult {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_roles_keys_are_checked_in_the_sso_regions_partition_not_the_runs() -> TestResult {
+    let aws = FakeAws::default()
+        .polls(vec![Ok(approved())])
+        .account(ACCOUNT, "Production", &["deploy"])?
+        .role_keys(ACCOUNT, "deploy", vec![Ok(keys("ASIAGOV", IN_AN_HOUR))])
+        .caller("ASIAGOV", ACCOUNT, SSO_ARN)?;
+    let mut app = paused(aws.clone()).await?;
+    let sign_in = json!({
+        "method": "sso",
+        "fields": {"ssoStartUrl": START_URL, "ssoRegion": "us-gov-east-1", "defaultRegion": "eu-central-1"},
+        "pins": {},
+        "requirements": [],
+    });
+    app.ok("signIn", sign_in, "signInResult").await?;
+    let checked_in: Vec<String> = aws.calls().into_iter().map(|call| call.region).collect();
+    assert_eq!(checked_in, ["us-gov-west-1"]);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_pinned_account_and_role_are_signed_in_to_directly() -> TestResult {
     let aws = FakeAws::default()
         .polls(vec![Ok(approved())])
