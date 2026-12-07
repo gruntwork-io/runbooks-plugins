@@ -23,6 +23,7 @@ tokio = { workspace = true, features = ["fs", "io-util", "net", "rt", "sync", "t
 
 [dev-dependencies]
 jsonschema.workspace = true
+runbooks-plugin-transport = { workspace = true, features = ["conformance"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "test-util"] }
 
