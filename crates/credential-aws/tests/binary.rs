@@ -420,32 +420,30 @@ fn the_container_endpoint_trusts_the_ca_bundle() -> TestResult {
         "[profile container]\nrole_arn = arn:aws:iam::111122223333:role/container-deploy\ncredential_source = EcsContainer\n",
     )?;
     let container = format!("{}/container", endpoint.replace("127.0.0.1", "localhost"));
-    let mut child = plugin(&[
-        ("AWS_CONFIG_FILE", config.to_str().ok_or("a UTF-8 path")?),
-        ("AWS_CONTAINER_CREDENTIALS_FULL_URI", &container),
-        ("AWS_CONTAINER_AUTHORIZATION_TOKEN", "container-auth"),
-    ])?;
-    let mut call = speak(&mut child)?;
     let bundle = certificates.path().join("ca.pem");
     let bundle = bundle.to_str().ok_or("a UTF-8 path")?;
-    for (id, configure, reached) in [
+    for (configure, reached) in [
         (
-            1,
-            json!({"protocolVersion": "1", "caller": "runbooks/0.31.0", "stateDir": "/unused",
+            json!({"protocolVersion": "1", "caller": "runbooks/0.31.0", "stateDir": std::env::temp_dir(),
                 "callTimeoutsMillis": runbooks_limits(), "proxy": proxy}),
             "container credentials",
         ),
         (
-            3,
-            json!({"protocolVersion": "1", "caller": "runbooks/0.31.0", "stateDir": "/unused",
+            json!({"protocolVersion": "1", "caller": "runbooks/0.31.0", "stateDir": std::env::temp_dir(),
                 "callTimeoutsMillis": runbooks_limits(), "proxy": proxy, "caBundleFile": bundle}),
             "STS",
         ),
     ] {
-        let configured = call(id, "configure", configure)?;
+        let mut child = plugin(&[
+            ("AWS_CONFIG_FILE", config.to_str().ok_or("a UTF-8 path")?),
+            ("AWS_CONTAINER_CREDENTIALS_FULL_URI", &container),
+            ("AWS_CONTAINER_AUTHORIZATION_TOKEN", "container-auth"),
+        ])?;
+        let mut call = speak(&mut child)?;
+        let configured = call(1, "configure", configure)?;
         assert_eq!(at(&configured, "/result/cloud"), "aws", "{configured}");
         let signed_in = call(
-            id + 1,
+            2,
             "signIn",
             json!({"method": "profile", "fields": {"profile": "container"}, "pins": {}, "requirements": []}),
         )?;
