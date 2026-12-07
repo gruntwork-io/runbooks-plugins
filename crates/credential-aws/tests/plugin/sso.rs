@@ -750,6 +750,11 @@ async fn env_gets_a_role_fresh_keys_before_its_keys_expire() -> TestResult {
         ["ASIAOLD"],
         "the role's fresh keys are not checked"
     );
+    assert_eq!(
+        aws.region_checks(),
+        ["eu-central-1 with ASIAOLD in us-east-1"],
+        "nor is the run's region asked about again"
+    );
     Ok(())
 }
 

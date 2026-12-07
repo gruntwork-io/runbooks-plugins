@@ -122,7 +122,8 @@ enum Session {
     Ready(Box<Ready>),
 }
 
-/// A credential AWS accepted, with what a run gets besides the keys.
+/// A credential STS accepted, or a role's fresh keys from IAM Identity
+/// Center, with what a run gets besides the keys.
 #[derive(Clone, Debug)]
 struct Ready {
     credentials: AwsCredentials,
