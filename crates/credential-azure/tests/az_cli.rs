@@ -971,6 +971,41 @@ async fn az_trusts_the_os_roots_then_the_ca_bundle() -> TestResult {
 }
 
 #[tokio::test]
+async fn a_ca_bundle_that_cannot_be_written_shows_its_path_escaped() -> TestResult {
+    let scripted = ScriptedAz::new()?;
+    let temp = tempfile::tempdir()?;
+    let bundle = temp.path().join("bundle.pem");
+    fs::write(&bundle, pem(BUNDLE_CA))?;
+    let network = Network {
+        ca_bundle_file: Some(bundle),
+        proxy: None,
+    };
+    let az = InstalledAz::new(
+        Some(scripted.program()),
+        scripted.env(),
+        scripted_az::killer(),
+        os_roots,
+    )
+    .connect(&network)
+    .await?;
+    let missing = temp.path().join("\u{1b}[2J").join("config");
+
+    let error = bounded(Box::pin(
+        az.accounts(&az_dir(&missing, None), Listing::Saved),
+    ))
+    .await?
+    .err()
+    .ok_or("listed accounts")?;
+    assert_eq!(error.kind(), ErrorKind::Internal, "{error}");
+    assert!(
+        error.message().starts_with("az's CA bundle") && error.message().contains("\\u{1b}[2J"),
+        "{error}"
+    );
+    assert!(scripted.calls()?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_ca_bundle_az_cannot_use_is_invalid_params() -> TestResult {
     let temp = tempfile::tempdir()?;
     let no_certificate = temp.path().join("no-certificate.pem");

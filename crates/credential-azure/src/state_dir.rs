@@ -533,22 +533,22 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_login_file_that_cannot_be_opened_fails_the_copy() -> TestResult {
-        let (home, state) = (tempfile::tempdir()?, tempfile::tempdir()?);
-        fs::write(home.path().join("azureProfile.json"), "{}")?;
-        let looped = home.path().join("msal_token_cache.json");
+        let (temp, state) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let home = temp.path().join("\u{1b}[2J");
+        fs::create_dir_all(&home)?;
+        fs::write(home.join("azureProfile.json"), "{}")?;
+        let looped = home.join("msal_token_cache.json");
         std::os::unix::fs::symlink(&looped, &looped)?;
         let state = StateDir::new(state.path().to_owned(), owner_only());
         let error = state
-            .copy_login(home.path())
+            .copy_login(&home)
             .await
             .err()
             .ok_or("a login with an unreadable file was copied")?;
+        let message = error.message();
         assert!(
-            error
-                .message()
-                .starts_with("copying the Azure CLI login in"),
-            "{}",
-            error.message()
+            message.starts_with("copying the Azure CLI login in") && message.contains("\\u{1b}[2J"),
+            "{message}"
         );
         assert_eq!(fs::read_dir(state.path())?.count(), 0);
         Ok(())
@@ -605,7 +605,8 @@ mod tests {
     }
 
     /// On Windows each sign-in directory is left to its owner, and one that
-    /// can't be, or that someone put a file in first, is removed. Scripts
+    /// can't be, or that someone put a file in first, is removed, its path
+    /// shown escaped. Scripts
     /// stand in for `whoami.exe` and `icacls.exe`; icacls records each
     /// call's arguments, puts a file in its target once `icacls.exe.plant`
     /// exists, and fails once `icacls.exe.fail` exists.
@@ -629,8 +630,10 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
         }
         let temp = tempfile::tempdir()?;
+        let state_path = temp.path().join("\u{1b}[2J");
+        fs::create_dir_all(&state_path)?;
         let state = StateDir::new(
-            temp.path().to_owned(),
+            state_path.clone(),
             OwnerOnly::icacls(Some(root.path().as_os_str())),
         );
 
@@ -650,13 +653,15 @@ mod tests {
             .err()
             .ok_or("created with a file in it")?;
         assert_eq!(error.kind(), ErrorKind::Internal);
-        assert!(!temp.path().join("az-2").exists());
+        assert!(error.message().contains("\\u{1b}[2J"), "{error}");
+        assert!(!state_path.join("az-2").exists());
         fs::remove_file(system32.join("icacls.exe.plant"))?;
 
         fs::write(system32.join("icacls.exe.fail"), "")?;
         let error = state.create().await.err().ok_or("created")?;
         assert_eq!(error.kind(), ErrorKind::Internal);
-        assert!(!temp.path().join("az-2").exists());
+        assert!(error.message().contains("\\u{1b}[2J"), "{error}");
+        assert!(!state_path.join("az-2").exists());
         Ok(())
     }
 }
