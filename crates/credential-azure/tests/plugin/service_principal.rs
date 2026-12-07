@@ -498,6 +498,17 @@ async fn a_principal_the_pins_rule_out_gives_way_to_the_next_source() -> TestRes
         error_message(&response),
         Some(format!("ARM_*: The block pins tenant {CONTOSO}, not {FABRIKAM}.").as_str())
     );
+
+    let outputs = json!([{"kind": "values", "from": "earlier", "values": {
+        "AZURE_CLIENT_ID": CLIENT,
+        "AZURE_TENANT_ID": FABRIKAM,
+        "AZURE_CLIENT_SECRET": SECRET,
+    }}]);
+    let response = fixture
+        .app
+        .call("detect", detect_params(&outputs, &pins, &json!([])))
+        .await?;
+    assert_eq!(error_kind(&response), Some("pinMismatch"), "{response}");
     let tenants: Vec<String> = fixture.logins().into_iter().map(|login| login.2).collect();
     assert_eq!(tenants, [CONTOSO]);
     Ok(())
