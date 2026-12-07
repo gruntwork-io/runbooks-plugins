@@ -177,8 +177,9 @@ impl Session {
         }
     }
 
-    /// When a federated sign-in lapses: with its access token, since `az`
-    /// can't renew a federated token. `az` renews every other sign-in itself.
+    /// When a federated sign-in lapses: with its access token, since the
+    /// plugin reads no expiry from the federated token itself. `az` renews
+    /// every other sign-in itself.
     pub(crate) fn expires_at(&self) -> Option<OffsetDateTime> {
         self.service_principal
             .as_ref()
