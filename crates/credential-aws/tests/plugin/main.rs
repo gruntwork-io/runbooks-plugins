@@ -1070,6 +1070,34 @@ async fn detect_finds_env_keys_and_checks_them_in_the_partition_of_their_region(
     Ok(())
 }
 
+/// `AWS_DEFAULT_REGION` stands in for an unset `AWS_REGION`.
+#[tokio::test]
+async fn detection_takes_aws_region_over_aws_default_region() -> TestResult {
+    let keys = [
+        ("AWS_ACCESS_KEY_ID", "AKIAKEYS"),
+        ("AWS_SECRET_ACCESS_KEY", SECRET),
+    ];
+    for (host, region) in [
+        (&[("AWS_DEFAULT_REGION", "eu-west-1")][..], "eu-west-1"),
+        (
+            &[
+                ("AWS_REGION", "ap-southeast-2"),
+                ("AWS_DEFAULT_REGION", "eu-west-1"),
+            ][..],
+            "ap-southeast-2",
+        ),
+    ] {
+        let aws = FakeAws::default().caller("AKIAKEYS", OTHER_ACCOUNT, USER_ARN)?;
+        let mut app = App::start(aws, environment(&[&keys[..], host].concat())).await?;
+        let found = app.detect(json!([{"kind": "env"}]), json!({})).await?;
+        assert_eq!(at(&found, "/result/found"), true, "{found}");
+        let values = values_of(&app.ok("env", json!({}), "envResult").await?)?;
+        let run_region = values.get("AWS_REGION").map(|(value, ..)| value.as_str());
+        assert_eq!(run_region, Some(region), "{host:?}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_prefixed_source_reads_only_its_own_names_and_an_unset_region_is_us_east_1() -> TestResult
 {
