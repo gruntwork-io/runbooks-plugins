@@ -6,14 +6,15 @@
 //! - `detect` and `signIn` both leave the plugin signed in: the credential
 //!   they return is the one `targets`, `select` and `env` then use. One that
 //!   replaces another deletes the other's directory.
-//! - `env` calls nothing: `az` refreshes its own tokens during the run.
+//! - `env` calls `az` only to make the chosen account its default again
+//!   after a `signInTo`, and to renew a federated token read from a file or
+//!   requested. `az` refreshes its other tokens during the run.
 //! - A service principal signs in through `az` too, so a script's bare `az`
 //!   works; `env` adds its credential for the tools that read it directly.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::future::Future;
-use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -41,7 +42,7 @@ use crate::log;
 use crate::params::{self, Constraints};
 use crate::roles::{self, MissingRole, RoleRequirement};
 use crate::service_principal::{self, Credential, Found, ServicePrincipal};
-use crate::session::{Chosen, Session, SignInMethod, Stage};
+use crate::session::{AzDefault, Chosen, Session, SignInMethod, Stage};
 use crate::shown::QUOTED_CHARS;
 use crate::state_dir::StateDir;
 
@@ -566,7 +567,9 @@ async fn establish<A: Az>(
         Resolution::Chosen {
             tenant,
             subscription,
-        } => Stage::Ready(commit(az, &session, &tenant, subscription.as_ref()).await?),
+        } => Stage::Ready(Box::new(
+            commit(az, &session, &tenant, subscription.as_ref()).await?,
+        )),
         Resolution::Open { tenant } => Stage::Choosing { tenant },
     };
     Ok(session)
@@ -634,28 +637,6 @@ fn read_elsewhere(home: &mut Principal, tenants: &[Tenant]) -> String {
     format!(
         "Who you are was read in {tenant}: your default tenant wants multi-factor authentication, so whether you are a guest there is unknown."
     )
-}
-
-/// Whether az's default is `found` after a failed login, put back if the
-/// login moved it. Errors are logged: the login's is the one returned.
-async fn default_kept<A: Az>(az: &A, dir: &AzDir, found: Option<&SubscriptionId>) -> bool {
-    let now = match az.accounts(dir, Listing::Saved).await {
-        Ok(accounts) => accounts.in_use.map(|account| account.id),
-        Err(error) => {
-            log(format_args!("az's default after a failed login: {error}"));
-            return false;
-        }
-    };
-    if now.as_ref() == found {
-        return true;
-    }
-    let Some(account) = found else {
-        return false;
-    };
-    az.set_subscription(dir, account)
-        .await
-        .map_err(|error| log(format_args!("putting az's default back: {error}")))
-        .is_ok()
 }
 
 /// Signs `principal` in to `dir` again, so its token file is read, or its
@@ -854,7 +835,25 @@ async fn commit<A: Az>(
         tenant,
         subscription,
         principal,
+        account: account.cloned(),
+        az_default: AzDefault::Chosen,
     })
+}
+
+/// Makes the chosen account az's default again if a signInTo moved it.
+///
+/// # Errors
+///
+/// `az account set`'s, leaving it moved.
+async fn put_back_default<A: Az>(az: &A, session: &mut Session) -> Result<(), PluginError> {
+    let Stage::Ready(chosen) = &mut session.stage else {
+        return Ok(());
+    };
+    if let (AzDefault::Moved, Some(account)) = (chosen.az_default, &chosen.account) {
+        az.set_subscription(&session.dir, account).await?;
+    }
+    chosen.az_default = AzDefault::Chosen;
+    Ok(())
 }
 
 async fn check_roles<A: Az>(
@@ -1109,7 +1108,7 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
             subscription.as_ref(),
         )?;
         let chosen = commit(&configured.az, session, &tenant, subscription.as_ref()).await?;
-        session.stage = Stage::Ready(chosen);
+        session.stage = Stage::Ready(Box::new(chosen));
         let identity = session.identity();
         drop(held);
         Ok(SelectResult(identity))
@@ -1118,6 +1117,7 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
     async fn env(&self) -> Result<EnvResult, PluginError> {
         let mut held = self.session.lock().await;
         let session = held.as_mut().ok_or_else(not_signed_in)?;
+        put_back_default(&self.configured()?.az, session).await?;
         let Stage::Ready(chosen) = &session.stage else {
             return Err(PluginError::new(
                 ErrorKind::NotSignedIn,
@@ -1202,22 +1202,17 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
             }
         };
         let az = &configured.az;
-        let found = az
-            .accounts(&session.dir, Listing::Saved)
-            .await?
-            .in_use
-            .map(|account| account.id);
-        let stage = mem::replace(&mut session.stage, Stage::Choosing { tenant: None });
-        if let Err(error) = login(az, how, &session.dir, Some(&tenant), &prompts).await {
-            if default_kept(az, &session.dir, found.as_ref()).await {
-                session.stage = stage;
-            }
-            return Err(error);
+        // Set before the login, so a call dropped during it leaves env to put it back.
+        if let Stage::Ready(chosen) = &mut session.stage {
+            chosen.az_default = AzDefault::Moved;
         }
-        if let Some(account) = &found {
-            az.set_subscription(&session.dir, account).await?;
-            session.stage = stage;
+        let signed_in = login(az, how, &session.dir, Some(&tenant), &prompts).await;
+        if let Err(error) = put_back_default(az, session).await {
+            log(format_args!(
+                "putting az's default back, which env tries again: {error}"
+            ));
         }
+        signed_in?;
         let accounts = az.accounts(&session.dir, Listing::Saved).await?;
         let listed = az.tenants(&session.dir).await.unwrap_or_else(|error| {
             log(format_args!(

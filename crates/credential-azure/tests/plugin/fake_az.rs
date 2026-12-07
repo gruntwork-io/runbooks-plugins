@@ -119,6 +119,8 @@ pub(crate) struct World {
     /// Roles the login holds, by ARM scope.
     pub roles: HashMap<String, BTreeSet<String>>,
     pub login_error: Option<PluginError>,
+    /// A login signs in, then never exits.
+    pub login_hangs: bool,
     /// What a failed login leaves, as an `az` killed mid-write might.
     pub failed_login_leaves: Option<Left>,
     /// Why `az account set` fails, if it does.
@@ -166,6 +168,7 @@ impl World {
             }],
             roles: HashMap::new(),
             login_error: None,
+            login_hangs: false,
             failed_login_leaves: None,
             set_error: None,
             listing_error: None,
@@ -447,7 +450,14 @@ impl Az for FakeAz {
         tenant: Option<&TenantRef>,
         device_code: oneshot::Sender<DeviceCode>,
     ) -> impl Future<Output = Result<(), PluginError>> + Send {
-        future::ready(self.log_in(dir, how, tenant, device_code))
+        let logged_in = self.log_in(dir, how, tenant, device_code);
+        let hangs = self.world().login_hangs;
+        async move {
+            if hangs {
+                future::pending::<()>().await;
+            }
+            logged_in
+        }
     }
 
     fn login_service_principal(

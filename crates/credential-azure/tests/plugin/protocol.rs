@@ -1252,16 +1252,16 @@ async fn sign_in_to_signs_in_to_a_tenant_and_keeps_the_choice() -> TestResult {
     Ok(())
 }
 
-/// A signInTo that can't put az's default back, because setting it fails
-/// or az had none, leaves the block to be chosen again, so no run uses the
-/// other tenant's account.
+/// signInTo keeps the choice when az had no default before it, and when
+/// setting the default back fails: env sets it before a run, and fails
+/// while it can't.
 #[tokio::test]
-async fn a_sign_in_to_that_cannot_put_azs_default_back_needs_a_choice_again() -> TestResult {
+async fn sign_in_to_keeps_the_choice_with_no_default_or_a_failed_put_back() -> TestResult {
     for set_fails in [true, false] {
         let mut fixture = Fixture::new(World::two_tenants()?).await?;
         sign_in(&mut fixture, &json!({})).await?;
         let chosen = json!({"targets": {"tenant": CONTOSO, "subscription": DEV}});
-        fixture.app.result("select", chosen.clone()).await?;
+        fixture.app.result("select", chosen).await?;
         if set_fails {
             fixture.az.world().set_error = Some(runbooks_plugin_transport::PluginError::new(
                 ErrorKind::Internal,
@@ -1278,35 +1278,73 @@ async fn a_sign_in_to_that_cannot_put_azs_default_back_needs_a_choice_again() ->
         fixture.app.receive().await?;
         let response = fixture.app.receive().await?;
         assert_eq!(at(&response, "/id"), id);
+        assert_eq!(at(&response, "/result"), json!({}), "{response}");
         if set_fails {
-            assert_eq!(error_kind(&response), Some("internal"), "{response}");
-        } else {
-            assert_eq!(at(&response, "/result"), json!({}), "{response}");
+            let env = fixture.app.call("env", json!({})).await?;
+            assert_eq!(error_kind(&env), Some("internal"), "{env}");
+            fixture.az.world().set_error = None;
         }
-        let env = fixture.app.call("env", json!({})).await?;
-        assert_eq!(error_kind(&env), Some("notSignedIn"), "{env}");
-
-        fixture.az.world().set_error = None;
-        fixture.app.result("select", chosen).await?;
-        fixture.env().await?;
+        let env = fixture.env().await?;
+        assert_eq!(env_value(&env, "AZURE_SUBSCRIPTION_ID"), Some(DEV));
         assert_eq!(fixture.az.world().default.as_deref(), Some(DEV));
     }
     Ok(())
 }
 
-/// A failed signInTo whose login moved az's default puts it back. The block
-/// is left to be chosen again when it can't: the put-back fails, az had no
-/// default to put back, or az's accounts can't be listed.
+/// A signInTo the app stops waiting for, here at its time limit, keeps the
+/// choice: env puts back the default its login moved.
+#[tokio::test]
+async fn a_dropped_sign_in_to_keeps_the_choice() -> TestResult {
+    let state = tempfile::tempdir()?;
+    let az = FakeAz::new(World::two_tenants()?);
+    let mut app = App::start(AzurePlugin::new(host([]), az.clone(), now))?;
+    let mut limits = runbooks_limits();
+    // The transport answers timedOut a second before the limit.
+    limits
+        .as_object_mut()
+        .ok_or("limits")?
+        .insert("signInTo".to_owned(), json!(1_100));
+    let state_dir = state.path().to_str().ok_or("not UTF-8")?;
+    app.result(
+        "configure",
+        json!({"protocolVersion": "1", "caller": "runbooks/0.31.0", "stateDir": state_dir, "callTimeoutsMillis": limits, "settings": {}}),
+    )
+    .await?;
+    app.request(
+        "signIn",
+        sign_in_params("device_code", &json!({}), &json!({})),
+    )
+    .await?;
+    app.receive().await?;
+    app.receive().await?;
+    let chosen = json!({"targets": {"tenant": CONTOSO, "subscription": DEV}});
+    app.result("select", chosen).await?;
+
+    az.world().login_hangs = true;
+    app.request("signInTo", json!({"level": "tenant", "id": FABRIKAM}))
+        .await?;
+    app.receive().await?;
+    let dropped = app.receive().await?;
+    assert_eq!(error_kind(&dropped), Some("timedOut"), "{dropped}");
+    assert_eq!(az.world().default.as_deref(), Some(SHARED));
+    let env = app.result("env", json!({})).await?;
+    assert_eq!(env_value(&env, "AZURE_SUBSCRIPTION_ID"), Some(DEV));
+    assert_eq!(az.world().default.as_deref(), Some(DEV));
+    Ok(())
+}
+
+/// A failed signInTo keeps the choice, and puts back a default its login
+/// moved. env fails with the reason while the default can't be put back.
 #[tokio::test]
 async fn a_failed_sign_in_to_puts_back_a_default_its_login_moved() -> TestResult {
     let moved = || Left::Default(FABRIKAM.to_owned());
     let set_error =
         runbooks_plugin_transport::PluginError::new(ErrorKind::Internal, "az account set failed");
-    for (left, set_error, default_before, kept) in [
-        (moved(), None, Some(DEV), true),
-        (moved(), Some(set_error), Some(DEV), false),
-        (moved(), None, None, false),
-        (Left::NoProfile, None, Some(DEV), false),
+    for (left, set_error, default_before, refused) in [
+        (moved(), None, Some(DEV), None),
+        (moved(), Some(set_error), Some(DEV), Some("internal")),
+        (moved(), None, None, None),
+        (Left::NoProfile, None, Some(DEV), Some("notSignedIn")),
     ] {
         let mut fixture = Fixture::new(World::two_tenants()?).await?;
         sign_in(&mut fixture, &json!({})).await?;
@@ -1326,12 +1364,15 @@ async fn a_failed_sign_in_to_puts_back_a_default_its_login_moved() -> TestResult
         let signed_in_to = json!({"level": "tenant", "id": FABRIKAM});
         let response = fixture.app.call("signInTo", signed_in_to).await?;
         assert_eq!(error_kind(&response), Some("accessDenied"), "{response}");
-        if kept {
-            assert_eq!(fixture.az.world().default.as_deref(), Some(DEV));
-            fixture.env().await?;
+        let env = fixture.app.call("env", json!({})).await?;
+        if let Some(kind) = refused {
+            assert_eq!(error_kind(&env), Some(kind), "{env}");
         } else {
-            let env = fixture.app.call("env", json!({})).await?;
-            assert_eq!(error_kind(&env), Some("notSignedIn"), "{env}");
+            assert_eq!(
+                env_value(&at(&env, "/result"), "AZURE_SUBSCRIPTION_ID"),
+                Some(DEV)
+            );
+            assert_eq!(fixture.az.world().default.as_deref(), Some(DEV));
         }
     }
     Ok(())

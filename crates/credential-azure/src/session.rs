@@ -78,7 +78,7 @@ pub(crate) enum Stage {
     Choosing {
         tenant: Option<TenantId>,
     },
-    Ready(Chosen),
+    Ready(Box<Chosen>),
 }
 
 /// A choice that has been checked: the principal holds the required roles.
@@ -87,6 +87,17 @@ pub(crate) struct Chosen {
     pub subscription: Option<Subscription>,
     /// Who the sign-in is in the chosen tenant: a guest has an object id there.
     pub principal: Principal,
+    /// The account that makes the choice a bare `az`'s default, if any.
+    pub account: Option<SubscriptionId>,
+    pub az_default: AzDefault,
+}
+
+/// Whether a bare `az` uses the chosen account.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AzDefault {
+    Chosen,
+    /// A signInTo's login may have made another account az's default.
+    Moved,
 }
 
 impl Session {
