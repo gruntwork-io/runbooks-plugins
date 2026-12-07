@@ -14,6 +14,11 @@
 //! - Configures run one at a time. Once one has succeeded, a later one with
 //!   other params gets `invalidParams`; one with the same params is answered
 //!   by the plugin again.
+//! - A call that names a level, sign-in method or field the first successful
+//!   `configure` did not declare gets `invalidParams` before the plugin sees
+//!   it. So does `typed` at a level without it, null in `select` at a level
+//!   that is not optional, a `select` that names no level, and `reach` or
+//!   `signInTo` at a level without `reach`.
 //! - A call still running a second before the app's limit on its method,
 //!   from `configure`'s `callTimeoutsMillis`, is cancelled and gets error
 //!   kind `timedOut`. A `configure` is held to the limit it brings.
@@ -32,6 +37,7 @@
 mod configure;
 #[cfg(feature = "conformance")]
 pub mod conformance;
+mod declared;
 mod error;
 mod line;
 mod owner_only;

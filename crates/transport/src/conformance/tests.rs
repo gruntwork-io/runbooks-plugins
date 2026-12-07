@@ -87,9 +87,55 @@ fn answer(
         return Err(ErrorKind::NotConfigured);
     }
     let text = |pointer| params.pointer(pointer).and_then(Value::as_str);
+    let names = |pointer| {
+        params
+            .pointer(pointer)
+            .and_then(Value::as_object)
+            .map_or_else(Vec::new, |object| {
+                object.keys().map(String::as_str).collect()
+            })
+    };
+    let undeclared = |levels: Vec<&str>| levels.iter().any(|level| !LEVELS.contains(level));
     match method {
         Some("signIn")
             if text("/method") != Some("key") && keeps(fault, Case::UnknownSignInMethod) =>
+        {
+            Err(ErrorKind::InvalidParams)
+        }
+        Some("signIn")
+            if text("/method") == Some("key")
+                && !names("/fields").is_empty()
+                && keeps(fault, Case::UnknownSignInField) =>
+        {
+            Err(ErrorKind::InvalidParams)
+        }
+        Some("detect" | "signIn")
+            if undeclared(names("/pins")) && keeps(fault, Case::UndeclaredLevel) =>
+        {
+            Err(ErrorKind::InvalidParams)
+        }
+        Some("targets")
+            if undeclared(text("/level").into_iter().collect())
+                && keeps(fault, Case::UndeclaredLevel) =>
+        {
+            Err(ErrorKind::InvalidParams)
+        }
+        Some("targets")
+            if params.get("typed").is_some() && keeps(fault, Case::LevelWithoutTyped) =>
+        {
+            Err(ErrorKind::InvalidParams)
+        }
+        Some("select") if names("/targets").is_empty() && keeps(fault, Case::EmptySelect) => {
+            Err(ErrorKind::InvalidParams)
+        }
+        Some("select") if undeclared(names("/targets")) && keeps(fault, Case::UndeclaredLevel) => {
+            Err(ErrorKind::InvalidParams)
+        }
+        Some("select")
+            if params
+                .pointer("/targets/tenant")
+                .is_some_and(Value::is_null)
+                && keeps(fault, Case::NullAtRequiredLevel) =>
         {
             Err(ErrorKind::InvalidParams)
         }
@@ -172,14 +218,17 @@ fn detect(fault: Fault, params: &Value) -> Result<Value, ErrorKind> {
     Ok(json!({"found": false}))
 }
 
+/// The levels [`configure_result`] declares.
+const LEVELS: [&str; 2] = ["tenant", "project"];
+
 fn configure_result() -> Value {
     json!({
         "protocolVersion": PROTOCOL_VERSION,
         "driverVersion": "0",
         "methods": [{"name": "key", "label": "Key", "fields": []}],
         "levels": [
-            {"name": "tenant", "label": "Tenant", "chosen": "afterSignIn", "reach": true},
-            {"name": "project", "label": "Project", "chosen": "afterSignIn"},
+            {"name": LEVELS[0], "label": "Tenant", "chosen": "afterSignIn", "reach": true},
+            {"name": LEVELS[1], "label": "Project", "chosen": "afterSignIn", "optional": true},
         ],
         "sources": ["cli"],
         "requirements": ["scopes"],
@@ -236,7 +285,8 @@ async fn a_plugin_that_repeats_a_sign_in_field_fails_each_case_that_sends_one() 
         failed,
         [
             (Case::BeforeConfigure, true),
-            (Case::UnknownSignInMethod, true)
+            (Case::UnknownSignInMethod, true),
+            (Case::UnknownSignInField, true)
         ]
     );
     Ok(())

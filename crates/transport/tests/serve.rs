@@ -13,9 +13,10 @@ use std::time::Duration;
 use jsonschema::{Draft, Registry, Validator};
 use runbooks_plugin_protocol::PROTOCOL_VERSION;
 use runbooks_plugin_protocol::credential::{
-    ConfigureParams, ConfigureResult, DetectParams, DetectResult, EnvResult, ErrorKind, Identity,
-    IdentityKind, Requirement, SelectParams, SelectResult, SignInParams, SignInResult,
-    SignOutResult, Target, TargetsParams, TargetsResult,
+    ConfigureParams, ConfigureResult, DetectParams, DetectResult, EnvResult, ErrorKind, Field,
+    Identity, IdentityKind, Level, LevelChosen, LevelTyped, Method, ReachParams, ReachResult,
+    Requirement, SelectParams, SelectResult, SignInParams, SignInResult, SignInToParams,
+    SignInToResult, SignOutResult, Target, TargetsParams, TargetsResult,
 };
 use runbooks_plugin_transport::{
     CredentialPlugin, MAX_LINE_BYTES, PluginError, Prompts, ServeError, read_ca_bundle, serve,
@@ -203,6 +204,15 @@ const OVERSIZED_PROMPT: &str = "oversized";
 /// A level whose targets fail with a message longer than a line may be.
 const OVERSIZED_ERROR: &str = "oversized";
 
+/// A level where the person may choose no target.
+const OPTIONAL: &str = "subscription";
+
+/// A level where the person may type a target.
+const TYPED: &str = "host";
+
+/// The level that offers `reach` and `signInTo`.
+const REACH: &str = "tenant";
+
 struct CountIfCancelled {
     cancelled: Arc<AtomicUsize>,
     finished: bool,
@@ -236,11 +246,56 @@ impl CredentialPlugin for Fake {
         if let Some(path) = &params.ca_bundle_file {
             read_ca_bundle(Path::new(path)).await?;
         }
+        let level = |name: &str| Level {
+            chosen: LevelChosen::AfterSignIn,
+            label: name.to_owned(),
+            name: name.to_owned(),
+            optional: None,
+            reach: None,
+            typed: None,
+        };
+        let method = |name: &str, fields: &[&str]| Method {
+            fields: fields
+                .iter()
+                .map(|field| Field {
+                    choices: Vec::new(),
+                    label: (*field).to_owned(),
+                    name: (*field).to_owned(),
+                    required: false,
+                    secret: false,
+                })
+                .collect(),
+            label: name.to_owned(),
+            name: name.to_owned(),
+            one_of: Vec::new(),
+            unavailable: None,
+        };
         Ok(ConfigureResult {
             cloud: None,
             driver_version: "0.0.0".to_owned(),
-            levels: Vec::new(),
-            methods: Vec::new(),
+            levels: vec![
+                level("account"),
+                level("project"),
+                level(PADDED),
+                level(OVERSIZED_ERROR),
+                level("panic"),
+                Level {
+                    optional: Some(true),
+                    ..level(OPTIONAL)
+                },
+                Level {
+                    typed: Some(LevelTyped {
+                        label: "Other host".to_owned(),
+                        placeholder: None,
+                    }),
+                    ..level(TYPED)
+                },
+                Level {
+                    reach: Some(true),
+                    ..level(REACH)
+                },
+            ],
+            methods: vec![method("sso", &["startUrl"]), method(OVERSIZED_PROMPT, &[])],
             names: Vec::new(),
             protocol_version: PROTOCOL_VERSION.to_owned(),
             requirements: Vec::new(),
@@ -322,6 +377,23 @@ impl CredentialPlugin for Fake {
     fn sign_out(&self) -> impl Future<Output = Result<SignOutResult, PluginError>> + Send {
         future::ready(Ok(SignOutResult(Map::new())))
     }
+
+    fn reach(
+        &self,
+        _params: ReachParams,
+    ) -> impl Future<Output = Result<ReachResult, PluginError>> + Send {
+        future::ready(Ok(ReachResult {
+            targets: Vec::new(),
+        }))
+    }
+
+    fn sign_in_to(
+        &self,
+        _params: SignInToParams,
+        _prompts: Prompts,
+    ) -> impl Future<Output = Result<SignInToResult, PluginError>> + Send {
+        future::ready(Ok(SignInToResult(Map::new())))
+    }
 }
 
 // The tests.
@@ -329,8 +401,14 @@ impl CredentialPlugin for Fake {
 #[tokio::test]
 async fn calls_before_configure_get_not_configured() -> TestResult {
     let mut app = App::start(Fake::default())?;
-    let response = app.call(json!(1), "detect", detect_params()).await?;
-    assert_error(&response, &json!(1), -32000, "notConfigured");
+    for (id, method, params) in [
+        (1, "detect", detect_params()),
+        (3, "env", json!({})),
+        (4, "signOut", json!({})),
+    ] {
+        let response = app.call(json!(id), method, params).await?;
+        assert_error(&response, &json!(id), -32000, "notConfigured");
+    }
 
     app.configure().await?;
     let response = app.call(json!(2), "detect", detect_params()).await?;
@@ -413,28 +491,79 @@ async fn an_unknown_method_is_not_found() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_plugin_with_no_reach_level_refuses_reach_and_sign_in_to() -> TestResult {
+async fn reach_and_sign_in_to_are_refused_at_a_level_without_reach() -> TestResult {
     let mut app = App::start(Fake::default())?;
     app.configure().await?;
-    let level = format!("\u{1b}\u{202e}{}", "x".repeat(400_000));
-    for (id, method, params) in [
-        (8, "reach", json!({"level": level, "ids": ["sandbox-1234"]})),
-        (9, "signInTo", json!({"level": level, "id": "sandbox-1234"})),
-    ] {
-        assert_valid(
-            &format!("credential.schema.json#/$defs/{method}Params"),
-            &params,
-        )?;
+    let undeclared = format!("\u{1b}\u{202e}{}", "x".repeat(400_000));
+    for level in ["project", undeclared.as_str()] {
+        for (id, method, params) in [
+            (8, "reach", json!({"level": level, "ids": ["sandbox-1234"]})),
+            (9, "signInTo", json!({"level": level, "id": "sandbox-1234"})),
+        ] {
+            assert_valid(
+                &format!("credential.schema.json#/$defs/{method}Params"),
+                &params,
+            )?;
+            let response = app.call(json!(id), method, params).await?;
+            assert_error(&response, &json!(id), -32602, "invalidParams");
+            let message = at(&response, "/error/message");
+            assert!(
+                message
+                    .as_str()
+                    .is_some_and(|message| message.len() < 200 && !message.contains("xx")),
+                "{message}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_call_naming_what_configure_did_not_declare_is_invalid_params() -> TestResult {
+    let mut app = App::start(Fake::default())?;
+    app.configure().await?;
+    let sign_in = |method: &str, fields: Value, pins: Value| json!({"method": method, "fields": fields, "pins": pins, "requirements": []});
+    let undeclared = [
+        (
+            "detect",
+            json!({"sources": [], "pins": {"noSuchLevel": "x"}, "requirements": []}),
+        ),
+        ("signIn", sign_in("noSuchMethod", json!({}), json!({}))),
+        (
+            "signIn",
+            sign_in("sso", json!({"noSuchField": "x"}), json!({})),
+        ),
+        (
+            "signIn",
+            sign_in("sso", json!({}), json!({"noSuchLevel": "x"})),
+        ),
+        ("targets", json!({"level": "noSuchLevel"})),
+        ("targets", json!({"level": "account", "typed": "x"})),
+        ("select", json!({"targets": {}})),
+        ("select", json!({"targets": {"noSuchLevel": "x"}})),
+        ("select", json!({"targets": {"account": null}})),
+        ("reach", json!({"level": "noSuchLevel", "ids": []})),
+        ("signInTo", json!({"level": "noSuchLevel", "id": "x"})),
+    ];
+    for (id, (method, params)) in undeclared.into_iter().enumerate() {
         let response = app.call(json!(id), method, params).await?;
         assert_error(&response, &json!(id), -32602, "invalidParams");
-        let message = at(&response, "/error/message");
-        assert!(
-            message
-                .as_str()
-                .is_some_and(|message| message.len() < 200 && !message.contains("xx")),
-            "{message}"
-        );
     }
+    let detect = json!({"sources": [], "pins": {"account": "x"}, "requirements": []});
+    let found = app.call(json!(20), "detect", detect).await?;
+    assert_eq!(at(&found, "/result/found"), false, "{found}");
+    let typed = json!({"level": TYPED, "typed": "x"});
+    let listed = app.call(json!(21), "targets", typed).await?;
+    assert_eq!(at(&listed, "/result/targets/0/id"), TYPED, "{listed}");
+    let chosen = json!({"targets": {"account": "x", OPTIONAL: null}});
+    let selected = app.call(json!(22), "select", chosen).await?;
+    assert_error(&selected, &json!(22), -32000, "requirementNotMet");
+    let reach = json!({"level": REACH, "ids": []});
+    let reached = app.call(json!(23), "reach", reach).await?;
+    assert_eq!(at(&reached, "/result/targets"), json!([]), "{reached}");
+    let sign_in_to = json!({"level": REACH, "id": "x"});
+    let signed_in = app.call(json!(24), "signInTo", sign_in_to).await?;
+    assert_eq!(at(&signed_in, "/result"), json!({}), "{signed_in}");
     Ok(())
 }
 

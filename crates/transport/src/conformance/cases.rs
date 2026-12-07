@@ -22,6 +22,11 @@ pub(super) enum Case {
     CaBundleDirectory,
     CaBundleWithoutCertificate,
     UnknownSignInMethod,
+    UnknownSignInField,
+    UndeclaredLevel,
+    LevelWithoutTyped,
+    NullAtRequiredLevel,
+    EmptySelect,
     UnknownNamedSource,
     UndeclaredRequirementKind,
     LevelWithoutReach,
@@ -29,7 +34,7 @@ pub(super) enum Case {
     SignOutBeforeSignIn,
 }
 
-pub(super) const CASES: [Case; 17] = [
+pub(super) const CASES: [Case; 22] = [
     Case::AnotherProtocolVersion,
     Case::BeforeConfigure,
     Case::UnknownSetting,
@@ -42,6 +47,11 @@ pub(super) const CASES: [Case; 17] = [
     Case::CaBundleDirectory,
     Case::CaBundleWithoutCertificate,
     Case::UnknownSignInMethod,
+    Case::UnknownSignInField,
+    Case::UndeclaredLevel,
+    Case::LevelWithoutTyped,
+    Case::NullAtRequiredLevel,
+    Case::EmptySelect,
     Case::UnknownNamedSource,
     Case::UndeclaredRequirementKind,
     Case::LevelWithoutReach,
@@ -95,9 +105,16 @@ impl Case {
                 refuses_ca_bundle(plugin, &file).await
             }
             Self::UnknownSignInMethod => {
-                let fields = json!({"secret": SECRET});
-                let params = json!({"method": "noSuchMethod", "fields": fields, "pins": {}, "requirements": []});
+                let params = sign_in("noSuchMethod", &json!({"secret": SECRET}), &json!({}));
                 refuses_once_configured(plugin, "signIn", params, INVALID).await
+            }
+            Self::UnknownSignInField => unknown_sign_in_field(plugin).await,
+            Self::UndeclaredLevel => undeclared_level(plugin).await,
+            Self::LevelWithoutTyped => level_without_typed(plugin).await,
+            Self::NullAtRequiredLevel => null_at_required_level(plugin).await,
+            Self::EmptySelect => {
+                let params = json!({"targets": {}});
+                refuses_once_configured(plugin, "select", params, INVALID).await
             }
             Self::UnknownNamedSource => {
                 let source = json!({"kind": "named", "name": "noSuchSource"});
@@ -185,6 +202,65 @@ async fn before_configure(plugin: &mut Plugin) -> Result<(), Failure> {
         plugin
             .refuses(method, params, ErrorKind::NotConfigured)
             .await?;
+    }
+    Ok(())
+}
+
+fn sign_in(method: &str, fields: &Value, pins: &Value) -> Value {
+    json!({"method": method, "fields": fields, "pins": pins, "requirements": []})
+}
+
+/// `signIn` with each declared method refuses a field that method does not
+/// declare.
+async fn unknown_sign_in_field(plugin: &mut Plugin) -> Result<(), Failure> {
+    for method in plugin.configure().await?.methods {
+        let params = sign_in(&method.name, &json!({"noSuchField": SECRET}), &json!({}));
+        plugin.refuses("signIn", params, INVALID).await?;
+    }
+    Ok(())
+}
+
+/// Each call that names a level refuses one the plugin does not declare.
+async fn undeclared_level(plugin: &mut Plugin) -> Result<(), Failure> {
+    let methods = plugin.configure().await?.methods;
+    let pins = json!({"noSuchLevel": "x"});
+    let mut calls = vec![
+        (
+            "detect",
+            json!({"sources": [], "pins": pins, "requirements": []}),
+        ),
+        ("targets", json!({"level": "noSuchLevel"})),
+        ("select", json!({"targets": {"noSuchLevel": "x"}})),
+    ];
+    calls.extend(
+        methods
+            .first()
+            .map(|method| ("signIn", sign_in(&method.name, &json!({}), &pins))),
+    );
+    for (method, params) in calls {
+        plugin.refuses(method, params, INVALID).await?;
+    }
+    Ok(())
+}
+
+/// `targets` refuses `typed` at each level that does not declare it.
+async fn level_without_typed(plugin: &mut Plugin) -> Result<(), Failure> {
+    for level in plugin.configure().await?.levels {
+        if level.typed.is_none() {
+            let params = json!({"level": level.name, "typed": "x"});
+            plugin.refuses("targets", params, INVALID).await?;
+        }
+    }
+    Ok(())
+}
+
+/// `select` refuses null at each level that is not optional.
+async fn null_at_required_level(plugin: &mut Plugin) -> Result<(), Failure> {
+    for level in plugin.configure().await?.levels {
+        if level.optional != Some(true) {
+            let params = json!({"targets": {level.name: null}});
+            plugin.refuses("select", params, INVALID).await?;
+        }
     }
     Ok(())
 }

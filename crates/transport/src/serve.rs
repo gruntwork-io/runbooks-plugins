@@ -17,6 +17,7 @@ use tokio::sync::{Mutex, mpsc};
 use tokio::task::{self, JoinError, JoinSet};
 use tokio::time;
 
+use crate::declared::{Declared, Named};
 use crate::line::{Line, LineReader};
 use crate::wire::{self, Rejection, Request, RpcMethod};
 use crate::{CredentialPlugin, PluginError, Prompts, ServeError, configure};
@@ -116,17 +117,26 @@ type Limits = HashMap<String, NonZeroU64>;
 #[derive(Default)]
 struct Configured {
     /// Set by the first `configure` that succeeds, before its response is
-    /// written, so the app cannot send a call that finds them unset after
+    /// written, so the app cannot send a call that finds it unset after
     /// reading that response.
-    params: OnceLock<ConfigureParams>,
+    first: OnceLock<First>,
     /// Held through each `configure`, so each is held to the params of the
     /// first to succeed.
     one_at_a_time: Mutex<()>,
 }
 
+/// The first `configure` that succeeded: what it brought and what it
+/// declared.
+struct First {
+    params: ConfigureParams,
+    declared: Declared,
+}
+
 impl Configured {
     fn limits(&self) -> Option<&Limits> {
-        self.params.get().map(|params| &params.call_timeouts_millis)
+        self.first
+            .get()
+            .map(|first| &first.params.call_timeouts_millis)
     }
 }
 
@@ -168,13 +178,10 @@ impl<P: CredentialPlugin> Calls<P> {
         match request {
             Err(rejection) => self.write(wire::rejection_line(rejection)?).await,
             Ok(Request { id, method, .. })
-                if self.configured.params.get().is_none() && method != RpcMethod::Configure =>
+                if self.configured.first.get().is_none() && method != RpcMethod::Configure =>
             {
-                let error = PluginError::new(
-                    ErrorKind::NotConfigured,
-                    format!("{method} was called before configure"),
-                );
-                self.write(wire::plugin_error_line(id, &error)?).await
+                self.write(wire::plugin_error_line(id, &not_configured(method))?)
+                    .await
             }
             Ok(Request { id, method, params }) => {
                 let prompts = Prompts::new(id.clone(), self.lines.clone());
@@ -232,6 +239,13 @@ impl<P: CredentialPlugin> Calls<P> {
     }
 }
 
+fn not_configured(method: RpcMethod) -> PluginError {
+    PluginError::new(
+        ErrorKind::NotConfigured,
+        format!("{method} was called before configure"),
+    )
+}
+
 /// One call, within the app's limit on its method: its params parsed into
 /// the method's type, the plugin's answer, and that answer as the response's
 /// `result`.
@@ -243,21 +257,32 @@ async fn call<P: CredentialPlugin>(
     prompts: Prompts,
 ) -> Outcome {
     let answer = Box::pin(async {
+        let first = &configured.first;
         match method {
             RpcMethod::Configure => {
                 answer_configure(&*plugin, &configured, parse(method, params)?).await
             }
-            RpcMethod::Detect => result(method, plugin.detect(parse(method, params)?).await?),
+            RpcMethod::Detect => {
+                result(method, plugin.detect(named(method, params, first)?).await?)
+            }
             RpcMethod::SignIn => result(
                 method,
-                plugin.sign_in(parse(method, params)?, prompts).await?,
+                plugin
+                    .sign_in(named(method, params, first)?, prompts)
+                    .await?,
             ),
-            RpcMethod::Targets => result(method, plugin.targets(parse(method, params)?).await?),
-            RpcMethod::Select => result(method, plugin.select(parse(method, params)?).await?),
-            RpcMethod::Reach => result(method, plugin.reach(parse(method, params)?).await?),
+            RpcMethod::Targets => {
+                result(method, plugin.targets(named(method, params, first)?).await?)
+            }
+            RpcMethod::Select => {
+                result(method, plugin.select(named(method, params, first)?).await?)
+            }
+            RpcMethod::Reach => result(method, plugin.reach(named(method, params, first)?).await?),
             RpcMethod::SignInTo => result(
                 method,
-                plugin.sign_in_to(parse(method, params)?, prompts).await?,
+                plugin
+                    .sign_in_to(named(method, params, first)?, prompts)
+                    .await?,
             ),
             RpcMethod::Env => result(method, plugin.env().await?),
             RpcMethod::SignOut => result(method, plugin.sign_out().await?),
@@ -282,9 +307,9 @@ async fn answer_configure<P: CredentialPlugin>(
     configure::check(&params)?;
     let _alone = configured.one_at_a_time.lock().await;
     if configured
-        .params
+        .first
         .get()
-        .is_some_and(|first| *first != params)
+        .is_some_and(|first| first.params != params)
     {
         return Err(PluginError::new(
             ErrorKind::InvalidParams,
@@ -299,9 +324,26 @@ async fn answer_configure<P: CredentialPlugin>(
         Box::pin(plugin.configure(params)),
     )
     .await?;
+    let declared = Declared::new(&answer);
     let result = result(method, answer)?;
-    configured.params.get_or_init(|| asked);
+    configured.first.get_or_init(|| First {
+        params: asked,
+        declared,
+    });
     Ok(result)
+}
+
+/// `params` as `method`'s type, once they name only what the first
+/// `configure` declared.
+fn named<T: DeserializeOwned + Named>(
+    method: RpcMethod,
+    params: Map<String, Value>,
+    first: &OnceLock<First>,
+) -> Result<T, PluginError> {
+    let params: T = parse(method, params)?;
+    let first = first.get().ok_or_else(|| not_configured(method))?;
+    params.check(method, &first.declared)?;
+    Ok(params)
 }
 
 /// A method's answer, boxed so the futures and stack frames that wait on it

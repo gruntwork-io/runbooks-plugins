@@ -1562,7 +1562,7 @@ async fn bad_params_are_refused_before_anything_runs() -> TestResult {
             "signIn",
             sign_in_params("password", &json!({}), &json!({})),
             "invalidParams",
-            "device_code",
+            "method password",
         ),
         (
             "signIn",
@@ -1607,7 +1607,7 @@ async fn bad_params_are_refused_before_anything_runs() -> TestResult {
             "detect",
             detect_params(&json!([]), &json!({"account": "1"}), &json!([])),
             "invalidParams",
-            "pins.account",
+            "no level account",
         ),
         (
             "detect",

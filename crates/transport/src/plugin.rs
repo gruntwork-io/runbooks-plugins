@@ -82,7 +82,7 @@ pub trait CredentialPlugin: Send + Sync + 'static {
     fn sign_out(&self) -> impl Future<Output = Result<SignOutResult, PluginError>> + Send;
 }
 
-fn no_reach(method: RpcMethod, level: &str) -> PluginError {
+pub(crate) fn no_reach(method: RpcMethod, level: &str) -> PluginError {
     PluginError::new(
         ErrorKind::InvalidParams,
         format!("{method}: level {} does not offer reach", shown_name(level)),

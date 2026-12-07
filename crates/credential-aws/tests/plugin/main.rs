@@ -1283,7 +1283,7 @@ async fn detect_refuses_bad_params_before_calling_aws() -> TestResult {
         ),
         (
             json!({"sources": [{"kind": "env"}], "pins": {"project": "p"}, "requirements": []}),
-            "\"project\"",
+            "no level project",
         ),
         (
             json!({"sources": [{"kind": "env"}], "pins": {"account": "12345"}, "requirements": []}),
@@ -1384,15 +1384,15 @@ async fn static_keys_sign_in_and_a_run_gets_them_with_the_chosen_region() -> Tes
 }
 
 #[tokio::test]
-async fn a_sign_in_names_every_missing_and_unknown_field() -> TestResult {
+async fn a_sign_in_names_every_missing_field() -> TestResult {
     let mut app = App::start(FakeAws::default(), Environment::default()).await?;
-    let params = json!({"method": "credentials", "fields": {"accessKeyId": "", "region": "us-east-1"}, "pins": {}, "requirements": []});
+    let params = json!({"method": "credentials", "fields": {"accessKeyId": ""}, "pins": {}, "requirements": []});
     let error = app.fails("signIn", params, "invalidParams").await?;
     let message = error
         .get("message")
         .and_then(Value::as_str)
         .ok_or("message")?;
-    for name in ["accessKeyId", "secretAccessKey", "region", "defaultRegion"] {
+    for name in ["accessKeyId", "secretAccessKey"] {
         assert!(message.contains(name), "{message} should name {name}");
     }
 
@@ -1423,7 +1423,7 @@ async fn a_sign_in_names_every_missing_and_unknown_field() -> TestResult {
         at(&error, "/message")
             .as_str()
             .ok_or("message")?
-            .contains("credentials"),
+            .contains("no sign-in method oauth"),
         "{error}"
     );
     Ok(())
@@ -1625,7 +1625,7 @@ async fn targets_and_select_have_nothing_to_choose_for_static_keys() -> TestResu
         at(&error, "/message")
             .as_str()
             .ok_or("message")?
-            .contains("account and role"),
+            .contains("no level project"),
         "{error}"
     );
     app.fails(
@@ -1653,7 +1653,7 @@ async fn select_refuses_a_null_at_either_level() -> TestResult {
             at(&error, "/message")
                 .as_str()
                 .ok_or("message")?
-                .contains("is null, but AWS's"),
+                .contains("is null, but level"),
             "{error}"
         );
     }
@@ -1740,10 +1740,7 @@ async fn targets_says_whether_aws_has_the_level() -> TestResult {
             "role",
             "AWS has no role to choose for these credentials: their account and role are fixed",
         ),
-        (
-            "project",
-            "AWS has no level \"project\": its levels are account and role",
-        ),
+        ("project", "targets: this plugin has no level project"),
     ] {
         let error = app
             .fails("targets", json!({"level": level}), "invalidParams")
@@ -1811,7 +1808,7 @@ async fn an_unknown_field_alone_refuses_a_sign_in() -> TestResult {
         .await?;
     assert_eq!(
         at(&error, "/message"),
-        "the credentials method has no field nope: its fields are accessKeyId, secretAccessKey, sessionToken, defaultRegion"
+        "signIn: method credentials has no field nope"
     );
     let error = app
         .fails(
@@ -1822,7 +1819,7 @@ async fn an_unknown_field_alone_refuses_a_sign_in() -> TestResult {
         .await?;
     assert_eq!(
         at(&error, "/message"),
-        "the credentials method has no field (a name that is not an identifier): its fields are accessKeyId, secretAccessKey, sessionToken, defaultRegion"
+        "signIn: method credentials has no field (a name that is not an identifier)"
     );
     let missing = json!({"method": "credentials", "fields": {"accessKeyId": "AKIA"}, "pins": {}, "requirements": []});
     let error = app.fails("signIn", missing, "invalidParams").await?;

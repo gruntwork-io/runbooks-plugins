@@ -299,10 +299,7 @@ async fn with_a_choice_the_person_picks_an_account_then_a_role() -> TestResult {
         ),
     ] {
         let error = app.fails(method, params, "invalidParams").await?;
-        assert!(
-            message(&error)?.contains("AWS has no level \"region\""),
-            "{error}"
-        );
+        assert!(message(&error)?.contains("no level region"), "{error}");
     }
 
     let identity = app
