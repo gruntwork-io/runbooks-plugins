@@ -7,6 +7,9 @@ use crate::plugin::no_reach;
 use crate::wire::RpcMethod;
 use crate::{PluginError, shown_name};
 
+/// The most unknown sign-in fields an error names.
+const MAX_SHOWN_FIELDS: usize = 8;
+
 /// The levels and sign-in methods a `configure` answered with.
 pub(crate) struct Declared {
     levels: Vec<Level>,
@@ -104,10 +107,16 @@ impl Named for SignInParams {
             .collect();
         if !unknown.is_empty() {
             unknown.sort_unstable();
+            unknown.dedup();
+            let more = match unknown.len().saturating_sub(MAX_SHOWN_FIELDS) {
+                0 => String::new(),
+                more => format!(" and {more} more"),
+            };
+            unknown.truncate(MAX_SHOWN_FIELDS);
             return Err(invalid(
                 method,
                 &format!(
-                    "method {} has no field {}",
+                    "method {} has no field {}{more}",
                     sign_in.name,
                     unknown.join(", ")
                 ),

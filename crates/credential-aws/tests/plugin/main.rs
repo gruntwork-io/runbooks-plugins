@@ -1806,10 +1806,12 @@ async fn an_unknown_field_alone_refuses_a_sign_in() -> TestResult {
             "invalidParams",
         )
         .await?;
-    assert_eq!(
-        at(&error, "/message"),
-        "signIn: method credentials has no field nope"
-    );
+    let says = |error: &Value, words: &str| {
+        at(error, "/message")
+            .as_str()
+            .is_some_and(|message| message.contains(words) && !message.contains("needs"))
+    };
+    assert!(says(&error, "no field nope"), "{error}");
     let error = app
         .fails(
             "signIn",
@@ -1817,10 +1819,8 @@ async fn an_unknown_field_alone_refuses_a_sign_in() -> TestResult {
             "invalidParams",
         )
         .await?;
-    assert_eq!(
-        at(&error, "/message"),
-        "signIn: method credentials has no field (a name that is not an identifier)"
-    );
+    assert!(says(&error, "not an identifier"), "{error}");
+    assert!(!error.to_string().contains("SENTINEL"), "{error}");
     let missing = json!({"method": "credentials", "fields": {"accessKeyId": "AKIA"}, "pins": {}, "requirements": []});
     let error = app.fails("signIn", missing, "invalidParams").await?;
     assert_eq!(

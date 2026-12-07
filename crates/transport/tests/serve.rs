@@ -549,6 +549,26 @@ async fn a_call_naming_what_configure_did_not_declare_is_invalid_params() -> Tes
         let response = app.call(json!(id), method, params).await?;
         assert_error(&response, &json!(id), -32602, "invalidParams");
     }
+    let many: Map<String, Value> = (0..10_000)
+        .map(|n| (format!("field{n}"), json!("x")))
+        .collect();
+    let refused = app
+        .call(json!(19), "signIn", sign_in("sso", json!(many), json!({})))
+        .await?;
+    assert_error(&refused, &json!(19), -32602, "invalidParams");
+    assert_eq!(
+        at(&refused, "/error/message"),
+        "signIn: method sso has no field field0, field1, field10, field100, field1000, field1001, field1002, field1003 and 9992 more"
+    );
+    let unnamed = json!({"no such field": "x", "no\u{1b}field": "x"});
+    let refused = app
+        .call(json!(21), "signIn", sign_in("sso", unnamed, json!({})))
+        .await?;
+    assert_error(&refused, &json!(21), -32602, "invalidParams");
+    assert_eq!(
+        at(&refused, "/error/message"),
+        "signIn: method sso has no field (a name that is not an identifier)"
+    );
     let detect = json!({"sources": [], "pins": {"account": "x"}, "requirements": []});
     let found = app.call(json!(20), "detect", detect).await?;
     assert_eq!(at(&found, "/result/found"), false, "{found}");
