@@ -42,7 +42,7 @@ rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs
 # Azure: the OS's trusted roots, which az is given beside caBundleFile.
 rustls-native-certs = "0.8.5"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 subtle = { version = "2.6.1", default-features = false }
 tempfile = "3.27.0"
 thiserror = "2.0.21"
