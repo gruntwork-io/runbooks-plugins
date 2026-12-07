@@ -1418,6 +1418,13 @@ mod tests {
             ),
             (
                 vec![
+                    "ERROR: AADSTS50076: Due to a configuration change made by your administrator, you must use multi-factor authentication.",
+                    "Please run 'az login' to setup account.",
+                ],
+                ErrorKind::AccessDenied,
+            ),
+            (
+                vec![
                     "ERROR: AADSTS50020: User account 'ana@contoso.com' from identity provider 'live.com' does not exist in tenant 'Fabrikam' and cannot access the application.",
                 ],
                 ErrorKind::AccessDenied,
