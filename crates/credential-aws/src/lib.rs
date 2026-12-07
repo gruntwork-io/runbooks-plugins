@@ -20,7 +20,9 @@
 //!   authorization, approved in the browser, then an account and a role;
 //!   `profile`, a profile from the shared AWS files with static keys or a
 //!   role to assume, found where `AWS_CONFIG_FILE`,
-//!   `AWS_SHARED_CREDENTIALS_FILE` and `HOME` in the plugin's environment say.
+//!   `AWS_SHARED_CREDENTIALS_FILE` and `HOME` in the plugin's environment say,
+//!   or on Windows without `HOME`, `USERPROFILE`, else `HOMEDRIVE` and
+//!   `HOMEPATH`.
 //!   `configure` lists the profiles with keys or a role, sorted, as the
 //!   field's choices. When it lists some, signing in with another is
 //!   refused; when it lists none, a sign-in takes any profile the files have.
