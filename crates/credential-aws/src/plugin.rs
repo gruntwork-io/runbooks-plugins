@@ -664,17 +664,6 @@ async fn read_bounded(
     Ok(bytes)
 }
 
-fn known_level(level: &str) -> Result<(), PluginError> {
-    if level == ACCOUNT || level == ROLE {
-        Ok(())
-    } else {
-        Err(invalid_params(&format!(
-            "AWS has no level {:?}: its levels are {ACCOUNT} and {ROLE}",
-            level.chars().take(64).collect::<String>()
-        )))
-    }
-}
-
 impl<A: Aws, C: Clock> CredentialPlugin for AwsPlugin<A, C> {
     /// Takes the block's settings and reaches AWS through the network it
     /// names: `caBundleFile`'s roots beside the platform's, and `proxy` for
@@ -802,7 +791,6 @@ impl<A: Aws, C: Clock> CredentialPlugin for AwsPlugin<A, C> {
     /// them: `parent`, else the account `select` chose.
     async fn targets(&self, params: TargetsParams) -> Result<TargetsResult, PluginError> {
         let level = params.level.as_str();
-        known_level(level)?;
         let login = self.sso_login(level)?;
         let configured = self.configured()?;
         let targets = if level == ACCOUNT {
@@ -840,14 +828,6 @@ impl<A: Aws, C: Clock> CredentialPlugin for AwsPlugin<A, C> {
     /// An account alone is kept for choosing its role; an account with a
     /// role signs in to it.
     async fn select(&self, params: SelectParams) -> Result<SelectResult, PluginError> {
-        for (level, id) in &params.targets {
-            known_level(level)?;
-            if id.is_none() {
-                return Err(invalid_params(&format!(
-                    "targets.{level} is null, but AWS's {level} level is not optional"
-                )));
-            }
-        }
         let role = params.targets.get(ROLE).and_then(Option::as_ref);
         let mut login = self.sso_login(if role.is_some() { ROLE } else { ACCOUNT })?;
         let account = params

@@ -7,7 +7,6 @@ use runbooks_plugin_protocol::PROTOCOL_VERSION;
 use runbooks_plugin_protocol::credential::{
     ConfigureResult, ConfigureResultCloud, Field, FieldChoicesItem, Level, LevelChosen, Method,
 };
-use runbooks_plugin_transport::shown_name;
 
 use crate::detect::{
     AWS_ACCESS_KEY_ID, AWS_CREDENTIAL_EXPIRATION, AWS_REGION, AWS_SECRET_ACCESS_KEY,
@@ -196,11 +195,10 @@ pub(crate) struct Fields<'a> {
 /// names only, never a value.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum InvalidFields {
-    #[error("{}", describe_fields(*method, missing, unknown))]
-    Names {
+    #[error("the {} method needs {}", .method.name(), .missing.join(", "))]
+    Missing {
         method: SignInMethod,
         missing: Vec<&'static str>,
-        unknown: Vec<String>,
     },
     #[error("the {field} field is invalid: {source}")]
     Region {
@@ -214,57 +212,25 @@ pub(crate) enum InvalidFields {
     StartUrl,
 }
 
-fn describe_fields(method: SignInMethod, missing: &[&str], unknown: &[String]) -> String {
-    let mut parts = Vec::new();
-    if !missing.is_empty() {
-        parts.push(format!(
-            "the {} method needs {}",
-            method.name(),
-            missing.join(", ")
-        ));
-    }
-    if !unknown.is_empty() {
-        let known: Vec<&str> = method.fields().iter().map(|field| field.name).collect();
-        parts.push(format!(
-            "the {} method has no field {}: its fields are {}",
-            method.name(),
-            unknown.join(", "),
-            known.join(", ")
-        ));
-    }
-    parts.join("; ")
-}
-
 impl<'a> Fields<'a> {
     /// # Errors
     ///
-    /// [`InvalidFields::Names`] listing every required field left unset and
-    /// every name the method does not have.
+    /// [`InvalidFields::Missing`] listing every required field left unset.
     pub(crate) fn parse(
         method: SignInMethod,
         values: &'a HashMap<String, String>,
     ) -> Result<Self, InvalidFields> {
-        let specs = method.fields();
-        let mut unknown: Vec<String> = values
-            .keys()
-            .filter(|name| !specs.iter().any(|spec| spec.name == name.as_str()))
-            .map(|name| shown_name(name).to_owned())
-            .collect();
-        unknown.sort();
         let fields = Self { values };
-        let missing: Vec<&'static str> = specs
+        let missing: Vec<&'static str> = method
+            .fields()
             .iter()
             .filter(|spec| spec.required && fields.get(spec.name).is_none())
             .map(|spec| spec.name)
             .collect();
-        if missing.is_empty() && unknown.is_empty() {
+        if missing.is_empty() {
             Ok(fields)
         } else {
-            Err(InvalidFields::Names {
-                method,
-                missing,
-                unknown,
-            })
+            Err(InvalidFields::Missing { method, missing })
         }
     }
 

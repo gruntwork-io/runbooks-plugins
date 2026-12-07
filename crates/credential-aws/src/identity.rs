@@ -61,8 +61,6 @@ pub(crate) struct Pins {
 /// A pin the protocol params name wrongly.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum InvalidPin {
-    #[error("pins has level {level:?}, but AWS's levels are account and role")]
-    UnknownLevel { level: String },
     #[error("the account pin is invalid: {0}")]
     Account(#[from] InvalidAccountId),
     #[error("the role pin is empty")]
@@ -81,22 +79,20 @@ pub(crate) enum Mismatch {
 impl Pins {
     /// # Errors
     ///
-    /// [`InvalidPin`] for a level AWS does not have, or a value that cannot be one.
+    /// [`InvalidPin`] for a value that cannot be one.
     pub(crate) fn parse(pins: &WirePins) -> Result<Self, InvalidPin> {
-        let mut parsed = Self::default();
-        for (level, value) in pins.iter() {
-            match level.as_str() {
-                ACCOUNT => parsed.account = Some(AccountId::parse(value)?),
-                ROLE if value.is_empty() => return Err(InvalidPin::EmptyRole),
-                ROLE => parsed.role = Some(value.clone()),
-                _ => {
-                    return Err(InvalidPin::UnknownLevel {
-                        level: level.chars().take(64).collect(),
-                    });
-                }
-            }
-        }
-        Ok(parsed)
+        let role = match pins.get(ROLE) {
+            Some(role) if role.is_empty() => return Err(InvalidPin::EmptyRole),
+            role => role.cloned(),
+        };
+        Ok(Self {
+            account: pins
+                .get(ACCOUNT)
+                .map(String::as_str)
+                .map(AccountId::parse)
+                .transpose()?,
+            role,
+        })
     }
 
     /// Whether `principal` is the account and role the block pins. A role
@@ -240,7 +236,8 @@ mod tests {
     }
 
     #[test]
-    fn pins_parse_by_level_and_refuse_other_levels() -> Result<(), Box<dyn std::error::Error>> {
+    fn pins_parse_by_level_and_refuse_a_value_that_is_none()
+    -> Result<(), Box<dyn std::error::Error>> {
         let wire = |pairs: &[(&str, &str)]| {
             WirePins(
                 pairs
@@ -256,10 +253,6 @@ mod tests {
                 role: Some("Admin".to_owned()),
             }
         );
-        assert!(matches!(
-            Pins::parse(&wire(&[("project", "p")])),
-            Err(InvalidPin::UnknownLevel { .. })
-        ));
         assert!(matches!(
             Pins::parse(&wire(&[("account", "12345")])),
             Err(InvalidPin::Account(_))
