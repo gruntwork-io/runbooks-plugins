@@ -473,6 +473,52 @@ async fn detect_answers_pin_mismatch_for_a_login_the_pins_rule_out_and_leaves_no
     Ok(())
 }
 
+/// detect answers the failure of the first source that fails, whichever
+/// order the sources come in, unless a later one matches. A missing role
+/// wins over any other failure.
+#[tokio::test]
+async fn detect_answers_the_first_failure_unless_a_source_matches() -> TestResult {
+    let vars = [
+        ("ARM_CLIENT_ID", CLIENT),
+        ("ARM_TENANT_ID", FABRIKAM),
+        ("ARM_CLIENT_SECRET", "s"),
+    ];
+    let mut fixture = Fixture::with_env(World::one_subscription()?, &vars, REACH_WITHIN).await?;
+    fixture.log_in_locally()?;
+    fixture.az.world().login_error = Some(runbooks_plugin_transport::PluginError::new(
+        ErrorKind::AccessDenied,
+        "AADSTS7000215: Invalid client secret provided.",
+    ));
+    let (cli, env) = (
+        json!({"kind": "named", "name": "cli"}),
+        json!({"kind": "env"}),
+    );
+    let owner = json!([{"kind": "roles", "roles": [{"role": "Owner", "scope": "/"}]}]);
+    // The login can't see Fabrikam, and az refuses the principal there.
+    let refused = (json!({"tenant": FABRIKAM}), json!([]));
+    // The principal is in another tenant, and the login lacks a role.
+    let unmet = (json!({"tenant": CONTOSO}), owner);
+    for ((pins, requirements), cli_first, env_first) in [
+        (refused, "pinMismatch", "accessDenied"),
+        (unmet, "requirementNotMet", "requirementNotMet"),
+    ] {
+        for (sources, kind) in [
+            (json!([cli, env]), cli_first),
+            (json!([env, cli]), env_first),
+        ] {
+            let params = detect_params(&sources, &pins, &requirements);
+            let response = fixture.app.call("detect", params).await?;
+            assert_eq!(error_kind(&response), Some(kind), "{sources} {pins}");
+        }
+    }
+    for sources in [json!([cli, env]), json!([env, cli])] {
+        let params = detect_params(&sources, &json!({"tenant": CONTOSO}), &json!([]));
+        let detected = fixture.app.result("detect", params).await?;
+        assert_eq!(at(&detected, "/source"), "cli", "{sources}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn detect_reports_a_login_that_lacks_a_required_role() -> TestResult {
     let mut world = World::one_subscription()?;

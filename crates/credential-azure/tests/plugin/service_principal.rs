@@ -494,10 +494,9 @@ async fn a_principal_the_pins_rule_out_gives_way_to_the_next_source() -> TestRes
         .call("detect", detect_params(&first, &pins, &json!([])))
         .await?;
     assert_eq!(error_kind(&response), Some("pinMismatch"), "{response}");
-    let message = error_message(&response).unwrap_or_default();
-    assert!(
-        message.contains(FABRIKAM) && message.contains(CONTOSO),
-        "{message}"
+    assert_eq!(
+        error_message(&response),
+        Some(format!("ARM_*: The block pins tenant {CONTOSO}, not {FABRIKAM}.").as_str())
     );
     let tenants: Vec<String> = fixture.logins().into_iter().map(|login| login.2).collect();
     assert_eq!(tenants, [CONTOSO]);
