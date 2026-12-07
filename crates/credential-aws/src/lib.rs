@@ -19,7 +19,8 @@
 //!   role to assume, found where `AWS_CONFIG_FILE`,
 //!   `AWS_SHARED_CREDENTIALS_FILE` and `HOME` in the plugin's environment say.
 //!   `configure` lists the profiles with keys or a role, sorted, as the
-//!   field's choices; signing in with a profile it did not list is refused.
+//!   field's choices. When it lists some, signing in with another is
+//!   refused; when it lists none, a sign-in takes any profile the files have.
 //! - The credential a sign-in or detection gives is checked with STS
 //!   `GetCallerIdentity`, in the home region of its region's partition,
 //!   before it is used. Then Account `GetRegionOptStatus` says whether the
