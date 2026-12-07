@@ -112,10 +112,16 @@ fn configure(fault: Fault, params: &Value) -> Result<(), ErrorKind> {
     let text = |pointer| params.pointer(pointer).and_then(Value::as_str);
     let relative = !text("/stateDir").is_some_and(|dir| Path::new(dir).is_absolute());
     let unusable = text("/proxy").is_some_and(|proxy| {
-        !["http://", "https://"].iter().any(|scheme| {
-            proxy
-                .strip_prefix(scheme)
-                .is_some_and(|host| !host.is_empty())
+        let authority = ["http://", "https://"]
+            .iter()
+            .find_map(|scheme| proxy.strip_prefix(scheme));
+        !authority.is_some_and(|authority| {
+            let (host, port) = authority.split_once(':').unwrap_or((authority, "80"));
+            !host.is_empty()
+                && host
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b".-".contains(&byte))
+                && port.parse::<u16>().is_ok()
         })
     });
     let ca_bundle = text("/caBundleFile");

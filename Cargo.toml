@@ -49,6 +49,8 @@ thiserror = "2.0.21"
 time = { version = "0.3.55", features = ["formatting", "parsing", "serde"] }
 tokio = "1.54.1"
 typify = "0.10.1"
+# The transport checks a proxy URL with the parser reqwest builds proxies with.
+url = "2.5.9"
 
 [workspace.lints.clippy]
 cargo = { level = "warn", priority = -1 }

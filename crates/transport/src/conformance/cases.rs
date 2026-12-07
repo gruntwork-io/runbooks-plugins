@@ -130,6 +130,17 @@ async fn unusable_proxy(plugin: &mut Plugin) -> Result<(), Failure> {
         "proxy.example.com:3128",
         "socks5://proxy.example.com:1080",
         "http://",
+        "http://proxy.example.com:99999",
+        "http://proxy.example.com:notaport",
+        "http://proxy.example.com:3128\n",
+        "http://proxy.example.com:3128 ",
+        " http://proxy.example.com:3128",
+        "http://proxy.example.com:3128\0",
+        "http://proxy.exa\tmple.com:3128",
+        "http://proxy.exa\nmple.com:3128",
+        "http://proxy.exa\rmple.com:3128",
+        "http://proxy.example.com\u{1b}:3128",
+        "http://proxy example.com:3128",
     ] {
         refuses_configure(plugin, ("proxy", json!(proxy)), INVALID).await?;
     }

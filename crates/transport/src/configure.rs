@@ -6,6 +6,7 @@ use std::path::Path;
 use runbooks_plugin_protocol::credential::{ConfigureParams, ErrorKind};
 use tokio::fs;
 use tokio::io::AsyncReadExt as _;
+use url::Url;
 
 use crate::PluginError;
 
@@ -25,7 +26,7 @@ pub(crate) fn check(params: &ConfigureParams) -> Result<(), PluginError> {
         ));
     }
     match params.proxy.as_deref() {
-        Some(proxy) if proxy_host(proxy).is_none() => Err(refused_proxy()),
+        Some(proxy) if !is_proxy(proxy) => Err(refused_proxy()),
         Some(_) | None => Ok(()),
     }
 }
@@ -41,21 +42,13 @@ pub fn refused_proxy() -> PluginError {
     )
 }
 
-/// The host of `url`, if it is an http or https URL with one.
-fn proxy_host(url: &str) -> Option<&str> {
-    let (scheme, rest) = url.split_once("://")?;
-    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
-        return None;
-    }
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let host_and_port = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_user, host)| host);
-    let host = match host_and_port.strip_prefix('[') {
-        Some(bracketed) => bracketed.split_once(']')?.0,
-        None => host_and_port.split(':').next()?,
-    };
-    (!host.is_empty()).then_some(host)
+/// Whether `proxy` is an http or https URL, which `Url::parse` refuses
+/// without a host. `Url::parse` drops tabs and newlines anywhere, and spaces
+/// and C0 control characters at either end, so whitespace and control
+/// characters are refused before it runs.
+fn is_proxy(proxy: &str) -> bool {
+    !proxy.chars().any(|c| c.is_whitespace() || c.is_control())
+        && Url::parse(proxy).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
 }
 
 /// The bytes of the `caBundleFile` at `path`, for the plugin's HTTP client

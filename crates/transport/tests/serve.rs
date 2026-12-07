@@ -453,6 +453,17 @@ async fn configure_refuses_a_relative_state_dir_and_a_proxy_that_is_not_an_http_
         ("proxy", "https://user:test-proxy-password@"),
         ("proxy", "http://:3128"),
         ("proxy", "http://user:test-proxy-password@[::1"),
+        ("proxy", "http://proxy.example.com:99999"),
+        ("proxy", "http://proxy.example.com:notaport"),
+        ("proxy", "http://proxy.example.com:3128\n"),
+        ("proxy", "http://proxy.example.com:3128 "),
+        ("proxy", " http://proxy.example.com:3128"),
+        ("proxy", "http://proxy.example.com:3128\0"),
+        ("proxy", "http://proxy.example.com\u{1b}:3128"),
+        ("proxy", "http://proxy.exa\tmple.com:3128"),
+        ("proxy", "http://proxy.exa\nmple.com:3128"),
+        ("proxy", "http://proxy.exa\rmple.com:3128"),
+        ("proxy", "http://proxy example.com:3128"),
     ]) {
         let mut params = configure_params(PROTOCOL_VERSION, CALLER, &runbooks_limits());
         params
