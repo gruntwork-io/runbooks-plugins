@@ -78,6 +78,9 @@ const MAX_TENANT_PAGES: usize = 100;
 /// all in one line, and choosing compares each with every other.
 const MAX_TENANTS: usize = 1000;
 
+/// How long the tenant list's pages after the first may take, together.
+const TENANT_PAGES_TIME: Duration = Duration::from_secs(30);
+
 /// `az`'s CA bundle in a sign-in's config directory.
 const CA_BUNDLE: &str = "ca-bundle.pem";
 
@@ -597,14 +600,16 @@ struct Listed {
 
 /// Azure's tenant list, each page read from its URL by `read`: the first,
 /// then each page's `nextLink`. It stops early, keeping what it read, at a
-/// later page that fails, at a link [`next_page`] refuses, or past
-/// [`MAX_TENANTS`] tenants.
+/// later page that fails, at a link [`next_page`] refuses, past
+/// [`MAX_TENANTS`] tenants, or once the pages after the first have taken
+/// `later_pages`.
 ///
 /// # Errors
 ///
 /// `read`'s, for the first page.
 async fn tenant_pages<F, Fut>(
     resource_manager: Option<&str>,
+    later_pages: Duration,
     mut read: F,
 ) -> Result<Listed, PluginError>
 where
@@ -613,6 +618,7 @@ where
 {
     let mut asked = vec![TENANTS_URL.to_owned()];
     let mut page = read(TENANTS_URL.to_owned()).await?;
+    let started = tokio::time::Instant::now();
     let mut tenants = Vec::new();
     let incomplete = loop {
         tenants.extend(page.value.into_iter().filter_map(RawTenant::tenant));
@@ -626,9 +632,14 @@ where
             Err(refused) => break Some(refused),
         };
         asked.push(next.clone());
-        page = match read(next).await {
-            Ok(page) => page,
-            Err(error) => break Some(error.to_string()),
+        let left = later_pages.saturating_sub(started.elapsed());
+        page = match tokio::time::timeout(left, read(next)).await {
+            Ok(Ok(page)) => page,
+            Ok(Err(error)) => break Some(error.to_string()),
+            Err(_) => {
+                let time = later_pages.as_secs();
+                break Some(format!("its later pages took over {time} seconds"));
+            }
         };
     };
     Ok(Listed {
@@ -834,7 +845,8 @@ impl Az for AzCli {
     }
 
     async fn tenants(&self, dir: &AzDir, cloud: Option<Cloud>) -> Result<Vec<Tenant>, PluginError> {
-        let listed = tenant_pages(cloud.map(Cloud::resource_manager), |url| async move {
+        let resource_manager = cloud.map(Cloud::resource_manager);
+        let listed = tenant_pages(resource_manager, TENANT_PAGES_TIME, |url| async move {
             self.run_json(
                 dir,
                 TENANTS_COMMAND,
@@ -1256,12 +1268,14 @@ mod tests {
 
     use std::error::Error;
     use std::future;
+    use std::time::Duration;
 
     #[cfg(unix)]
     use super::read_federated_token;
     use super::{
         Cloud, DeviceCode, MAX_TENANT_PAGES, MAX_TENANTS, RawAccount, Refusal, TENANTS_URL, Tail,
-        TenantId, accounts_of, failure, parse_device_code, read_capped, read_stderr, tenant_pages,
+        TenantId, TenantPage, accounts_of, failure, parse_device_code, read_capped, read_stderr,
+        tenant_pages,
     };
 
     #[test]
@@ -1684,7 +1698,7 @@ mod tests {
                 },
             ))
         };
-        let listed = tenant_pages(resource_manager, read).await?;
+        let listed = tenant_pages(resource_manager, Duration::from_secs(60), read).await?;
         Ok(Read {
             tenants: listed.tenants.iter().map(|t| t.id.to_string()).collect(),
             asked,
@@ -1790,6 +1804,33 @@ mod tests {
         Ok(())
     }
 
+    /// The pages after the first share the time they're given: one still
+    /// running when it's up stops the list, keeping what it read.
+    #[tokio::test]
+    async fn the_tenant_list_stops_when_its_later_pages_run_out_of_time() -> Result<(), PluginError>
+    {
+        let pages = chain(3);
+        let read = |url: String| late_page(&pages, url);
+        let listed = tenant_pages(Some(ARM), Duration::from_secs(1), read).await?;
+        assert_eq!(listed.tenants.len(), 2);
+        assert!(listed.incomplete.is_some());
+        Ok(())
+    }
+
+    /// The page at `url` in `pages`, 600 ms late unless it is the first.
+    async fn late_page(pages: &[(String, Value)], url: String) -> Result<TenantPage, PluginError> {
+        let page = pages
+            .iter()
+            .find(|(at, _)| *at == url)
+            .map(|(_, page)| page.clone())
+            .ok_or_else(|| PluginError::new(ErrorKind::Network, "no such page"))?;
+        if url != TENANTS_URL {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        }
+        serde_json::from_value(page)
+            .map_err(|error| PluginError::new(ErrorKind::Internal, error.to_string()))
+    }
+
     /// The list reads at most [`MAX_TENANT_PAGES`] pages and keeps at most
     /// [`MAX_TENANTS`] tenants.
     #[tokio::test]
@@ -1850,7 +1891,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let fifo = dir.path().join("token");
         crate::fifo::make(&fifo)?;
-        let within = std::time::Duration::from_secs(5);
+        let within = Duration::from_secs(5);
         let read = crate::fifo::answer(&fifo, within, read_federated_token(&fifo)).await?;
         assert!(
             matches!(&read, Some(Err(e)) if e.kind() == ErrorKind::InvalidParams && e.message().contains("FIFO")),
