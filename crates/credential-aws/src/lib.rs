@@ -32,7 +32,8 @@
 //!   with `pinMismatch`, and detection passes over it for the next source.
 //! - **A run gets** `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
 //!   `AWS_SESSION_TOKEN` and `AWS_REGION`, as env and as outputs, and
-//!   `AWS_CREDENTIAL_EXPIRATION` when the keys expire.
+//!   `AWS_CREDENTIAL_EXPIRATION` when the keys expire. Keys without a
+//!   session token give `AWS_SESSION_TOKEN` only as an empty output.
 //!
 //! [`AwsPlugin`] answers the protocol; [`Aws`] is everything it asks AWS.
 
