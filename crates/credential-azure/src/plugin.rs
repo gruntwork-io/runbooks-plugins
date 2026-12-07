@@ -24,7 +24,7 @@ use runbooks_plugin_protocol::credential::{
     SignInResult, SignInToParams, SignInToResult, SignOutResult, Source, TargetsParams,
     TargetsResult,
 };
-use runbooks_plugin_transport::{CredentialPlugin, PluginError, Prompts};
+use runbooks_plugin_transport::{CredentialPlugin, PluginError, Prompts, quoted};
 use serde_json::Map;
 use time::OffsetDateTime;
 use tokio::sync::{Mutex, oneshot};
@@ -42,6 +42,7 @@ use crate::params::{self, Constraints};
 use crate::roles::{self, MissingRole, RoleRequirement};
 use crate::service_principal::{self, Credential, Found, ServicePrincipal};
 use crate::session::{Chosen, Session, SignInMethod, Stage};
+use crate::shown::QUOTED_CHARS;
 use crate::state_dir::StateDir;
 
 /// The `source` of a credential found in the environment.
@@ -962,13 +963,15 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
         for source in &params.sources {
             match source {
                 Source::Named { name } if name != CLI_SOURCE => problems.add(format!(
-                    "source {name:?} is not one this plugin names: it names {CLI_SOURCE:?}"
+                    "source {} is not one this plugin names: it names {CLI_SOURCE:?}",
+                    quoted(name, QUOTED_CHARS)
                 )),
                 Source::Env {
                     prefix: Some(prefix),
                 } if !prefix.is_empty() && !service_principal::is_prefix(prefix) => {
                     problems.add(format!(
-                        "the env source's prefix must be capital letters, digits and underscores, starting with a letter and ending with _, such as CI_, not {prefix:?}"
+                        "the env source's prefix must be capital letters, digits and underscores, starting with a letter and ending with _, such as CI_, not {}",
+                        quoted(prefix, QUOTED_CHARS)
                     ));
                 }
                 Source::Named { .. } | Source::Env { .. } | Source::Values { .. } => {}
@@ -1071,7 +1074,8 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
                     PluginError::new(
                         ErrorKind::InvalidParams,
                         format!(
-                            "targets: the {SUBSCRIPTION_LEVEL} level needs parent, a tenant id from the {TENANT_LEVEL} level, not {parent:?}"
+                            "targets: the {SUBSCRIPTION_LEVEL} level needs parent, a tenant id from the {TENANT_LEVEL} level, not {}",
+                            quoted(parent, QUOTED_CHARS)
                         ),
                     )
                 })?;

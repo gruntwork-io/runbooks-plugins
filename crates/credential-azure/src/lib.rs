@@ -25,6 +25,7 @@ pub mod process_tree;
 mod roles;
 pub mod service_principal;
 mod session;
+mod shown;
 mod state_dir;
 
 use std::ffi::OsString;

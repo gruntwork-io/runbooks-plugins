@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use runbooks_plugin_protocol::credential::{
     ErrorKind, Pins as WirePins, ReachParams, Requirement, RequirementRolesItem, SignInToParams,
 };
-use runbooks_plugin_transport::{PluginError, shown_name};
+use runbooks_plugin_transport::{PluginError, quoted, shown_name};
 
 use std::path::PathBuf;
 
@@ -20,6 +20,7 @@ use crate::describe::{
 use crate::ids::{ClientId, SubscriptionId, TenantId, TenantRef};
 use crate::roles::RoleRequirement;
 use crate::service_principal::{Credential, FederatedToken, Secret, ServicePrincipal, is_pkcs12};
+use crate::shown::QUOTED_CHARS;
 
 /// What `detect` and `signIn` check a credential against, before a tenant
 /// domain is resolved.
@@ -65,7 +66,10 @@ pub(crate) fn tenant(value: &str, key: &str, problems: &mut Problems) -> Option<
     let value = given(value)?;
     let parsed = TenantRef::parse(value);
     if parsed.is_none() {
-        problems.add(format!("{key} must be {TENANT_EXPECTED}, not {value:?}"));
+        problems.add(format!(
+            "{key} must be {TENANT_EXPECTED}, not {}",
+            quoted(value, QUOTED_CHARS)
+        ));
     }
     parsed
 }
@@ -280,7 +284,10 @@ pub(crate) fn choice(
             || Err(format!("targets.{TENANT_LEVEL} is required")),
             |id| {
                 TenantId::parse(id).ok_or_else(|| {
-                    format!("targets.{TENANT_LEVEL} must be a tenant id from targets, not {id:?}")
+                    format!(
+                        "targets.{TENANT_LEVEL} must be a tenant id from targets, not {}",
+                        quoted(id, QUOTED_CHARS)
+                    )
                 })
             },
         );
@@ -295,7 +302,8 @@ pub(crate) fn choice(
                 .map(|id| {
                     SubscriptionId::parse(id).ok_or_else(|| {
                         format!(
-                            "targets.{SUBSCRIPTION_LEVEL} must be a subscription id from targets, not {id:?}"
+                            "targets.{SUBSCRIPTION_LEVEL} must be a subscription id from targets, not {}",
+                            quoted(id, QUOTED_CHARS)
                         )
                     })
                 })

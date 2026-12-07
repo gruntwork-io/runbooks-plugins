@@ -2,10 +2,11 @@
 //! the person, and whether a choice is allowed. No I/O.
 
 use runbooks_plugin_protocol::credential::{ErrorKind, Target};
-use runbooks_plugin_transport::PluginError;
+use runbooks_plugin_transport::{PluginError, quoted};
 
 use crate::az::{Accounts, Subscription, Tenant};
 use crate::ids::{SubscriptionId, TenantId};
+use crate::shown::QUOTED_CHARS;
 
 /// The block's pins, with a tenant domain already resolved to its id.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -102,6 +103,7 @@ pub(crate) fn resolve(
             matches_pin(sub, wanted) && pinned_tenant.is_none_or(|pin| sub.tenant_id == pin.id)
         });
         let Some(found) = found else {
+            let wanted = quoted(wanted, QUOTED_CHARS);
             let message = pinned_tenant.map_or_else(
                 || format!(
                     "Subscription {wanted} isn't one this account can use. Sign in as an account that can use it, or change the block's subscriptionId."

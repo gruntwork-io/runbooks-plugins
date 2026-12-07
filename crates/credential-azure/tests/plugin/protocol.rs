@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use crate::fake_az::{
-    CONTOSO, Call, DEV, DEVICE_CODE, DEVICE_URL, FABRIKAM, FakeAz, Left, PROD, SHARED, World,
-    subscription_id, tenant_id,
+    CLIENT, CONTOSO, Call, DEV, DEVICE_CODE, DEVICE_URL, FABRIKAM, FakeAz, Left, PROD, SHARED,
+    World, subscription_id, tenant_id,
 };
 use crate::support::{
     App, TestResult, assert_valid, at, configure_params, detect_params, env_value, error_kind,
@@ -323,6 +323,67 @@ async fn every_env_value_is_a_declared_name_and_only_names_go_to_outputs() -> Te
                 json!(["env", "output"])
             };
         assert_eq!(value["to"], to, "{value}");
+    }
+    Ok(())
+}
+
+/// An error quotes only the start of a value it refuses: the app, a block's
+/// author or a template may have put anything there.
+#[tokio::test]
+async fn an_error_quotes_only_the_start_of_a_long_value() -> TestResult {
+    let long = "é".repeat(100_000);
+    let mut fixture = Fixture::new(World::one_subscription()?).await?;
+    fixture.log_in_locally()?;
+    fixture.app.result("detect", cli_detect()).await?;
+    let cli = json!([{"kind": "named", "name": "cli"}]);
+    let calls = [
+        (
+            "detect",
+            detect_params(&cli, &json!({"tenant": long}), &json!([])),
+        ),
+        (
+            "detect",
+            detect_params(
+                &json!([{"kind": "named", "name": long}]),
+                &json!({}),
+                &json!([]),
+            ),
+        ),
+        (
+            "detect",
+            detect_params(
+                &json!([{"kind": "env", "prefix": long}]),
+                &json!({}),
+                &json!([]),
+            ),
+        ),
+        (
+            "select",
+            json!({"targets": {"tenant": long, "subscription": null}}),
+        ),
+        (
+            "select",
+            json!({"targets": {"tenant": CONTOSO, "subscription": long}}),
+        ),
+        ("targets", json!({"level": "subscription", "parent": long})),
+        (
+            "signIn",
+            sign_in_params(
+                "service_principal",
+                &json!({"tenantId": CONTOSO, "clientId": CLIENT, "clientSecret": "s"}),
+                &json!({"subscription": long}),
+            ),
+        ),
+    ];
+    for (method, params) in calls {
+        let response = fixture.app.call(method, params).await?;
+        let message = error_message(&response).unwrap_or_default();
+        assert!(
+            !message.is_empty() && message.len() < 512,
+            "{method}: {} bytes: {}",
+            message.len(),
+            message.chars().take(200).collect::<String>()
+        );
     }
     Ok(())
 }
