@@ -51,4 +51,4 @@ pub use error::{PluginError, ServeError, shown_name};
 pub use owner_only::{OwnerOnly, OwnerOnlyError, PathKind};
 pub use plugin::{CredentialPlugin, Prompts};
 pub use serve::{MAX_LINE_BYTES, serve, serve_stdio};
-pub use untrusted::{DisplayName, MAX_QUOTED_CHARS, quoted};
+pub use untrusted::{DisplayName, MAX_QUOTED_CHARS, listed, quoted};
