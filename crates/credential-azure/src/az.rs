@@ -64,7 +64,14 @@ const QUIET: [(&str, &str); 5] = [
     ("AZURE_CORE_SURVEY_MESSAGE", "false"),
 ];
 
+/// Azure's tenant list, "Tenants - List" in
+/// <https://learn.microsoft.com/en-us/rest/api/resources/tenants/list?view=rest-resources-2022-12-01>.
 const TENANTS_URL: &str = "/tenants?api-version=2022-12-01";
+
+const TENANTS_COMMAND: &str = "az rest /tenants";
+
+/// A guard against a tenant list that never ends.
+const MAX_TENANT_PAGES: usize = 100;
 
 /// `az`'s CA bundle in a sign-in's config directory.
 const CA_BUNDLE: &str = "ca-bundle.pem";
@@ -542,6 +549,71 @@ fn json<T: DeserializeOwned>(command: &str, stdout: &[u8]) -> Result<T, PluginEr
     })
 }
 
+/// One page of Azure's tenant list.
+#[derive(Deserialize)]
+struct TenantPage {
+    #[serde(default)]
+    value: Vec<RawTenant>,
+    #[serde(rename = "nextLink")]
+    next_link: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawTenant {
+    #[serde(rename = "tenantId")]
+    tenant_id: Option<String>,
+    #[serde(rename = "displayName")]
+    display_name: Option<String>,
+    #[serde(rename = "defaultDomain")]
+    default_domain: Option<String>,
+}
+
+impl RawTenant {
+    fn tenant(self) -> Option<Tenant> {
+        Some(Tenant {
+            id: TenantId::parse(self.tenant_id.as_deref()?)?,
+            display_name: self.display_name.as_deref().and_then(DisplayName::new),
+            domain: self.default_domain.as_deref().and_then(DisplayName::new),
+        })
+    }
+}
+
+/// Every tenant on Azure's tenant list, each page read from its URL by
+/// `read`: the first, then each page's `nextLink`, for at most `max_pages`
+/// pages.
+///
+/// # Errors
+///
+/// `read`'s, and `internal` for a `nextLink` that is not an https URL or a
+/// list longer than `max_pages` pages.
+async fn tenant_pages<F, Fut>(max_pages: usize, mut read: F) -> Result<Vec<Tenant>, PluginError>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<TenantPage, PluginError>>,
+{
+    let mut tenants = Vec::new();
+    let mut url = TENANTS_URL.to_owned();
+    for _page in 0..max_pages {
+        let page = read(url).await?;
+        tenants.extend(page.value.into_iter().filter_map(RawTenant::tenant));
+        url = match page.next_link {
+            None => return Ok(tenants),
+            // Only https, which also keeps a link from reading as an az option.
+            Some(next) if next.starts_with("https://") => next,
+            Some(_) => {
+                return Err(PluginError::new(
+                    ErrorKind::Internal,
+                    format!("{TENANTS_COMMAND} answered a next page that is not an https URL"),
+                ));
+            }
+        };
+    }
+    Err(PluginError::new(
+        ErrorKind::Internal,
+        format!("{TENANTS_COMMAND} kept paging past {max_pages} pages"),
+    ))
+}
+
 impl Az for AzCli {
     fn installed(&self) -> Result<(), PluginError> {
         self.program.as_ref().map(drop).ok_or_else(az_missing)
@@ -708,38 +780,15 @@ impl Az for AzCli {
     }
 
     async fn tenants(&self, dir: &AzDir) -> Result<Vec<Tenant>, PluginError> {
-        #[derive(Deserialize)]
-        struct Page {
-            #[serde(default)]
-            value: Vec<RawTenant>,
-        }
-        #[derive(Deserialize)]
-        struct RawTenant {
-            #[serde(rename = "tenantId")]
-            tenant_id: Option<String>,
-            #[serde(rename = "displayName")]
-            display_name: Option<String>,
-            #[serde(rename = "defaultDomain")]
-            default_domain: Option<String>,
-        }
-        let page: Page = self
-            .run_json(
+        tenant_pages(MAX_TENANT_PAGES, |url| async move {
+            self.run_json(
                 dir,
-                "az rest /tenants",
-                &["rest", "--method", "get", "--url", TENANTS_URL],
+                TENANTS_COMMAND,
+                &["rest", "--method", "get", "--url", &url],
             )
-            .await?;
-        Ok(page
-            .value
-            .into_iter()
-            .filter_map(|raw| {
-                Some(Tenant {
-                    id: TenantId::parse(raw.tenant_id.as_deref()?)?,
-                    display_name: raw.display_name.as_deref().and_then(DisplayName::new),
-                    domain: raw.default_domain.as_deref().and_then(DisplayName::new),
-                })
-            })
-            .collect())
+            .await
+        })
+        .await
     }
 
     async fn set_subscription(
@@ -1142,15 +1191,17 @@ impl Tail {
 #[cfg(test)]
 mod tests {
     use runbooks_plugin_protocol::credential::ErrorKind;
-    use serde_json::json;
+    use runbooks_plugin_transport::PluginError;
+    use serde_json::{Value, json};
 
     use std::error::Error;
+    use std::future;
 
     #[cfg(unix)]
     use super::read_federated_token;
     use super::{
-        DeviceCode, RawAccount, Refusal, Tail, TenantId, accounts_of, failure, parse_device_code,
-        read_capped, read_stderr,
+        DeviceCode, RawAccount, Refusal, TENANTS_URL, Tail, TenantId, accounts_of, failure,
+        parse_device_code, read_capped, read_stderr, tenant_pages,
     };
 
     #[test]
@@ -1508,6 +1559,68 @@ mod tests {
         .await?;
         assert_eq!(seen, [12, 3, 64 * 1024, 4]);
         assert_eq!(kept, ["last"], "only the last line fits beside the cut one");
+        Ok(())
+    }
+
+    /// The tenants on Azure's tenant list, its pages read from `pages` by
+    /// URL, for at most `max_pages` pages.
+    async fn read_pages(
+        pages: &[(&str, Value)],
+        max_pages: usize,
+    ) -> Result<Vec<String>, PluginError> {
+        let read = |url: String| {
+            let page = pages
+                .iter()
+                .find(|(at, _)| *at == url)
+                .map(|(_, page)| page.clone())
+                .ok_or_else(|| PluginError::new(ErrorKind::Internal, format!("no page {url}")))
+                .and_then(|page| {
+                    serde_json::from_value(page)
+                        .map_err(|error| PluginError::new(ErrorKind::Internal, error.to_string()))
+                });
+            future::ready(page)
+        };
+        let tenants = tenant_pages(max_pages, read).await?;
+        Ok(tenants.iter().map(|tenant| tenant.id.to_string()).collect())
+    }
+
+    /// "Tenants - List" pages its answer: each page's `value`, then the page
+    /// at its `nextLink`, an https URL. One page past the cap is an error,
+    /// not the pages read so far.
+    #[tokio::test]
+    async fn the_tenant_list_follows_each_next_link_up_to_a_cap() -> Result<(), Box<dyn Error>> {
+        const CONTOSO: &str = "11111111-1111-4111-8111-111111111111";
+        const FABRIKAM: &str = "22222222-2222-4222-8222-222222222222";
+        let next = "https://management.azure.com/tenants?api-version=2022-12-01&%24skiptoken=2";
+        let two = [
+            (
+                TENANTS_URL,
+                json!({"nextLink": next, "value": [{"tenantId": CONTOSO, "displayName": "Contoso"}]}),
+            ),
+            (next, json!({"value": [{"tenantId": FABRIKAM}]})),
+        ];
+        assert_eq!(read_pages(&two, 2).await?, [CONTOSO, FABRIKAM]);
+        let past = read_pages(&two, 1)
+            .await
+            .err()
+            .ok_or("a second page was read past a cap of one")?;
+        assert_eq!(past.kind(), ErrorKind::Internal);
+
+        let plain = [
+            (
+                TENANTS_URL,
+                json!({"nextLink": "http://nextlink", "value": []}),
+            ),
+            (
+                "http://nextlink",
+                json!({"value": [{"tenantId": FABRIKAM}]}),
+            ),
+        ];
+        let refused = read_pages(&plain, 2)
+            .await
+            .err()
+            .ok_or("an http link was followed")?;
+        assert_eq!(refused.kind(), ErrorKind::Internal);
         Ok(())
     }
 
