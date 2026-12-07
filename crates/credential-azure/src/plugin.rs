@@ -450,19 +450,20 @@ impl Refusals {
     }
 }
 
-/// A detected login that is signed out or expired is not found. Any other
-/// error is the answer.
+/// A detected login that is signed out is not found. Any other error, an
+/// expired login's too, is the answer.
 fn signed_out_is_none(
     session: Result<Session, PluginError>,
 ) -> Result<Option<Session>, PluginError> {
     match session {
         Ok(session) => Ok(Some(session)),
         Err(error) => match error.kind() {
-            ErrorKind::NotSignedIn | ErrorKind::Expired => Ok(None),
+            ErrorKind::NotSignedIn => Ok(None),
             ErrorKind::ToolMissing
             | ErrorKind::NotConfigured
             | ErrorKind::UnsupportedProtocolVersion
             | ErrorKind::InvalidParams
+            | ErrorKind::Expired
             | ErrorKind::PinMismatch
             | ErrorKind::RequirementNotMet
             | ErrorKind::AccessDenied

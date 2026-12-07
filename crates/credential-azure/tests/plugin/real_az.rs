@@ -581,10 +581,10 @@ async fn detect_fetches_the_subscriptions_of_the_persons_login_again() -> TestRe
     Ok(())
 }
 
-/// A local login az says is signed out or expired is not found, and its
-/// copy is gone.
+/// A local login az says is signed out is not found, one it says expired
+/// answers `expired`, and neither leaves a copy.
 #[tokio::test]
-async fn a_local_login_az_cannot_use_is_not_found() -> TestResult {
+async fn a_signed_out_local_login_is_not_found_and_an_expired_one_answers() -> TestResult {
     let (scripted, state, local) = (
         ScriptedAz::new()?,
         tempfile::tempdir()?,
@@ -603,13 +603,19 @@ async fn a_local_login_az_cannot_use_is_not_found() -> TestResult {
         &json!({}),
         &json!([]),
     );
-    for error in [
-        "ERROR: Please run 'az login' to setup account.",
-        "ERROR: AADSTS700082: The refresh token has expired due to inactivity.",
+    for (error, kind) in [
+        ("ERROR: Please run 'az login' to setup account.", None),
+        (
+            "ERROR: AADSTS700082: The refresh token has expired due to inactivity.",
+            Some("expired"),
+        ),
     ] {
         scripted.respond("account-get-access-token.err", &format!("{error}\n"))?;
-        let detected = app.result("detect", cli.clone()).await?;
-        assert_eq!(at(&detected, "/found"), false, "{error}: {detected}");
+        let detected = app.call("detect", cli.clone()).await?;
+        assert_eq!(error_kind(&detected), kind, "{error}: {detected}");
+        if kind.is_none() {
+            assert_eq!(at(&detected, "/result/found"), false, "{detected}");
+        }
         assert_eq!(sign_in_dirs(state.path())?, Vec::<String>::new());
     }
     Ok(())
