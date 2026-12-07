@@ -353,3 +353,36 @@ fn environment_keys(name: &str, env: &Environment) -> Result<AwsCredentials, Pro
         }),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::file_env;
+    use crate::detect::Environment;
+
+    #[test]
+    fn the_files_see_the_overrides_and_every_home_variable_and_nothing_else() {
+        let wanted = [
+            ("AWS_CONFIG_FILE", "/abs/config"),
+            ("AWS_SHARED_CREDENTIALS_FILE", "/abs/credentials"),
+            ("HOME", "/abs/home"),
+            ("USERPROFILE", r"C:\abs\profile"),
+            ("HOMEDRIVE", "D:"),
+            ("HOMEPATH", r"\abs\path"),
+        ];
+        let env = Environment::new(
+            wanted
+                .iter()
+                .chain(&[("AWS_PROFILE", "prod"), ("PATH", "/abs/bin")])
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect(),
+        );
+        let seen: BTreeMap<String, String> = file_env(&env).into_iter().collect();
+        let wanted: BTreeMap<String, String> = wanted
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect();
+        assert_eq!(seen, wanted);
+    }
+}

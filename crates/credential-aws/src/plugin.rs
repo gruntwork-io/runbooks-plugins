@@ -21,7 +21,7 @@ use time::format_description::well_known::Rfc3339;
 use tokio::fs;
 use tokio::io::AsyncReadExt;
 
-use crate::aws::{Aws, AwsCredentials, Network, NetworkError, SsoAccount, read_profiles};
+use crate::aws::{Aws, AwsCredentials, Network, NetworkError, Os, SsoAccount, read_profiles};
 use crate::credential::{Credential, WebIdentity};
 use crate::detect::{
     AWS_ACCESS_KEY_ID, AWS_CREDENTIAL_EXPIRATION, AWS_REGION, AWS_SECRET_ACCESS_KEY,
@@ -343,7 +343,7 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
         &self,
         sign_in: &ProfileSignIn,
     ) -> Result<(profile::Plan, Region), PluginError> {
-        let profiles = read_profiles(profile::file_env(&self.env))
+        let profiles = read_profiles(profile::file_env(&self.env), Os::real())
             .await
             .map_err(|e| invalid_params(&format!("{e}: fix the line it names")))?;
         let plan = profile::plan(&profiles, &sign_in.name, &self.env, self.clock.now())
@@ -701,7 +701,7 @@ impl<A: Aws, C: Clock> CredentialPlugin for AwsPlugin<A, C> {
             NetworkError::NoCertificate | NetworkError::BadCertificate => unusable_ca_bundle(),
             NetworkError::Proxy => refused_proxy(),
         })?;
-        let choices = match read_profiles(profile::file_env(&self.env)).await {
+        let choices = match read_profiles(profile::file_env(&self.env), Os::real()).await {
             Ok(profiles) => profile::choices(&profiles),
             Err(_unparsed) => Vec::new(),
         };
