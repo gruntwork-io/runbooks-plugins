@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use runbooks_credential_azure::az::{Interactive, Refusal};
+use runbooks_credential_azure::cloud::Cloud;
 use runbooks_credential_azure::{AzurePlugin, REACH_WITHIN};
 use runbooks_plugin_protocol::credential::{ConfigureResult, ErrorKind};
 use serde_json::{Value, json};
@@ -1249,6 +1250,35 @@ async fn sign_in_to_signs_in_to_a_tenant_and_keeps_the_choice() -> TestResult {
             "{calls:?}"
         );
     }
+    Ok(())
+}
+
+/// signInTo keeps the tenant list from before when the new one stops early,
+/// and both are read in the cloud az is in.
+#[tokio::test]
+async fn sign_in_to_keeps_the_earlier_tenant_list_over_a_partial_one() -> TestResult {
+    let mut fixture = Fixture::new(World::two_tenants()?).await?;
+    fixture.az.world().accounts.defaults.clear();
+    sign_in(&mut fixture, &json!({})).await?;
+    fixture.az.world().listing_stops_after = Some(1);
+    let id = fixture
+        .app
+        .request("signInTo", json!({"level": "tenant", "id": FABRIKAM}))
+        .await?;
+    fixture.app.receive().await?;
+    let response = fixture.app.receive().await?;
+    assert_eq!(at(&response, "/id"), id);
+    assert_eq!(at(&response, "/result"), json!({}), "{response}");
+
+    let tenants = fixture
+        .app
+        .result("targets", json!({"level": "tenant"}))
+        .await?;
+    assert_eq!(
+        at(&tenants, "/targets"),
+        json!([{"id": CONTOSO, "name": "Contoso"}, {"id": FABRIKAM, "name": "Fabrikam"}])
+    );
+    assert_eq!(fixture.az.world().listed_in, [Some(Cloud::Public); 2]);
     Ok(())
 }
 

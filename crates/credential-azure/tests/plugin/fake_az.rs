@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use runbooks_credential_azure::az::{
     Account, Accounts, Az, AzDir, DeviceCode, Interactive, Listing, Refusal, Subscription, Tenant,
-    Token, TokenError,
+    TenantList, Token, TokenError,
 };
 use runbooks_credential_azure::claims::{Principal, PrincipalKind};
 use runbooks_credential_azure::cloud::Cloud;
@@ -127,6 +127,11 @@ pub(crate) struct World {
     pub set_error: Option<PluginError>,
     /// Why Azure's tenant list fails, if it does.
     pub listing_error: Option<PluginError>,
+    /// How many tenants a read of Azure's tenant list gets before it stops
+    /// early, if it does.
+    pub listing_stops_after: Option<usize>,
+    /// The cloud each read of Azure's tenant list was in.
+    pub listed_in: Vec<Option<Cloud>>,
     /// Why `az account list --refresh` fails, if it does.
     pub refresh_error: Option<PluginError>,
     pub calls: Vec<Call>,
@@ -172,6 +177,8 @@ impl World {
             failed_login_leaves: None,
             set_error: None,
             listing_error: None,
+            listing_stops_after: None,
+            listed_in: Vec::new(),
             refresh_error: None,
             calls: Vec::new(),
             default: None,
@@ -517,14 +524,22 @@ impl Az for FakeAz {
     fn tenants(
         &self,
         dir: &AzDir,
-        _cloud: Option<Cloud>,
-    ) -> impl Future<Output = Result<Vec<Tenant>, PluginError>> + Send {
+        cloud: Option<Cloud>,
+    ) -> impl Future<Output = Result<TenantList, PluginError>> + Send {
         future::ready(signed_in(dir).and_then(|()| {
-            let world = self.world();
-            world
-                .listing_error
-                .clone()
-                .map_or_else(|| Ok(world.listed.clone()), Err)
+            let mut world = self.world();
+            world.listed_in.push(cloud);
+            if let Some(error) = world.listing_error.clone() {
+                return Err(error);
+            }
+            let listed = world.listed.clone();
+            Ok(match world.listing_stops_after {
+                Some(count) => TenantList::Partial {
+                    tenants: listed.into_iter().take(count).collect(),
+                    why: "a later page failed".to_owned(),
+                },
+                None => TenantList::Complete(listed),
+            })
         }))
     }
 

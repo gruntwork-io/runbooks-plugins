@@ -37,7 +37,7 @@ use time::format_description::well_known::Rfc3339;
 use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinSet;
 
-use crate::az::{Az, AzDir, Interactive, Listing, Refusal, Tenant, Token, TokenError};
+use crate::az::{Az, AzDir, Interactive, Listing, Refusal, Tenant, TenantList, Token, TokenError};
 use crate::choose::{self, Choice, Pins, Resolution, TenantPin};
 use crate::claims::{Principal, PrincipalKind};
 use crate::cloud::Cloud;
@@ -517,14 +517,7 @@ async fn establish<A: Az>(
         (answered, _) => answered?,
     };
     let cloud = az.cloud(&dir).await?;
-    // Azure's tenant list adds only names and tenants with no subscription:
-    // the sign-in works without it, as it does today, and logs why.
-    let listed = az.tenants(&dir, cloud).await.unwrap_or_else(|error| {
-        log(format_args!(
-            "signing in without Azure's tenant list: {error}"
-        ));
-        Vec::new()
-    });
+    let listed = listed_tenants(az, &dir, cloud).await;
     let tenants = choose::visible_tenants(listed, &accounts, &home.tenant_id);
     let home_warning = (from == TokenFrom::Another).then(|| read_elsewhere(&mut home, &tenants));
     let pins = Pins {
@@ -626,6 +619,27 @@ async fn first_token<A: Az>(az: &A, dir: &AzDir) -> Result<(Token, TokenFrom), P
             Err(sign_in_fixes(refused, default.tenant_id.as_str(), name))
         }
         (None, None) => Err(refused.into()),
+    }
+}
+
+/// Azure's tenant list in `cloud`, as far as it was read, or none. It adds
+/// only names and tenants with no subscription, so a sign-in works without
+/// it, and logs why.
+async fn listed_tenants<A: Az>(az: &A, dir: &AzDir, cloud: Option<Cloud>) -> Vec<Tenant> {
+    match az.tenants(dir, cloud).await {
+        Ok(TenantList::Complete(tenants)) => tenants,
+        Ok(TenantList::Partial { tenants, why }) => {
+            log(format_args!(
+                "using the start of Azure's tenant list: {why}"
+            ));
+            tenants
+        }
+        Err(error) => {
+            log(format_args!(
+                "signing in without Azure's tenant list: {error}"
+            ));
+            Vec::new()
+        }
     }
 }
 
@@ -1235,15 +1249,21 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
         }
         signed_in?;
         let accounts = az.accounts(&session.dir, Listing::Saved).await?;
-        let listed = az
-            .tenants(&session.dir, session.cloud)
-            .await
-            .unwrap_or_else(|error| {
+        let listed = match az.tenants(&session.dir, session.cloud).await {
+            Ok(TenantList::Complete(tenants)) => tenants,
+            Ok(TenantList::Partial { why, .. }) => {
+                log(format_args!(
+                    "keeping the tenant list from before signInTo: {why}"
+                ));
+                session.tenants.clone()
+            }
+            Err(error) => {
                 log(format_args!(
                     "keeping the tenant list from before signInTo: {error}"
                 ));
                 session.tenants.clone()
-            });
+            }
+        };
         session.tenants = choose::visible_tenants(listed, &accounts, &session.home.tenant_id);
         session.subscriptions = accounts.subscriptions;
         session.defaults = accounts.defaults;

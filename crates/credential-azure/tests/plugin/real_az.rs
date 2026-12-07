@@ -784,6 +784,35 @@ async fn a_block_with_a_cloud_signs_in_there() -> TestResult {
     Ok(())
 }
 
+/// `targets` answers the most tenants the plugin keeps, each with a name and
+/// a domain of 256 four-byte characters, in one line.
+#[tokio::test]
+async fn targets_answers_the_most_tenants_with_the_longest_names() -> TestResult {
+    let (scripted, state) = (signs_in_to("AzureCloud\n")?, tempfile::tempdir()?);
+    let longest = "𝔸".repeat(256);
+    let tenants: Vec<Value> = (0..1000)
+        .map(|n| {
+            json!({"tenantId": format!("{n:08x}-0000-4000-8000-000000000000"),
+                   "displayName": longest, "defaultDomain": longest})
+        })
+        .collect();
+    scripted.respond("rest.out", &json!({"value": tenants}).to_string())?;
+    let mut app = App::start(AzurePlugin::new(host([]), installed(&scripted), now))?;
+    app.configure(state.path()).await?;
+    let device_code = sign_in_params("device_code", &json!({}), &json!({}));
+    app.request("signIn", device_code).await?;
+    app.receive().await?;
+    let signed_in = app.receive().await?;
+    assert_eq!(at(&signed_in, "/result/principal"), "ana@contoso.com");
+
+    let targets = app.result("targets", json!({"level": "tenant"})).await?;
+    let names = at(&targets, "/targets")
+        .as_array()
+        .map(|targets| targets.iter().filter(|t| t["name"] != CONTOSO).count());
+    assert_eq!(names, Some(400));
+    Ok(())
+}
+
 /// Without a cloud, az signs in to its own, and `ARM_ENVIRONMENT` names the
 /// cloud az says it is in when a block could name it.
 #[tokio::test]

@@ -16,6 +16,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use runbooks_credential_azure::az::{
     Az, AzCli, AzDir, DeviceCode, Interactive, Listing, MAX_FEDERATED_TOKEN_BYTES, Refusal,
+    TenantList,
 };
 use runbooks_credential_azure::cloud::Cloud;
 use runbooks_credential_azure::id_token::{IdTokens, TokenRequest};
@@ -187,7 +188,9 @@ async fn each_call_runs_az_quietly_in_the_sign_ins_config_dir() -> TestResult {
         Some(EXPIRES_ON - 5 * 60),
         "az serves a token until 5 minutes before its expires_on"
     );
-    let tenants = bounded(Box::pin(az.tenants(&dir, None))).await??;
+    let TenantList::Complete(tenants) = bounded(Box::pin(az.tenants(&dir, None))).await?? else {
+        return Err("the tenant list stopped early".into());
+    };
     assert_eq!(
         tenants
             .first()
@@ -320,7 +323,10 @@ async fn a_tenant_name_is_cleaned_cut_and_else_its_default_domain() -> TestResul
         IdTokens::new(None, None),
         None,
     );
-    let tenants = bounded(Box::pin(az.tenants(&az_dir(config.path(), None), None))).await??;
+    let listed = bounded(Box::pin(az.tenants(&az_dir(config.path(), None), None))).await??;
+    let TenantList::Complete(tenants) = listed else {
+        return Err("the tenant list stopped early".into());
+    };
     let names: Vec<_> = tenants
         .iter()
         .map(|t| t.name().map(ToString::to_string))
@@ -355,11 +361,19 @@ async fn az_reads_the_tenant_lists_next_page_at_its_link() -> TestResult {
         IdTokens::new(None, None),
         None,
     );
-    let tenants = bounded(Box::pin(az.tenants(&dir, Some(Cloud::Public)))).await??;
-    assert_eq!(tenants.len(), 2);
+    let public = bounded(Box::pin(az.tenants(&dir, Some(Cloud::Public)))).await??;
+    assert!(
+        matches!(&public, TenantList::Partial { tenants, why }
+            if tenants.len() == 2 && why == "a next page links back to one already read"),
+        "{public:?}"
+    );
     // In US Government, a link to Azure's global cloud isn't followed.
-    let tenants = bounded(Box::pin(az.tenants(&dir, Some(Cloud::UsGovernment)))).await??;
-    assert_eq!(tenants.len(), 1);
+    let government = bounded(Box::pin(az.tenants(&dir, Some(Cloud::UsGovernment)))).await??;
+    assert!(
+        matches!(&government, TenantList::Partial { tenants, why }
+            if tenants.len() == 1 && why == "a next page is not on https://management.usgovcloudapi.net"),
+        "{government:?}"
+    );
     let urls: Vec<String> = scripted
         .calls()?
         .into_iter()
