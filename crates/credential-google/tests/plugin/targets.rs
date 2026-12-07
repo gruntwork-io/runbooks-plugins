@@ -1,7 +1,9 @@
 use runbooks_credential_google::MAX_PAGES;
 use serde_json::{Value, json};
 
-use crate::support::{App, Google, TestResult, USER_ADC, at, google, rsa_key, sa_key, sign_in};
+use crate::support::{
+    App, Google, SA_ACCESS_TOKEN, TestResult, USER_ADC, at, google, rsa_key, sa_key, sign_in,
+};
 
 fn ids(result: &Value) -> Vec<&str> {
     result["targets"]
@@ -126,7 +128,7 @@ async fn select_names_a_listed_project_and_env_follows_it() -> TestResult {
 async fn a_pinned_project_cannot_be_changed_or_reached_without_access() -> TestResult {
     let dir = tempfile::tempdir()?;
     let google = google();
-    google.deny("locked-9999");
+    google.deny("locked-9999", SA_ACCESS_TOKEN);
     let mut app = App::start(&[], &google)?;
     app.configure(dir.path()).await?;
 

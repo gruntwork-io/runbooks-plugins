@@ -70,7 +70,7 @@ pub mod credential {
             }
         }
 
-        /// No source held a credential that matches.
+        /// No source held a credential to try.
         #[must_use]
         pub fn not_found() -> Self {
             Self::Variant1 {

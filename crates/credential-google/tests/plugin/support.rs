@@ -93,8 +93,8 @@ struct GoogleState {
     /// What exchanging an authorization code answers: its refresh token.
     codes: HashMap<String, Result<Option<&'static str>, OAuthError>>,
     projects: Vec<Project>,
-    /// What `projects.get` answers when it isn't one of `projects`.
-    denied: Vec<String>,
+    /// Each project `projects.get` refuses, and the access token it refuses.
+    denied: Vec<(String, String)>,
     token_requests: Vec<TokenRequest>,
     /// What a subject token URL answers: its body, or an HTTP status.
     urls: HashMap<String, Result<String, u16>>,
@@ -164,8 +164,12 @@ impl Google {
         self
     }
 
-    pub(crate) fn deny(&self, project: &str) -> &Self {
-        self.with(|state| state.denied.push(project.to_owned()));
+    pub(crate) fn deny(&self, project: &str, access_token: &str) -> &Self {
+        self.with(|state| {
+            state
+                .denied
+                .push((project.to_owned(), access_token.to_owned()));
+        });
         self
     }
 
@@ -277,7 +281,10 @@ impl Google {
             {
                 return Ok(project.clone());
             }
-            let denied = state.denied.iter().any(|id| id == project_id);
+            let denied = state
+                .denied
+                .iter()
+                .any(|(id, token)| id == project_id && token == access_token.expose());
             Err(ApiError::Status {
                 status: if denied { 403 } else { 503 },
                 rpc_status: Some(
@@ -745,6 +752,8 @@ pub(crate) const CLOUD_PLATFORM: &str = "https://www.googleapis.com/auth/cloud-p
 pub(crate) const BARE_TOKEN: &str = "ya29.SENTINEL-BARE-TOKEN";
 /// The access token `USER_REFRESH_TOKEN` mints, with the email scope.
 pub(crate) const USER_ACCESS_TOKEN: &str = "ya29.user";
+/// The access token a service account key mints.
+pub(crate) const SA_ACCESS_TOKEN: &str = "ya29.service-account";
 
 /// A Google that knows the fixtures' credentials and two projects.
 pub(crate) fn google() -> Google {
@@ -753,7 +762,7 @@ pub(crate) fn google() -> Google {
         .grant(
             "jwt",
             Ok(Grant {
-                access_token: "ya29.service-account",
+                access_token: SA_ACCESS_TOKEN,
                 email: Some(SA_EMAIL),
                 scopes: &[CLOUD_PLATFORM],
                 expires_at: Some(NOW + 3600),
