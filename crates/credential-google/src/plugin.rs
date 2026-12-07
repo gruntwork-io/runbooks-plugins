@@ -10,7 +10,7 @@ use std::time::Duration;
 use runbooks_plugin_protocol::PROTOCOL_VERSION;
 use runbooks_plugin_protocol::credential::{
     ConfigureParams, ConfigureResult, ConfigureResultCloud, DetectParams, DetectResult, EnvResult,
-    ErrorKind, Field, FieldChoicesItem, Level, LevelChosen, Method, MethodUnavailable,
+    ErrorKind, Field, FieldChoicesItem, Level, LevelChosen, LevelTyped, Method, MethodUnavailable,
     RequirementKind, SelectParams, SelectResult, SignInParams, SignInResult, SignOutResult, Source,
     Target, TargetsParams, TargetsResult,
 };
@@ -26,8 +26,8 @@ use tokio::time::timeout;
 use crate::Secret;
 use crate::api::{GoogleApi, Network, NetworkError, Project};
 use crate::credential::{
-    Credential, Document, DocumentError, MAX_DOCUMENT_BYTES, Origin, api_error, parse_document,
-    parse_service_account_key,
+    Credential, Document, DocumentError, MAX_DOCUMENT_BYTES, Origin, api_error, denies_project,
+    parse_document, parse_service_account_key,
 };
 use crate::files::{self, AbsolutePath, CREDENTIALS_FILE, REGION_FILE, ReadError};
 use crate::gcloud::{ADC_LOGIN, Configuration, ConfigurationName, Root};
@@ -44,6 +44,8 @@ use crate::sources::{self, FoundVars, Prefix, VarCredential};
 
 /// The most projects `targets` lists, as the app did.
 pub const MAX_PROJECTS: usize = 500;
+/// A project ID, shown as an example of what to type.
+const EXAMPLE_PROJECT: &str = "my-project-123456";
 /// The largest page asked for.
 const PAGE_SIZE: usize = 1000;
 /// The most pages `targets` reads: a guard against a listing that never
@@ -925,6 +927,37 @@ fn live_target(project: Project) -> Option<Target> {
         })
 }
 
+/// The project whose ID was typed, checked as a pinned one is: refused when
+/// Google says `principal` can't read it, taken as typed when Google can't say.
+/// The refusal doesn't repeat what was typed.
+async fn typed_project<A: GoogleApi>(
+    api: &A,
+    token: &Secret,
+    typed: &str,
+    principal: &str,
+) -> Result<Target, PluginError> {
+    let refused = || {
+        invalid_params(format!(
+            "typed must be the ID of a project {principal} can read, such as {EXAMPLE_PROJECT}."
+        ))
+    };
+    let id = typed.trim();
+    if id.is_empty() {
+        return Err(refused());
+    }
+    match api.get_project(token, id).await {
+        Ok(project) => Ok(Target {
+            name: project.display_name.unwrap_or_else(|| project.id.clone()),
+            id: project.id,
+        }),
+        Err(error) if denies_project(&error) => Err(refused()),
+        Err(_unanswered) => Ok(Target {
+            id: id.to_owned(),
+            name: id.to_owned(),
+        }),
+    }
+}
+
 /// Up to [`MAX_PROJECTS`] live projects the token can see, from at most
 /// [`MAX_PAGES`] pages.
 async fn live_projects<A: GoogleApi>(
@@ -1018,7 +1051,10 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
                 name: PROJECT.to_owned(),
                 optional: Some(true),
                 reach: None,
-                typed: None,
+                typed: Some(LevelTyped {
+                    label: "Other project…".to_owned(),
+                    placeholder: Some(EXAMPLE_PROJECT.to_owned()),
+                }),
             }],
             methods: methods(configurations, oauth::unavailable(&self.host.env)),
             names: session::names(),
@@ -1117,16 +1153,23 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
         Ok(SignInResult(session.identity()))
     }
 
-    async fn targets(&self, _params: TargetsParams) -> Result<TargetsResult, PluginError> {
+    async fn targets(&self, params: TargetsParams) -> Result<TargetsResult, PluginError> {
         let api = self.configured()?.api;
         let session = self.session()?;
         let origin = Origin::of(&session.credential);
         let token = self.prover(&api).token(&session.credential).await?;
-        let targets = live_projects(&*api, &token, origin).await?;
-        self.state().project_names = targets
-            .iter()
-            .map(|target| (target.id.clone(), target.name.clone()))
-            .collect();
+        let targets = if let Some(typed) = params.typed {
+            vec![typed_project(&*api, &token, &String::from(typed), &session.principal).await?]
+        } else {
+            let targets = live_projects(&*api, &token, origin).await?;
+            self.state().project_names.clear();
+            targets
+        };
+        self.state().project_names.extend(
+            targets
+                .iter()
+                .map(|target| (target.id.clone(), target.name.clone())),
+        );
         Ok(TargetsResult { targets })
     }
 
