@@ -570,13 +570,15 @@ async fn env_renews_a_federated_token_file_or_request_within_the_refresh_window(
     Ok(())
 }
 
-/// A federated token given as is can't be renewed: once its sign-in has
-/// expired, env answers expired. A second before, env still answers.
+/// A federated token given as is has nothing to renew it from: once its
+/// sign-in has expired, env answers expired, naming the time in RFC 3339. A
+/// second before, env still answers.
 #[tokio::test]
 async fn env_answers_expired_once_a_given_federated_token_lapses() -> TestResult {
     for (expires_at, refused) in [
         (now() + Duration::seconds(1), None),
         (now(), Some("expired")),
+        (now() - Duration::seconds(1), Some("expired")),
     ] {
         let mut world = World::service_principal()?;
         world.expires_at = Some(expires_at);
@@ -602,6 +604,16 @@ async fn env_answers_expired_once_a_given_federated_token_lapses() -> TestResult
             .await?;
         let env = fixture.app.call("env", json!({})).await?;
         assert_eq!(error_kind(&env), refused, "{env}");
+        let time = expires_at.format(&Rfc3339)?;
+        if refused.is_some() {
+            let message = error_message(&env).unwrap_or_default();
+            assert!(
+                message.contains(&format!("expired at {time}.")),
+                "{message}"
+            );
+        } else {
+            assert_eq!(at(&env, "/result/expiresAt"), json!(time), "{env}");
+        }
         assert_eq!(fixture.logins().len(), 1);
     }
     Ok(())

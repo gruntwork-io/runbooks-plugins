@@ -9,11 +9,10 @@
 //! - `env` calls `az` only to make the chosen account its default again
 //!   after a `signInTo`, and to renew a federated token read from a file or
 //!   requested. `az` refreshes its other tokens during the run. A federated
-//!   token given as is can't be renewed: once its sign-in expires, `env`
-//!   answers `expired`.
-//! - A sign-in expires when `az` stops serving its token, 5 minutes before
-//!   the token's own expiry: that is the time `expiresAt` and an `expired`
-//!   answer show.
+//!   token given as is leaves the plugin nothing to renew it from: once its
+//!   sign-in expires, `env` answers `expired`.
+//! - `expiresAt` is when `az` stops serving the sign-in's current token, 5
+//!   minutes before that token's own expiry. An `expired` answer shows it.
 //! - A service principal signs in through `az` too, so a script's bare `az`
 //!   works; `env` adds its credential for the tools that read it directly.
 
