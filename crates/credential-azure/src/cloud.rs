@@ -38,6 +38,15 @@ impl Cloud {
         }
     }
 
+    /// Its Resource Manager, from "Azure Resource Manager" in
+    /// <https://learn.microsoft.com/en-us/azure/azure-government/compare-azure-government-global-azure>.
+    pub(crate) const fn resource_manager(self) -> &'static str {
+        match self {
+            Self::Public => "https://management.azure.com",
+            Self::UsGovernment => "https://management.usgovcloudapi.net",
+        }
+    }
+
     /// The cloud `az` calls `name`, if a block can name it.
     pub(crate) fn of_az_name(name: &[u8]) -> Option<Self> {
         Self::ALL

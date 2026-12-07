@@ -517,6 +517,7 @@ impl Az for FakeAz {
     fn tenants(
         &self,
         dir: &AzDir,
+        _cloud: Option<Cloud>,
     ) -> impl Future<Output = Result<Vec<Tenant>, PluginError>> + Send {
         future::ready(signed_in(dir).and_then(|()| {
             let world = self.world();

@@ -17,6 +17,7 @@ use base64::engine::general_purpose::STANDARD;
 use runbooks_credential_azure::az::{
     Az, AzCli, AzDir, DeviceCode, Interactive, Listing, MAX_FEDERATED_TOKEN_BYTES, Refusal,
 };
+use runbooks_credential_azure::cloud::Cloud;
 use runbooks_credential_azure::id_token::{IdTokens, TokenRequest};
 use runbooks_credential_azure::ids::{ClientId, ObjectId, SubscriptionId, TenantId, TenantRef};
 use runbooks_credential_azure::process_tree::Killer;
@@ -119,7 +120,7 @@ async fn without_az_every_call_is_tool_missing() -> TestResult {
                 .err()
                 .map(PluginError::from),
             az.accounts(&dir, Listing::Saved).await.err(),
-            az.tenants(&dir).await.err(),
+            az.tenants(&dir, None).await.err(),
             az.set_subscription(&dir, &subscription).await.err(),
             az.role_names(&dir, "/", &object_id, None).await.err(),
         ];
@@ -186,7 +187,7 @@ async fn each_call_runs_az_quietly_in_the_sign_ins_config_dir() -> TestResult {
         Some(EXPIRES_ON - 5 * 60),
         "az serves a token until 5 minutes before its expires_on"
     );
-    let tenants = bounded(Box::pin(az.tenants(&dir))).await??;
+    let tenants = bounded(Box::pin(az.tenants(&dir, None))).await??;
     assert_eq!(
         tenants
             .first()
@@ -319,7 +320,7 @@ async fn a_tenant_name_is_cleaned_cut_and_else_its_default_domain() -> TestResul
         IdTokens::new(None, None),
         None,
     );
-    let tenants = bounded(Box::pin(az.tenants(&az_dir(config.path(), None)))).await??;
+    let tenants = bounded(Box::pin(az.tenants(&az_dir(config.path(), None), None))).await??;
     let names: Vec<_> = tenants
         .iter()
         .map(|t| t.name().map(ToString::to_string))
@@ -329,6 +330,48 @@ async fn a_tenant_name_is_cleaned_cut_and_else_its_default_domain() -> TestResul
         [
             Some(format!("[31mFabrikam{}…", "x".repeat(243))),
             Some("woodgrove.onmicrosoft.com".to_owned()),
+        ]
+    );
+    Ok(())
+}
+
+/// az reads each later page of Azure's tenant list at its link on the
+/// cloud's Resource Manager. Here a page links to itself, which ends the
+/// list.
+#[tokio::test]
+async fn az_reads_the_tenant_lists_next_page_at_its_link() -> TestResult {
+    let scripted = ScriptedAz::new()?;
+    let next = "https://management.azure.com/tenants/page2?api-version=2022-12-01";
+    scripted.respond(
+        "rest.out",
+        &json!({"value": [{"tenantId": CONTOSO}], "nextLink": next}).to_string(),
+    )?;
+    let config = tempfile::tempdir()?;
+    let dir = az_dir(config.path(), None);
+    let az = AzCli::new(
+        Some(scripted.program()),
+        scripted.env(),
+        scripted_az::killer(),
+        IdTokens::new(None, None),
+        None,
+    );
+    let tenants = bounded(Box::pin(az.tenants(&dir, Some(Cloud::Public)))).await??;
+    assert_eq!(tenants.len(), 2);
+    // In US Government, a link to Azure's global cloud isn't followed.
+    let tenants = bounded(Box::pin(az.tenants(&dir, Some(Cloud::UsGovernment)))).await??;
+    assert_eq!(tenants.len(), 1);
+    let urls: Vec<String> = scripted
+        .calls()?
+        .into_iter()
+        .map(|call| call.args)
+        .collect();
+    let rest = |url: &str| format!("rest --method get --url {url} -o json --only-show-errors");
+    assert_eq!(
+        urls,
+        [
+            rest("/tenants?api-version=2022-12-01"),
+            rest(next),
+            rest("/tenants?api-version=2022-12-01")
         ]
     );
     Ok(())
@@ -943,9 +986,9 @@ async fn az_trusts_the_os_roots_then_the_ca_bundle() -> TestResult {
 
     let answers: [_; 3] = bounded(async {
         tokio::join!(
-            Box::pin(az.tenants(&dir)),
-            Box::pin(az.tenants(&dir)),
-            Box::pin(az.tenants(&dir))
+            Box::pin(az.tenants(&dir, None)),
+            Box::pin(az.tenants(&dir, None)),
+            Box::pin(az.tenants(&dir, None))
         )
     })
     .await?

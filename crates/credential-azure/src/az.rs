@@ -24,6 +24,7 @@ use crate::claims::{Principal, principal_of_token};
 use crate::cloud::Cloud;
 use crate::id_token::IdTokens;
 use crate::ids::{ObjectId, SubscriptionId, TenantId, TenantRef};
+use crate::log;
 use crate::process_tree::{Killer, ProcessTree, STOP_GRACE};
 use crate::service_principal::{Credential, FederatedToken, Secret, ServicePrincipal};
 use crate::shown::shown_path;
@@ -72,6 +73,10 @@ const TENANTS_COMMAND: &str = "az rest /tenants";
 
 /// A guard against a tenant list that never ends.
 const MAX_TENANT_PAGES: usize = 100;
+
+/// The most tenants kept from Azure's tenant list: `targets` answers them
+/// all in one line, and choosing compares each with every other.
+const MAX_TENANTS: usize = 1000;
 
 /// `az`'s CA bundle in a sign-in's config directory.
 const CA_BUNDLE: &str = "ca-bundle.pem";
@@ -347,9 +352,14 @@ pub trait Az: Clone + Send + Sync + 'static {
         listing: Listing,
     ) -> impl Future<Output = Result<Accounts, PluginError>> + Send;
 
-    /// Every tenant the login can see, including those it is a guest in.
-    fn tenants(&self, dir: &AzDir)
-    -> impl Future<Output = Result<Vec<Tenant>, PluginError>> + Send;
+    /// The tenants the login can see, including those it is a guest in,
+    /// from Azure's tenant list in `cloud`: all of them, or as many as the
+    /// plugin reads.
+    fn tenants(
+        &self,
+        dir: &AzDir,
+        cloud: Option<Cloud>,
+    ) -> impl Future<Output = Result<Vec<Tenant>, PluginError>> + Send;
 
     /// Makes `subscription` the default for a bare `az` in `dir`.
     fn set_subscription(
@@ -578,40 +588,84 @@ impl RawTenant {
     }
 }
 
-/// Every tenant on Azure's tenant list, each page read from its URL by
-/// `read`: the first, then each page's `nextLink`, for at most `max_pages`
-/// pages.
+/// What a read of Azure's tenant list found.
+struct Listed {
+    tenants: Vec<Tenant>,
+    /// Why the read stopped before the list's end, if it did.
+    incomplete: Option<String>,
+}
+
+/// Azure's tenant list, each page read from its URL by `read`: the first,
+/// then each page's `nextLink`. It stops early, keeping what it read, at a
+/// later page that fails, at a link [`next_page`] refuses, or past
+/// [`MAX_TENANTS`] tenants.
 ///
 /// # Errors
 ///
-/// `read`'s, and `internal` for a `nextLink` that is not an https URL or a
-/// list longer than `max_pages` pages.
-async fn tenant_pages<F, Fut>(max_pages: usize, mut read: F) -> Result<Vec<Tenant>, PluginError>
+/// `read`'s, for the first page.
+async fn tenant_pages<F, Fut>(
+    resource_manager: Option<&str>,
+    mut read: F,
+) -> Result<Listed, PluginError>
 where
     F: FnMut(String) -> Fut,
     Fut: Future<Output = Result<TenantPage, PluginError>>,
 {
+    let mut asked = vec![TENANTS_URL.to_owned()];
+    let mut page = read(TENANTS_URL.to_owned()).await?;
     let mut tenants = Vec::new();
-    let mut url = TENANTS_URL.to_owned();
-    for _page in 0..max_pages {
-        let page = read(url).await?;
+    let incomplete = loop {
         tenants.extend(page.value.into_iter().filter_map(RawTenant::tenant));
-        url = match page.next_link {
-            None => return Ok(tenants),
-            // Only https, which also keeps a link from reading as an az option.
-            Some(next) if next.starts_with("https://") => next,
-            Some(_) => {
-                return Err(PluginError::new(
-                    ErrorKind::Internal,
-                    format!("{TENANTS_COMMAND} answered a next page that is not an https URL"),
-                ));
-            }
+        if tenants.len() > MAX_TENANTS {
+            tenants.truncate(MAX_TENANTS);
+            break Some(format!("it holds more than {MAX_TENANTS} tenants"));
+        }
+        let next = match next_page(page.next_link, resource_manager, &asked) {
+            Ok(Some(next)) => next,
+            Ok(None) => break None,
+            Err(refused) => break Some(refused),
         };
+        asked.push(next.clone());
+        page = match read(next).await {
+            Ok(page) => page,
+            Err(error) => break Some(error.to_string()),
+        };
+    };
+    Ok(Listed {
+        tenants,
+        incomplete,
+    })
+}
+
+/// The page `link` names, `None` at the list's end, or why it isn't read:
+/// [`MAX_TENANT_PAGES`] pages were `asked` for already, it isn't a page on
+/// `resource_manager`, or it is one of them.
+fn next_page(
+    link: Option<String>,
+    resource_manager: Option<&str>,
+    asked: &[String],
+) -> Result<Option<String>, String> {
+    let Some(link) = link.filter(|link| !link.is_empty()) else {
+        return Ok(None);
+    };
+    if asked.len() >= MAX_TENANT_PAGES {
+        return Err(format!("it has more than {MAX_TENANT_PAGES} pages"));
     }
-    Err(PluginError::new(
-        ErrorKind::Internal,
-        format!("{TENANTS_COMMAND} kept paging past {max_pages} pages"),
-    ))
+    let Some(resource_manager) = resource_manager else {
+        return Err("az's cloud is not one whose Resource Manager the plugin knows".to_owned());
+    };
+    // Its scheme, host and port exactly, with nothing az could read another way.
+    let on_resource_manager = link
+        .strip_prefix(resource_manager)
+        .is_some_and(|path| path.starts_with('/'))
+        && link.bytes().all(|byte| byte.is_ascii_graphic());
+    if !on_resource_manager {
+        return Err(format!("a next page is not on {resource_manager}"));
+    }
+    if asked.contains(&link) {
+        return Err("a next page links back to one already read".to_owned());
+    }
+    Ok(Some(link))
 }
 
 impl Az for AzCli {
@@ -779,8 +833,8 @@ impl Az for AzCli {
         Ok(accounts_of(raw))
     }
 
-    async fn tenants(&self, dir: &AzDir) -> Result<Vec<Tenant>, PluginError> {
-        tenant_pages(MAX_TENANT_PAGES, |url| async move {
+    async fn tenants(&self, dir: &AzDir, cloud: Option<Cloud>) -> Result<Vec<Tenant>, PluginError> {
+        let listed = tenant_pages(cloud.map(Cloud::resource_manager), |url| async move {
             self.run_json(
                 dir,
                 TENANTS_COMMAND,
@@ -788,7 +842,13 @@ impl Az for AzCli {
             )
             .await
         })
-        .await
+        .await?;
+        if let Some(why) = listed.incomplete {
+            log(format_args!(
+                "using the start of Azure's tenant list: {why}"
+            ));
+        }
+        Ok(listed.tenants)
     }
 
     async fn set_subscription(
@@ -1200,8 +1260,8 @@ mod tests {
     #[cfg(unix)]
     use super::read_federated_token;
     use super::{
-        DeviceCode, RawAccount, Refusal, TENANTS_URL, Tail, TenantId, accounts_of, failure,
-        parse_device_code, read_capped, read_stderr, tenant_pages,
+        Cloud, DeviceCode, MAX_TENANT_PAGES, MAX_TENANTS, RawAccount, Refusal, TENANTS_URL, Tail,
+        TenantId, accounts_of, failure, parse_device_code, read_capped, read_stderr, tenant_pages,
     };
 
     #[test]
@@ -1562,65 +1622,197 @@ mod tests {
         Ok(())
     }
 
-    /// The tenants on Azure's tenant list, its pages read from `pages` by
-    /// URL, for at most `max_pages` pages.
+    const ARM: &str = "https://management.azure.com";
+
+    /// The URL of a later page of Azure's tenant list.
+    fn page_url(n: usize) -> String {
+        format!("{ARM}/tenants?api-version=2022-12-01&%24skiptoken={n}")
+    }
+
+    fn tenant_n(n: usize) -> String {
+        format!("{n:08x}-0000-4000-8000-000000000000")
+    }
+
+    fn page(tenants: &[&str], next: Option<&str>) -> Value {
+        let value: Vec<Value> = tenants.iter().map(|id| json!({"tenantId": id})).collect();
+        json!({"value": value, "nextLink": next})
+    }
+
+    /// A tenant list of `pages` pages, each linking to the next.
+    fn chain(pages: usize) -> Vec<(String, Value)> {
+        let url = |n: usize| {
+            if n == 0 {
+                TENANTS_URL.to_owned()
+            } else {
+                page_url(n)
+            }
+        };
+        (0..pages)
+            .map(|n| {
+                let next = (n + 1 < pages).then(|| page_url(n + 1));
+                (url(n), page(&[&tenant_n(n)], next.as_deref()))
+            })
+            .collect()
+    }
+
+    /// What [`tenant_pages`] read.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Read {
+        tenants: Vec<String>,
+        asked: Vec<String>,
+        complete: bool,
+    }
+
+    /// What [`tenant_pages`] reads from `pages`, by URL, on
+    /// `resource_manager`. A page not in `pages` fails.
     async fn read_pages(
-        pages: &[(&str, Value)],
-        max_pages: usize,
-    ) -> Result<Vec<String>, PluginError> {
+        pages: &[(String, Value)],
+        resource_manager: Option<&str>,
+    ) -> Result<Read, PluginError> {
+        let mut asked = Vec::new();
         let read = |url: String| {
             let page = pages
                 .iter()
                 .find(|(at, _)| *at == url)
-                .map(|(_, page)| page.clone())
-                .ok_or_else(|| PluginError::new(ErrorKind::Internal, format!("no page {url}")))
-                .and_then(|page| {
-                    serde_json::from_value(page)
+                .map(|(_, page)| page);
+            asked.push(url);
+            future::ready(page.map_or_else(
+                || Err(PluginError::new(ErrorKind::Network, "no such page")),
+                |page| {
+                    serde_json::from_value(page.clone())
                         .map_err(|error| PluginError::new(ErrorKind::Internal, error.to_string()))
-                });
-            future::ready(page)
+                },
+            ))
         };
-        let tenants = tenant_pages(max_pages, read).await?;
-        Ok(tenants.iter().map(|tenant| tenant.id.to_string()).collect())
+        let listed = tenant_pages(resource_manager, read).await?;
+        Ok(Read {
+            tenants: listed.tenants.iter().map(|t| t.id.to_string()).collect(),
+            asked,
+            complete: listed.incomplete.is_none(),
+        })
     }
 
     /// "Tenants - List" pages its answer: each page's `value`, then the page
-    /// at its `nextLink`, an https URL. One page past the cap is an error,
-    /// not the pages read so far.
+    /// at its `nextLink`. A missing, null or empty `nextLink` ends it.
     #[tokio::test]
-    async fn the_tenant_list_follows_each_next_link_up_to_a_cap() -> Result<(), Box<dyn Error>> {
-        const CONTOSO: &str = "11111111-1111-4111-8111-111111111111";
-        const FABRIKAM: &str = "22222222-2222-4222-8222-222222222222";
-        let next = "https://management.azure.com/tenants?api-version=2022-12-01&%24skiptoken=2";
-        let two = [
-            (
-                TENANTS_URL,
-                json!({"nextLink": next, "value": [{"tenantId": CONTOSO, "displayName": "Contoso"}]}),
-            ),
-            (next, json!({"value": [{"tenantId": FABRIKAM}]})),
-        ];
-        assert_eq!(read_pages(&two, 2).await?, [CONTOSO, FABRIKAM]);
-        let past = read_pages(&two, 1)
-            .await
-            .err()
-            .ok_or("a second page was read past a cap of one")?;
-        assert_eq!(past.kind(), ErrorKind::Internal);
+    async fn the_tenant_list_follows_each_next_link_to_its_end() -> Result<(), PluginError> {
+        let (one, two) = (tenant_n(1), tenant_n(2));
+        for end in [json!(null), json!("")] {
+            let pages = [
+                (TENANTS_URL.to_owned(), page(&[&one], Some(&page_url(2)))),
+                (
+                    page_url(2),
+                    json!({"value": [{"tenantId": two}], "nextLink": end}),
+                ),
+            ];
+            let read = Read {
+                tenants: vec![one.clone(), two.clone()],
+                asked: vec![TENANTS_URL.to_owned(), page_url(2)],
+                complete: true,
+            };
+            assert_eq!(read_pages(&pages, Some(ARM)).await?, read, "{end}");
+        }
+        Ok(())
+    }
 
-        let plain = [
-            (
-                TENANTS_URL,
-                json!({"nextLink": "http://nextlink", "value": []}),
-            ),
-            (
-                "http://nextlink",
-                json!({"value": [{"tenantId": FABRIKAM}]}),
-            ),
+    /// `az rest` attaches a token for whichever of the cloud's endpoints a
+    /// URL starts with, and fills `{subscriptionId}` in any URL, so the list
+    /// follows only a link to a page on the cloud's Resource Manager.
+    #[tokio::test]
+    async fn a_next_link_off_resource_manager_is_never_asked_for() -> Result<(), PluginError> {
+        let on_arm = page_url(2);
+        let government = Some(Cloud::UsGovernment.resource_manager());
+        let cases = [
+            "https://evil.example/tenants",
+            "https://management.azure.com:8443/tenants",
+            "https://management.azure.com.evil.example/tenants",
+            "https://management.azure.com@evil.example/tenants",
+            "https://management.azure.com./tenants",
+            "https://MANAGEMENT.azure.com/tenants",
+            "https://xn--mnagement-2fd.azure.com/tenants",
+            "https://management.azure.com/tenants\n?x=1",
+            "https://management.azure.com/ten ants",
+            "http://management.azure.com/tenants",
+            "/tenants?api-version=2022-12-01&%24skiptoken=2",
+            "//management.azure.com/tenants",
+            "file:///tenants",
+            "ftp://management.azure.com/tenants",
+            "data:application/json,{}",
+        ]
+        .map(|link| (link, Some(ARM)));
+        let one = tenant_n(1);
+        for (link, resource_manager) in cases
+            .into_iter()
+            .chain([(on_arm.as_str(), None), (on_arm.as_str(), government)])
+        {
+            let pages = [
+                (TENANTS_URL.to_owned(), page(&[&one], Some(link))),
+                (link.to_owned(), page(&[&tenant_n(2)], None)),
+            ];
+            let read = Read {
+                tenants: vec![one.clone()],
+                asked: vec![TENANTS_URL.to_owned()],
+                complete: false,
+            };
+            assert_eq!(
+                read_pages(&pages, resource_manager).await?,
+                read,
+                "{link:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A later page that fails, or a link back to a page already read,
+    /// stops the list, keeping the tenants read before it.
+    #[tokio::test]
+    async fn the_tenant_list_keeps_what_it_read_when_it_stops_early() -> Result<(), PluginError> {
+        let (one, two, three) = (tenant_n(1), tenant_n(2), tenant_n(3));
+        let failing = [(TENANTS_URL.to_owned(), page(&[&one], Some(&page_url(2))))];
+        let read = Read {
+            tenants: vec![one.clone()],
+            asked: vec![TENANTS_URL.to_owned(), page_url(2)],
+            complete: false,
+        };
+        assert_eq!(read_pages(&failing, Some(ARM)).await?, read);
+
+        let looping = [
+            (TENANTS_URL.to_owned(), page(&[&one], Some(&page_url(2)))),
+            (page_url(2), page(&[&two], Some(&page_url(3)))),
+            (page_url(3), page(&[&three], Some(&page_url(2)))),
         ];
-        let refused = read_pages(&plain, 2)
-            .await
-            .err()
-            .ok_or("an http link was followed")?;
-        assert_eq!(refused.kind(), ErrorKind::Internal);
+        let read = Read {
+            tenants: vec![one, two, three],
+            asked: vec![TENANTS_URL.to_owned(), page_url(2), page_url(3)],
+            complete: false,
+        };
+        assert_eq!(read_pages(&looping, Some(ARM)).await?, read);
+        Ok(())
+    }
+
+    /// The list reads at most [`MAX_TENANT_PAGES`] pages and keeps at most
+    /// [`MAX_TENANTS`] tenants.
+    #[tokio::test]
+    async fn the_tenant_list_stops_at_its_page_and_tenant_caps() -> Result<(), PluginError> {
+        for pages in [MAX_TENANT_PAGES, MAX_TENANT_PAGES + 1] {
+            let read = read_pages(&chain(pages), Some(ARM)).await?;
+            assert_eq!(
+                (read.asked.len(), read.complete),
+                (MAX_TENANT_PAGES, pages == MAX_TENANT_PAGES),
+                "{pages} pages"
+            );
+        }
+        for count in [MAX_TENANTS, MAX_TENANTS + 1] {
+            let ids: Vec<String> = (0..count).map(tenant_n).collect();
+            let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+            let pages = [(TENANTS_URL.to_owned(), page(&ids, None))];
+            let read = read_pages(&pages, Some(ARM)).await?;
+            assert_eq!(
+                (read.tenants.len(), read.complete),
+                (MAX_TENANTS, count == MAX_TENANTS),
+                "{count} tenants"
+            );
+        }
         Ok(())
     }
 

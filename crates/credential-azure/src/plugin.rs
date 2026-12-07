@@ -519,7 +519,7 @@ async fn establish<A: Az>(
     let cloud = az.cloud(&dir).await?;
     // Azure's tenant list adds only names and tenants with no subscription:
     // the sign-in works without it, as it does today, and logs why.
-    let listed = az.tenants(&dir).await.unwrap_or_else(|error| {
+    let listed = az.tenants(&dir, cloud).await.unwrap_or_else(|error| {
         log(format_args!(
             "signing in without Azure's tenant list: {error}"
         ));
@@ -1235,12 +1235,15 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
         }
         signed_in?;
         let accounts = az.accounts(&session.dir, Listing::Saved).await?;
-        let listed = az.tenants(&session.dir).await.unwrap_or_else(|error| {
-            log(format_args!(
-                "keeping the tenant list from before signInTo: {error}"
-            ));
-            session.tenants.clone()
-        });
+        let listed = az
+            .tenants(&session.dir, session.cloud)
+            .await
+            .unwrap_or_else(|error| {
+                log(format_args!(
+                    "keeping the tenant list from before signInTo: {error}"
+                ));
+                session.tenants.clone()
+            });
         session.tenants = choose::visible_tenants(listed, &accounts, &session.home.tenant_id);
         session.subscriptions = accounts.subscriptions;
         session.defaults = accounts.defaults;
