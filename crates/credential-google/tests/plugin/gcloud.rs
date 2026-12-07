@@ -204,7 +204,7 @@ async fn a_missing_active_configuration_and_an_unreadable_project_both_warn() ->
     let root = gcloud_root(dir.path(), Some(&adc))?;
     std::fs::write(std::path::Path::new(&root).join("active_config"), "gone\n")?;
     let google = google();
-    google.deny("locked-9999");
+    google.deny("locked-9999", USER_ACCESS_TOKEN);
     let mut app = App::start(&[("CLOUDSDK_CONFIG", root.as_str())], &google)?;
     app.configure(&dir.path().join("state")).await?;
     let signed_in = app.call("signIn", sign_in("gcloud", &json!({}))).await?;

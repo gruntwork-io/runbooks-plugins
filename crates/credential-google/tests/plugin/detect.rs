@@ -2,9 +2,9 @@ use runbooks_credential_google::{OAuthError, TokenRequest};
 use serde_json::{Value, json};
 
 use crate::support::{
-    App, BARE_TOKEN, CLOUD_PLATFORM, SA_EMAIL, TestResult, USER_ACCESS_TOKEN, USER_ADC,
-    USER_CLIENT_SECRET, USER_EMAIL, USER_REFRESH_TOKEN, at, detect, env_value, google, rsa_key,
-    sa_key,
+    App, BARE_TOKEN, CLOUD_PLATFORM, SA_ACCESS_TOKEN, SA_EMAIL, TestResult, USER_ACCESS_TOKEN,
+    USER_ADC, USER_CLIENT_SECRET, USER_EMAIL, USER_REFRESH_TOKEN, at, detect, env_value, google,
+    rsa_key, sa_key,
 };
 
 #[tokio::test]
@@ -381,7 +381,7 @@ async fn each_failure_names_the_variable_it_came_from() -> TestResult {
 async fn a_project_the_identity_cannot_read_is_used_with_a_warning() -> TestResult {
     let warnings = |identity: &Value| at(identity, "/warnings").as_array().cloned();
     let google = google();
-    google.deny("locked-9999");
+    google.deny("locked-9999", USER_ACCESS_TOKEN);
     for (project, warned) in [("locked-9999", true), ("unknown-0002", false)] {
         let dir = tempfile::tempdir()?;
         let env = [
@@ -424,7 +424,7 @@ async fn a_project_the_identity_cannot_read_is_used_with_a_warning() -> TestResu
 async fn the_pinned_project_wins_and_one_the_identity_cannot_read_does_not_match() -> TestResult {
     let dir = tempfile::tempdir()?;
     let google = google();
-    google.deny("locked-9999");
+    google.deny("locked-9999", USER_ACCESS_TOKEN);
     let env = [
         ("GOOGLE_CREDENTIALS", USER_ADC),
         ("GOOGLE_CLOUD_PROJECT", "quota-5678"),
@@ -450,5 +450,55 @@ async fn the_pinned_project_wins_and_one_the_identity_cannot_read_does_not_match
 
     let bad_level = json!({"sources": [], "pins": {"account": "1"}, "requirements": []});
     app.error("detect", bad_level, "invalidParams").await?;
+    Ok(())
+}
+
+/// A credential the pin rules out is passed over for the next. With none
+/// found, one short of a requirement is the answer over it, in either order.
+#[tokio::test]
+async fn a_credential_the_pin_rules_out_is_passed_over_and_an_unmet_requirement_outranks_it()
+-> TestResult {
+    let dir = tempfile::tempdir()?;
+    let google = google();
+    google.deny("locked-9999", SA_ACCESS_TOKEN);
+    let key = sa_key(&rsa_key()?);
+    let env = [
+        ("GOOGLE_CREDENTIALS", USER_ADC),
+        ("CI_GOOGLE_CREDENTIALS", key.as_str()),
+    ];
+    let mut app = App::start(&env, &google)?;
+    app.configure(dir.path()).await?;
+    let user = json!({"kind": "env"});
+    let account = json!({"kind": "env", "prefix": "CI_"});
+    let params = |sources: Value, scopes: &[&str]| {
+        json!({
+            "sources": sources,
+            "pins": {"project": "locked-9999"},
+            "requirements": [{"kind": "scopes", "scopes": scopes}],
+        })
+    };
+
+    for sources in [json!([account, user]), json!([user, account])] {
+        let found = app
+            .ok("detect", "detectResult", params(sources, &[CLOUD_PLATFORM]))
+            .await?;
+        assert_eq!(at(&found, "/identity/principal"), USER_EMAIL);
+    }
+    app.error(
+        "detect",
+        params(json!([account]), &[CLOUD_PLATFORM]),
+        "pinMismatch",
+    )
+    .await?;
+
+    let admin = "https://www.googleapis.com/auth/admin.directory.user";
+    for sources in [json!([account, user]), json!([user, account])] {
+        app.error(
+            "detect",
+            params(sources, &[CLOUD_PLATFORM, admin]),
+            "requirementNotMet",
+        )
+        .await?;
+    }
     Ok(())
 }
