@@ -21,7 +21,8 @@ keyUsage = critical,keyCertSign
 subjectKeyIdentifier = hash
 ";
 
-/// A server certificate for localhost and 127.0.0.1.
+/// A server certificate for localhost and 127.0.0.1, and for the STS and IAM
+/// hosts a tunnelling proxy stands in for.
 const LOCALHOST_CONFIG: &str = "\
 [req]
 prompt = no
@@ -32,7 +33,7 @@ CN = localhost
 basicConstraints = critical,CA:FALSE
 keyUsage = critical,digitalSignature
 extendedKeyUsage = serverAuth
-subjectAltName = DNS:localhost,IP:127.0.0.1
+subjectAltName = DNS:localhost,IP:127.0.0.1,DNS:sts.eu-west-1.amazonaws.com,DNS:iam.amazonaws.com
 ";
 
 /// An EC P-256 key, its curve named: rustls takes only a named curve, and
@@ -46,8 +47,8 @@ const P256: [&str; 6] = [
     "ec_param_enc:named_curve",
 ];
 
-/// Writes to `dir` a new test CA, `ca.pem`, and a certificate it signs for
-/// localhost and 127.0.0.1, `localhost.pem`, with its key,
+/// Writes to `dir` a new test CA, `ca.pem`, and the server certificate it
+/// signs, `localhost.pem`, with its key,
 /// `localhost-key.pem`. All are EC P-256 and valid for two days.
 ///
 /// A missing `openssl` fails the test.

@@ -1522,8 +1522,8 @@ mod tests {
         Ok(())
     }
 
-    /// A test CA no platform trusts, and the certificate it signs for
-    /// localhost and 127.0.0.1 with its key, in PEM.
+    /// A test CA no platform trusts, and the server certificate it signs
+    /// with its key, in PEM.
     struct Certificates {
         ca: Vec<u8>,
         localhost: Vec<u8>,
@@ -1650,7 +1650,9 @@ mod tests {
 
     /// STS, SSO OIDC, SSO and Account calls tunnel through the proxy to
     /// AWS's own endpoint, with the proxy's credentials and never the keys
-    /// or a token. A refusal is a network error.
+    /// or a token. A refusal is a network error. That the instance's and
+    /// container's endpoints skip the proxy is the binary's test
+    /// `a_role_takes_its_keys_from_the_instance_or_container_endpoint_past_the_proxy`.
     #[tokio::test]
     async fn sts_sso_and_account_tunnel_through_the_proxy_which_never_sees_a_key() -> TestResult {
         let (proxy, heads) = refusing_proxy()?;
@@ -1716,6 +1718,97 @@ mod tests {
             );
             assert!(!head.contains(account.as_str()), "{head}");
         }
+        Ok(())
+    }
+
+    /// A proxy on a loopback port that tunnels each CONNECT to a server
+    /// answering with `answer` under `tls`. Keeps each tunnel's request
+    /// line, then the request that came through it.
+    fn tunnelling_proxy(
+        answer: Answer,
+        tls: Arc<ServerConfig>,
+    ) -> io::Result<(String, Arc<Mutex<Vec<String>>>)> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let _tunnelled: io::Result<()> =
+                    stream.and_then(|stream| tunnel(&stream, &tls, answer, &log));
+            }
+        });
+        Ok((format!("http://{address}"), seen))
+    }
+
+    fn tunnel(
+        stream: &TcpStream,
+        tls: &Arc<ServerConfig>,
+        answer: Answer,
+        seen: &Mutex<Vec<String>>,
+    ) -> io::Result<()> {
+        let mut reader = BufReader::new(stream);
+        let mut connect = String::new();
+        reader.read_line(&mut connect)?;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line)?;
+            if line.trim_end().is_empty() {
+                break;
+            }
+        }
+        seen.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(connect.trim_end().to_owned());
+        let mut stream = reader.into_inner();
+        stream.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")?;
+        let connection = ServerConnection::new(Arc::clone(tls)).map_err(io::Error::other)?;
+        let mut tls = StreamOwned::new(connection, stream);
+        reply(&mut tls, answer, seen)?;
+        tls.conn.send_close_notify();
+        tls.flush()
+    }
+
+    fn sts_and_iam(_target: &str, body: &str) -> String {
+        if body.contains("Action=ListAccountAliases") {
+            xml(
+                200,
+                "<ListAccountAliasesResponse><ListAccountAliasesResult><IsTruncated>false</IsTruncated>\
+                 <AccountAliases><member>production</member></AccountAliases>\
+                 </ListAccountAliasesResult></ListAccountAliasesResponse>",
+            )
+        } else {
+            xml(
+                200,
+                "<GetCallerIdentityResponse><GetCallerIdentityResult>\
+                 <Arn>arn:aws:iam::123456789012:user/deploy</Arn><UserId>AIDATEST</UserId>\
+                 <Account>123456789012</Account></GetCallerIdentityResult></GetCallerIdentityResponse>",
+            )
+        }
+    }
+
+    /// IAM's call for the account's alias tunnels through the proxy too,
+    /// after STS's.
+    #[tokio::test]
+    async fn iam_tunnels_through_the_proxy_after_sts() -> TestResult {
+        let (proxy, seen) = tunnelling_proxy(sts_and_iam, tls_server()?)?;
+        let aws = SdkAws::new(&Network {
+            ca_bundle: Some(certificates()?.ca.clone()),
+            proxy: Some(proxy),
+        })?;
+        let caller = aws
+            .caller_identity(&signing_keys(), &Region::parse("eu-west-1")?)
+            .await?;
+        assert_eq!(caller.alias.as_deref(), Some("production"));
+        assert_eq!(
+            *seen.lock().unwrap_or_else(PoisonError::into_inner),
+            [
+                "CONNECT sts.eu-west-1.amazonaws.com:443 HTTP/1.1",
+                "/ with AKIATEST for sts in eu-west-1",
+                "CONNECT iam.amazonaws.com:443 HTTP/1.1",
+                "/ with AKIATEST for iam in us-east-1",
+            ]
+        );
         Ok(())
     }
 
