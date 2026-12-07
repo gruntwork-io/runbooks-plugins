@@ -3,7 +3,7 @@
 //! - **Settings**: `defaultRegion`, the run's region when the credential
 //!   and the sign-in's Default Region field name none (us-east-1 when
 //!   unset). Any other setting is refused.
-//! - **Network**: every AWS call trusts `caBundleFile`'s certificates
+//! - **Network**: calls to AWS services trust `caBundleFile`'s certificates
 //!   beside the platform's roots. Calls go through `proxy`, except a role
 //!   profile's calls for its source keys to the instance metadata service
 //!   or the container endpoint, which go direct. Without a `proxy`, calls
