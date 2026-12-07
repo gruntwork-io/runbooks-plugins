@@ -225,7 +225,7 @@ impl<C: Connect> AzurePlugin<C> {
         } else {
             keep_or_remove(&configured.state, &dir, session).await
         };
-        unusable_is_none(session, &[ErrorKind::NotSignedIn, ErrorKind::Expired])
+        signed_out_is_none(session)
     }
 
     /// The `cli` source: a copy of the person's own `az` login, if they have
@@ -270,7 +270,7 @@ impl<C: Connect> AzurePlugin<C> {
         };
         for found in service_principal::from_vars(prefix.unwrap_or_default(), get) {
             let session = self.detect_service_principal(configured, found, constraints);
-            if let Some(session) = refusals.keep(session.await) {
+            if let Some(session) = refusals.keep(session.await.map(Some)) {
                 return Some(session);
             }
         }
@@ -278,14 +278,14 @@ impl<C: Connect> AzurePlugin<C> {
     }
 
     /// A service principal from the environment or an earlier block, signed
-    /// in to a new directory, if the pins allow it. Its subscription is the
-    /// block's unless the block pins one. An error names its variables.
+    /// in to a new directory. Its subscription is the block's unless the
+    /// block pins one. An error names its variables.
     async fn detect_service_principal(
         &self,
         configured: &Configured<C::Az>,
         found: Found,
         constraints: &Constraints,
-    ) -> Result<Option<Session>, PluginError> {
+    ) -> Result<Session, PluginError> {
         let session = async {
             if let (Some(TenantRef::Id(pin)), TenantRef::Id(tenant)) =
                 (&constraints.tenant, &found.principal.tenant)
@@ -305,7 +305,6 @@ impl<C: Connect> AzurePlugin<C> {
         };
         session
             .await
-            .map(Some)
             .map_err(|error| error.context(&found.variables))
     }
 
@@ -326,7 +325,7 @@ impl<C: Connect> AzurePlugin<C> {
         let holds_principal = !principals.is_empty();
         for found in principals {
             let session = self.detect_service_principal(configured, found, constraints);
-            if let Some(session) = refusals.keep(session.await) {
+            if let Some(session) = refusals.keep(session.await.map(Some)) {
                 return Some(session);
             }
         }
@@ -451,22 +450,19 @@ impl Refusals {
     }
 }
 
-/// A detected credential of one of `unusable`'s kinds is not found. Any
-/// other error, one the pins rule out too, is the answer.
-fn unusable_is_none(
+/// A detected login that is signed out or expired is not found. Any other
+/// error is the answer.
+fn signed_out_is_none(
     session: Result<Session, PluginError>,
-    unusable: &[ErrorKind],
 ) -> Result<Option<Session>, PluginError> {
     match session {
         Ok(session) => Ok(Some(session)),
         Err(error) => match error.kind() {
-            kind if unusable.contains(&kind) => Ok(None),
+            ErrorKind::NotSignedIn | ErrorKind::Expired => Ok(None),
             ErrorKind::ToolMissing
             | ErrorKind::NotConfigured
             | ErrorKind::UnsupportedProtocolVersion
             | ErrorKind::InvalidParams
-            | ErrorKind::NotSignedIn
-            | ErrorKind::Expired
             | ErrorKind::PinMismatch
             | ErrorKind::RequirementNotMet
             | ErrorKind::AccessDenied
