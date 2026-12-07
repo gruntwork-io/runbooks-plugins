@@ -18,6 +18,7 @@ enum Fault {
     None,
     Breaks(Case),
     KeepsRunning,
+    RepeatsFields,
 }
 
 fn keeps(fault: Fault, case: Case) -> bool {
@@ -43,10 +44,15 @@ async fn answer_lines(
     while let Some(line) = lines.next_line().await? {
         let request: Value = serde_json::from_str(&line)?;
         let id = request.get("id").cloned().unwrap_or(Value::Null);
+        let fields = request.pointer("/params/fields");
+        let message = match fields {
+            Some(fields) if fault == Fault::RepeatsFields => fields.to_string(),
+            Some(_) | None => "fake".to_owned(),
+        };
         let response = match answer(fault, &mut configured, &request) {
             Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
             Err(kind) => json!({"jsonrpc": "2.0", "id": id, "error": {
-                "code": -32000, "message": "fake", "data": {"kind": kind},
+                "code": -32000, "message": message, "data": {"kind": kind},
             }}),
         };
         output.write_all(format!("{response}\n").as_bytes()).await?;
@@ -213,6 +219,26 @@ async fn a_plugin_that_outlives_its_input_fails_every_case() -> TestResult {
         .map(|(case, _)| *case)
         .collect();
     assert_eq!(kept, CASES);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_plugin_that_repeats_a_sign_in_field_fails_each_case_that_sends_one() -> TestResult {
+    let Err(failures) = check_fake(Fault::RepeatsFields).await else {
+        return Err("a plugin that repeated a sign-in field passed".into());
+    };
+    let failed: Vec<(Case, bool)> = failures
+        .0
+        .iter()
+        .map(|(case, failure)| (*case, matches!(failure, Failure::RepeatsSecret { .. })))
+        .collect();
+    assert_eq!(
+        failed,
+        [
+            (Case::BeforeConfigure, true),
+            (Case::UnknownSignInMethod, true)
+        ]
+    );
     Ok(())
 }
 

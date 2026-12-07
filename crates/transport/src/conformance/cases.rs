@@ -5,7 +5,7 @@ use std::path::Path;
 use runbooks_plugin_protocol::credential::{ErrorKind, RequirementKind};
 use serde_json::{Value, json};
 
-use super::{Failure, Plugin, text};
+use super::{Failure, Plugin, SECRET, text};
 
 /// One rule. Each case runs in a fresh plugin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,8 +95,8 @@ impl Case {
                 refuses_ca_bundle(plugin, &file).await
             }
             Self::UnknownSignInMethod => {
-                let params =
-                    json!({"method": "noSuchMethod", "fields": {}, "pins": {}, "requirements": []});
+                let fields = json!({"secret": SECRET});
+                let params = json!({"method": "noSuchMethod", "fields": fields, "pins": {}, "requirements": []});
                 refuses_once_configured(plugin, "signIn", params, INVALID).await
             }
             Self::UnknownNamedSource => {
@@ -172,7 +172,7 @@ async fn before_configure(plugin: &mut Plugin) -> Result<(), Failure> {
         ),
         (
             "signIn",
-            json!({"method": "x", "fields": {}, "pins": {}, "requirements": []}),
+            json!({"method": "x", "fields": {"secret": SECRET}, "pins": {}, "requirements": []}),
         ),
         ("targets", json!({"level": "x"})),
         ("select", json!({"targets": {}})),

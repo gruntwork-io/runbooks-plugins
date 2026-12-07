@@ -2,7 +2,9 @@
 //! own binary. Each plugin's `tests/conformance.rs` passes
 //! `env!("CARGO_BIN_EXE_<binary>")` to [`check`].
 //!
-//! A case asserts error kinds and result shapes, never message text.
+//! A case asserts error kinds and result shapes, never message text. Each
+//! `signIn` a case sends is one the plugin refuses, and no answer may carry
+//! the value it sends in a field. Standard error is not read.
 
 mod cases;
 #[cfg(test)]
@@ -33,6 +35,9 @@ const WAIT: Duration = Duration::from_secs(30);
 
 /// The `stateDir` in a case's temporary directory.
 const STATE_DIR: &str = "state";
+
+/// The value of every sign-in field a case sends.
+const SECRET: &str = "conformance-sign-in-field-value";
 
 type Input = Box<dyn AsyncWrite + Send + Unpin>;
 type Output = Box<dyn AsyncRead + Send + Unpin>;
@@ -189,6 +194,12 @@ impl Plugin {
         let Line::Complete(line) = line else {
             return Err(Failure::TooLong { method });
         };
+        if line
+            .windows(SECRET.len())
+            .any(|window| window == SECRET.as_bytes())
+        {
+            return Err(Failure::RepeatsSecret { method });
+        }
         let response =
             serde_json::from_slice(&line).map_err(|error| Failure::NotJson { method, error })?;
         Ok((request, response))
@@ -280,6 +291,8 @@ enum Failure {
     NotEmpty(Value),
     #[error("the plugin kept running {WAIT:?} after its input closed")]
     KeptRunning,
+    #[error("the plugin's answer to {method} repeats a sign-in field's value")]
+    RepeatsSecret { method: &'static str },
 }
 
 /// The cases a plugin failed, with what each got.
