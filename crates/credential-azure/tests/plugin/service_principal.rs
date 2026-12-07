@@ -17,8 +17,8 @@ use time::{Duration, OffsetDateTime};
 
 use crate::fake_az::{CLIENT, CONTOSO, Call, DEV, FABRIKAM, FakeAz, PROD, World, tenant_id};
 use crate::support::{
-    App, TestResult, assert_valid, at, detect_params, env_value, error_kind, host, now,
-    refresh_window, sign_in_dirs, sign_in_params,
+    App, TestResult, assert_valid, at, detect_params, env_value, error_kind, error_message, host,
+    now, refresh_window, sign_in_dirs, sign_in_params,
 };
 
 const SECRET: &str = "typed-Secret~value.42";
@@ -310,6 +310,68 @@ async fn a_certificate_is_used_through_the_blocks_own_copy() -> TestResult {
     Ok(())
 }
 
+/// A key pasted into the wrong field: the error says what the field takes,
+/// and no line shows the key.
+#[tokio::test]
+async fn a_field_that_holds_the_wrong_thing_is_never_shown() -> TestResult {
+    const SENTINEL: &str = "Sentinel7c1f";
+    // Built at run time: GitGuardian flags a key-shaped literal.
+    let armor = |end: &str| format!("-----{end} PRIVATE KEY-----");
+    let pem = format!("{}\nMII{SENTINEL}\n{}", armor("BEGIN"), armor("END"));
+    let root = if cfg!(windows) { r"C:\" } else { "/" };
+    let mut fixture = Fixture::new(World::service_principal()?, &[]).await?;
+    for (field, value, expected) in [
+        (
+            "tenantId",
+            pem.clone(),
+            "fields.tenantId must be a tenant ID",
+        ),
+        (
+            "clientId",
+            pem.clone(),
+            "fields.clientId must be the app's client ID",
+        ),
+        (
+            "clientCertificatePath",
+            pem.clone(),
+            "fields.clientCertificatePath must be an absolute path",
+        ),
+        (
+            "clientCertificatePath",
+            format!("{pem}.pfx"),
+            "fields.clientCertificatePath: The Azure CLI takes a PEM certificate",
+        ),
+        (
+            "clientCertificatePath",
+            format!("{root}MII{SENTINEL}"),
+            "The certificate could not be copied",
+        ),
+    ] {
+        let mut typed = fields(&[("clientId", CLIENT), ("tenantId", CONTOSO)]);
+        let typed_fields = typed.as_object_mut().ok_or("not an object")?;
+        if field != "clientCertificatePath" {
+            typed_fields.insert("clientSecret".to_owned(), json!(SECRET));
+        }
+        typed_fields.insert(field.to_owned(), json!(value));
+        let response = fixture
+            .app
+            .call(
+                "signIn",
+                sign_in_params("service_principal", &typed, &json!({})),
+            )
+            .await?;
+        assert_eq!(error_kind(&response), Some("invalidParams"), "{response}");
+        let message = error_message(&response).unwrap_or_default();
+        assert!(message.contains(expected), "{expected:?} in {message}");
+    }
+    let written = fixture.app.close().await?;
+    assert!(
+        !written.iter().any(|line| line.contains(SENTINEL)),
+        "{written:?}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_federated_token_signs_in_through_az_and_reaches_no_line() -> TestResult {
     let mut fixture = Fixture::new(World::service_principal()?, &[]).await?;
@@ -390,10 +452,8 @@ async fn detect_reads_a_service_principal_from_the_prefixed_environment() -> Tes
 
     // A block that pins another tenant never signs it in.
     let pinned = detect_params(&env_source, &json!({"tenant": FABRIKAM}), &json!([]));
-    assert_eq!(
-        fixture.app.result("detect", pinned).await?,
-        json!({"found": false})
-    );
+    let response = fixture.app.call("detect", pinned).await?;
+    assert_eq!(error_kind(&response), Some("pinMismatch"), "{response}");
     assert_eq!(fixture.logins().len(), 1);
 
     let bad = detect_params(
@@ -403,6 +463,54 @@ async fn detect_reads_a_service_principal_from_the_prefixed_environment() -> Tes
     );
     let response = fixture.app.call("detect", bad).await?;
     assert_eq!(error_kind(&response), Some("invalidParams"), "{response}");
+    Ok(())
+}
+
+/// A source the pins rule out gives way to the next. With none left, the
+/// block learns why.
+#[tokio::test]
+async fn a_principal_the_pins_rule_out_gives_way_to_the_next_source() -> TestResult {
+    let vars = [
+        ("ARM_CLIENT_ID", CLIENT),
+        ("ARM_TENANT_ID", FABRIKAM),
+        ("ARM_CLIENT_SECRET", SECRET),
+        ("CI_AZURE_CLIENT_ID", CLIENT),
+        ("CI_AZURE_TENANT_ID", CONTOSO),
+        ("CI_AZURE_CLIENT_SECRET", SECRET),
+        ("CI_AZURE_SUBSCRIPTION_ID", "Dev"),
+    ];
+    let mut fixture = Fixture::new(World::service_principal()?, &vars).await?;
+    let pins = json!({"tenant": CONTOSO});
+    let both = json!([{"kind": "env"}, {"kind": "env", "prefix": "CI_"}]);
+    let detected = fixture
+        .app
+        .result("detect", detect_params(&both, &pins, &json!([])))
+        .await?;
+    assert_eq!(at(&detected, "/identity/targets/subscription/id"), DEV);
+
+    let first = json!([{"kind": "env"}]);
+    let response = fixture
+        .app
+        .call("detect", detect_params(&first, &pins, &json!([])))
+        .await?;
+    assert_eq!(error_kind(&response), Some("pinMismatch"), "{response}");
+    assert_eq!(
+        error_message(&response),
+        Some(format!("ARM_*: The block pins tenant {CONTOSO}, not {FABRIKAM}.").as_str())
+    );
+
+    let outputs = json!([{"kind": "values", "from": "earlier", "values": {
+        "AZURE_CLIENT_ID": CLIENT,
+        "AZURE_TENANT_ID": FABRIKAM,
+        "AZURE_CLIENT_SECRET": SECRET,
+    }}]);
+    let response = fixture
+        .app
+        .call("detect", detect_params(&outputs, &pins, &json!([])))
+        .await?;
+    assert_eq!(error_kind(&response), Some("pinMismatch"), "{response}");
+    let tenants: Vec<String> = fixture.logins().into_iter().map(|login| login.2).collect();
+    assert_eq!(tenants, [CONTOSO]);
     Ok(())
 }
 
@@ -504,6 +612,55 @@ async fn env_renews_a_federated_token_file_or_request_within_the_refresh_window(
             .transpose()?;
         assert_eq!(answered, expires_at, "{credential:?}");
         assert_eq!(fixture.logins().len(), logins, "{credential:?}");
+    }
+    Ok(())
+}
+
+/// A federated token given as is has nothing to renew it from: once its
+/// sign-in has expired, env answers expired, naming the time in RFC 3339. A
+/// second before, env still answers.
+#[tokio::test]
+async fn env_answers_expired_once_a_given_federated_token_lapses() -> TestResult {
+    for (expires_at, refused) in [
+        (now() + Duration::seconds(1), None),
+        (now(), Some("expired")),
+        (now() - Duration::seconds(1), Some("expired")),
+    ] {
+        let mut world = World::service_principal()?;
+        world.expires_at = Some(expires_at);
+        let mut fixture = Fixture::new(world, &[]).await?;
+        let typed = fields(&[
+            ("clientId", CLIENT),
+            ("tenantId", CONTOSO),
+            ("federatedToken", FEDERATED_TOKEN),
+        ]);
+        fixture
+            .app
+            .result(
+                "signIn",
+                sign_in_params("service_principal", &typed, &json!({})),
+            )
+            .await?;
+        fixture
+            .app
+            .result(
+                "select",
+                json!({"targets": {"tenant": CONTOSO, "subscription": PROD}}),
+            )
+            .await?;
+        let env = fixture.app.call("env", json!({})).await?;
+        assert_eq!(error_kind(&env), refused, "{env}");
+        let time = expires_at.format(&Rfc3339)?;
+        if refused.is_some() {
+            let message = error_message(&env).unwrap_or_default();
+            assert!(
+                message.contains(&format!("expired at {time}.")),
+                "{message}"
+            );
+        } else {
+            assert_eq!(at(&env, "/result/expiresAt"), json!(time), "{env}");
+        }
+        assert_eq!(fixture.logins().len(), 1);
     }
     Ok(())
 }

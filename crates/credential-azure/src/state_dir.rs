@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use runbooks_plugin_protocol::credential::ErrorKind;
 use runbooks_plugin_transport::{OwnerOnly, PathKind, PluginError};
 
+use crate::shown::shown_path;
+
 /// Every sign-in directory's name starts with this, so `signOut` can find
 /// them all, including any an earlier process left behind.
 const PREFIX: &str = "az-";
@@ -97,7 +99,10 @@ impl StateDir {
                     let _partial = fs::remove_dir_all(&dir);
                     Err(PluginError::new(
                         ErrorKind::Internal,
-                        format!("copying the Azure CLI login in {}: {error}", from.display()),
+                        format!(
+                            "copying the Azure CLI login in {}: {error}",
+                            shown_path(&from)
+                        ),
                     ))
                 }
             }
@@ -128,8 +133,7 @@ impl StateDir {
                     PluginError::new(
                         ErrorKind::InvalidParams,
                         format!(
-                            "The certificate {} could not be copied ({error}). Give the path of a PEM file you can read.",
-                            from.display()
+                            "The certificate could not be copied ({error}). Give the path of a PEM file you can read."
                         ),
                     )
                 })
@@ -202,7 +206,7 @@ async fn blocking<T: Send + 'static>(
 fn state_error(path: &Path, error: &io::Error) -> PluginError {
     PluginError::new(
         ErrorKind::Internal,
-        format!("the state directory {}: {error}", path.display()),
+        format!("the state directory {}: {error}", shown_path(path)),
     )
 }
 
@@ -244,7 +248,7 @@ fn create_private_dir(state_dir: &StateDir) -> Result<PathBuf, PluginError> {
         ErrorKind::Internal,
         format!(
             "the state directory {} already holds {MAX_ATTEMPTS} sign-in directories: sign out to clear them",
-            state.display()
+            shown_path(state)
         ),
     ))
 }
@@ -260,7 +264,7 @@ fn restrict_or_remove(dir: &Path, owner_only: &OwnerOnly) -> Result<(), PluginEr
             Err(error) => format!("could not be read: {error}"),
         },
     };
-    let message = format!("the sign-in directory {} {problem}", dir.display());
+    let message = format!("the sign-in directory {} {problem}", shown_path(dir));
     let message = match fs::remove_dir_all(dir) {
         Ok(()) => message,
         Err(removal) => format!("{message}; removing it failed too: {removal}"),
@@ -385,7 +389,7 @@ mod tests {
             .err()
             .ok_or("a missing certificate was copied")?;
         assert_eq!(missing.kind(), ErrorKind::InvalidParams);
-        assert!(missing.message().contains("gone.pem"), "{missing}");
+        assert!(!missing.message().contains("gone.pem"), "{missing}");
         Ok(())
     }
 
@@ -529,22 +533,22 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_login_file_that_cannot_be_opened_fails_the_copy() -> TestResult {
-        let (home, state) = (tempfile::tempdir()?, tempfile::tempdir()?);
-        fs::write(home.path().join("azureProfile.json"), "{}")?;
-        let looped = home.path().join("msal_token_cache.json");
+        let (temp, state) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let home = temp.path().join("\u{1b}[2J");
+        fs::create_dir_all(&home)?;
+        fs::write(home.join("azureProfile.json"), "{}")?;
+        let looped = home.join("msal_token_cache.json");
         std::os::unix::fs::symlink(&looped, &looped)?;
         let state = StateDir::new(state.path().to_owned(), owner_only());
         let error = state
-            .copy_login(home.path())
+            .copy_login(&home)
             .await
             .err()
             .ok_or("a login with an unreadable file was copied")?;
+        let message = error.message();
         assert!(
-            error
-                .message()
-                .starts_with("copying the Azure CLI login in"),
-            "{}",
-            error.message()
+            message.starts_with("copying the Azure CLI login in") && message.contains("\\u{1b}[2J"),
+            "{message}"
         );
         assert_eq!(fs::read_dir(state.path())?.count(), 0);
         Ok(())
@@ -601,7 +605,8 @@ mod tests {
     }
 
     /// On Windows each sign-in directory is left to its owner, and one that
-    /// can't be, or that someone put a file in first, is removed. Scripts
+    /// can't be, or that someone put a file in first, is removed, its path
+    /// shown escaped. Scripts
     /// stand in for `whoami.exe` and `icacls.exe`; icacls records each
     /// call's arguments, puts a file in its target once `icacls.exe.plant`
     /// exists, and fails once `icacls.exe.fail` exists.
@@ -625,8 +630,10 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
         }
         let temp = tempfile::tempdir()?;
+        let state_path = temp.path().join("\u{1b}[2J");
+        fs::create_dir_all(&state_path)?;
         let state = StateDir::new(
-            temp.path().to_owned(),
+            state_path.clone(),
             OwnerOnly::icacls(Some(root.path().as_os_str())),
         );
 
@@ -646,13 +653,15 @@ mod tests {
             .err()
             .ok_or("created with a file in it")?;
         assert_eq!(error.kind(), ErrorKind::Internal);
-        assert!(!temp.path().join("az-2").exists());
+        assert!(error.message().contains("\\u{1b}[2J"), "{error}");
+        assert!(!state_path.join("az-2").exists());
         fs::remove_file(system32.join("icacls.exe.plant"))?;
 
         fs::write(system32.join("icacls.exe.fail"), "")?;
         let error = state.create().await.err().ok_or("created")?;
         assert_eq!(error.kind(), ErrorKind::Internal);
-        assert!(!temp.path().join("az-2").exists());
+        assert!(error.message().contains("\\u{1b}[2J"), "{error}");
+        assert!(!state_path.join("az-2").exists());
         Ok(())
     }
 }

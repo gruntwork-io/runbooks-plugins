@@ -164,15 +164,6 @@ pub fn is_pkcs12(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("pfx") || ext.eq_ignore_ascii_case("p12"))
 }
 
-/// What a PKCS#12 certificate's message says to do.
-#[must_use]
-pub fn pkcs12_message(path: &Path) -> String {
-    format!(
-        "The Azure CLI takes a PEM certificate, not {}. Convert it with openssl pkcs12 -in <file> -out <file>.pem -nodes.",
-        path.display()
-    )
-}
-
 /// A detection prefix: `CI_` reads `CI_ARM_CLIENT_ID` and so on.
 #[must_use]
 pub fn is_prefix(prefix: &str) -> bool {

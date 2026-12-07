@@ -581,10 +581,11 @@ async fn detect_fetches_the_subscriptions_of_the_persons_login_again() -> TestRe
     Ok(())
 }
 
-/// A local login az says is signed out or expired is not found, and its
-/// copy is gone.
+/// A login az says is signed out is not found, and one it says expired
+/// answers `expired` with Azure's code, whether it is the person's own or
+/// an earlier block's. Neither leaves a copy.
 #[tokio::test]
-async fn a_local_login_az_cannot_use_is_not_found() -> TestResult {
+async fn a_signed_out_login_is_not_found_and_an_expired_one_answers() -> TestResult {
     let (scripted, state, local) = (
         ScriptedAz::new()?,
         tempfile::tempdir()?,
@@ -598,19 +599,86 @@ async fn a_local_login_az_cannot_use_is_not_found() -> TestResult {
     )]);
     let mut app = App::start(AzurePlugin::new(host, installed(&scripted), now))?;
     app.configure(state.path()).await?;
+    let cli = json!({"kind": "named", "name": "cli"});
+    let earlier = json!({"kind": "values", "from": "earlier", "values": {
+        "AZURE_CONFIG_DIR": local.path().to_str().ok_or("not UTF-8")?,
+    }});
+    let signed_out = "ERROR: Please run 'az login' to setup account.";
+    let expired = "ERROR: AADSTS700082: The refresh token has expired due to inactivity.";
+    let both = format!("{expired}\n{}", "Please run 'az login' to setup account.");
+    for source in [cli, earlier] {
+        let detect = detect_params(&json!([source]), &json!({}), &json!([]));
+        for (error, kind) in [
+            (signed_out, None),
+            (expired, Some("expired")),
+            (both.as_str(), Some("expired")),
+        ] {
+            scripted.respond("account-get-access-token.err", &format!("{error}\n"))?;
+            let detected = app.call("detect", detect.clone()).await?;
+            assert_eq!(error_kind(&detected), kind, "{error}: {detected}");
+            let shown = error_message(&detected).map_or_else(
+                || at(&detected, "/result/found") == false,
+                |message| message.contains("AADSTS700082"),
+            );
+            assert!(shown, "{detected}");
+            assert_eq!(sign_in_dirs(state.path())?, Vec::<String>::new());
+        }
+    }
+    Ok(())
+}
+
+/// An error quotes only the start of a long path from the app or the
+/// environment: the state directory and a federated token file.
+#[tokio::test]
+async fn an_error_quotes_only_the_start_of_a_long_path() -> TestResult {
+    let root = Path::new(if cfg!(windows) {
+        r"C:\abs\path"
+    } else {
+        "/abs/path"
+    });
+    let long = root
+        .join("é".repeat(100_000))
+        .to_string_lossy()
+        .into_owned();
+    let (scripted, state, local) = (
+        ScriptedAz::new()?,
+        tempfile::tempdir()?,
+        tempfile::tempdir()?,
+    );
+    fs::write(local.path().join("azureProfile.json"), "{}")?;
+    let vars = [
+        ("AZURE_CONFIG_DIR", local.path().as_os_str()),
+        ("AZURE_CLIENT_ID", CLIENT.as_ref()),
+        ("AZURE_TENANT_ID", CONTOSO.as_ref()),
+        ("AZURE_FEDERATED_TOKEN_FILE", long.as_ref()),
+    ]
+    .map(|(name, value)| (name.into(), value.to_owned()));
+    let plugin = || AzurePlugin::new(host(vars.clone()), installed(&scripted), now);
+    let mut answers = Vec::new();
+
+    let mut app = App::start(plugin())?;
+    app.configure(state.path()).await?;
+    let env = detect_params(&json!([{"kind": "env"}]), &json!({}), &json!([]));
+    answers.push(app.call("detect", env).await?);
+
+    let mut app = App::start(plugin())?;
+    app.call("configure", configure_params(Path::new(&long), &json!({}))?)
+        .await?;
     let cli = detect_params(
         &json!([{"kind": "named", "name": "cli"}]),
         &json!({}),
         &json!([]),
     );
-    for error in [
-        "ERROR: Please run 'az login' to setup account.",
-        "ERROR: AADSTS700082: The refresh token has expired due to inactivity.",
-    ] {
-        scripted.respond("account-get-access-token.err", &format!("{error}\n"))?;
-        let detected = app.result("detect", cli.clone()).await?;
-        assert_eq!(at(&detected, "/found"), false, "{error}: {detected}");
-        assert_eq!(sign_in_dirs(state.path())?, Vec::<String>::new());
+    answers.push(app.call("detect", cli).await?);
+
+    for answer in answers {
+        let message = error_message(&answer).ok_or("an error")?;
+        assert!(
+            message.len() < 4096,
+            "{} bytes: {}",
+            message.len(),
+            message.chars().take(200).collect::<String>()
+        );
     }
     Ok(())
 }
@@ -725,6 +793,35 @@ async fn a_block_with_a_cloud_signs_in_there() -> TestResult {
             "{args:?}"
         );
     }
+    Ok(())
+}
+
+/// `targets` answers the most tenants the plugin keeps, each with a name and
+/// a domain of 256 four-byte characters, in one line.
+#[tokio::test]
+async fn targets_answers_the_most_tenants_with_the_longest_names() -> TestResult {
+    let (scripted, state) = (signs_in_to("AzureCloud\n")?, tempfile::tempdir()?);
+    let longest = "𝔸".repeat(256);
+    let tenants: Vec<Value> = (0..1000)
+        .map(|n| {
+            json!({"tenantId": format!("{n:08x}-0000-4000-8000-000000000000"),
+                   "displayName": longest, "defaultDomain": longest})
+        })
+        .collect();
+    scripted.respond("rest.out", &json!({"value": tenants}).to_string())?;
+    let mut app = App::start(AzurePlugin::new(host([]), installed(&scripted), now))?;
+    app.configure(state.path()).await?;
+    let device_code = sign_in_params("device_code", &json!({}), &json!({}));
+    app.request("signIn", device_code).await?;
+    app.receive().await?;
+    let signed_in = app.receive().await?;
+    assert_eq!(at(&signed_in, "/result/principal"), "ana@contoso.com");
+
+    let targets = app.result("targets", json!({"level": "tenant"})).await?;
+    let names = at(&targets, "/targets")
+        .as_array()
+        .map(|targets| targets.iter().filter(|t| t["name"] != CONTOSO).count());
+    assert_eq!(names, Some(400));
     Ok(())
 }
 

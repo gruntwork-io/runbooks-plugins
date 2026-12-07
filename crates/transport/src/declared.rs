@@ -5,7 +5,7 @@ use runbooks_plugin_protocol::credential::{
 
 use crate::plugin::no_reach;
 use crate::wire::RpcMethod;
-use crate::{PluginError, shown_name};
+use crate::{PluginError, listed, shown_name};
 
 /// The most unknown sign-in fields an error names.
 const MAX_SHOWN_FIELDS: usize = 8;
@@ -108,17 +108,12 @@ impl Named for SignInParams {
         if !unknown.is_empty() {
             unknown.sort_unstable();
             unknown.dedup();
-            let more = match unknown.len().saturating_sub(MAX_SHOWN_FIELDS) {
-                0 => String::new(),
-                more => format!(" and {more} more"),
-            };
-            unknown.truncate(MAX_SHOWN_FIELDS);
             return Err(invalid(
                 method,
                 &format!(
-                    "method {} has no field {}{more}",
+                    "method {} has no field {}",
                     sign_in.name,
-                    unknown.join(", ")
+                    listed(&unknown, ", ", MAX_SHOWN_FIELDS)
                 ),
             ));
         }

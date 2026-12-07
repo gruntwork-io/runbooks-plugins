@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 
 use runbooks_plugin_protocol::credential::ErrorKind;
-use runbooks_plugin_transport::{PluginError, shown_name};
+use runbooks_plugin_transport::{PluginError, listed, shown_name};
+
+use crate::shown::LISTED_ITEMS;
 
 /// The setting that names the block's cloud.
 const SETTING: &str = "cloud";
@@ -36,6 +38,15 @@ impl Cloud {
         }
     }
 
+    /// Its Resource Manager, from "Azure Resource Manager" in
+    /// <https://learn.microsoft.com/en-us/azure/azure-government/compare-azure-government-global-azure>.
+    pub(crate) const fn resource_manager(self) -> &'static str {
+        match self {
+            Self::Public => "https://management.azure.com",
+            Self::UsGovernment => "https://management.usgovcloudapi.net",
+        }
+    }
+
     /// The cloud `az` calls `name`, if a block can name it.
     pub(crate) fn of_az_name(name: &[u8]) -> Option<Self> {
         Self::ALL
@@ -58,7 +69,7 @@ impl Cloud {
                 ErrorKind::InvalidParams,
                 format!(
                     "configure: Azure has no setting {}: its only setting is {SETTING}",
-                    unknown.join(", ")
+                    listed(&unknown, ", ", LISTED_ITEMS)
                 ),
             ));
         }

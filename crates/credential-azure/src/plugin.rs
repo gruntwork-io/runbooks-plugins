@@ -6,14 +6,20 @@
 //! - `detect` and `signIn` both leave the plugin signed in: the credential
 //!   they return is the one `targets`, `select` and `env` then use. One that
 //!   replaces another deletes the other's directory.
-//! - `env` calls nothing: `az` refreshes its own tokens during the run.
+//! - `env` calls `az` only to make the chosen account its default again
+//!   after a `signInTo`, and to renew a federated token read from a file or
+//!   requested. `az` refreshes its other tokens during the run. A federated
+//!   token given as is leaves the plugin nothing to renew it from: once its
+//!   sign-in expires, `env` answers `expired`.
+//! - A federated sign-in's `expiresAt` is when `az` stops serving its
+//!   current token, 5 minutes before that token's own expiry. An `expired`
+//!   answer shows it.
 //! - A service principal signs in through `az` too, so a script's bare `az`
 //!   works; `env` adds its credential for the tools that read it directly.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::future::Future;
-use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -24,13 +30,14 @@ use runbooks_plugin_protocol::credential::{
     SignInResult, SignInToParams, SignInToResult, SignOutResult, Source, TargetsParams,
     TargetsResult,
 };
-use runbooks_plugin_transport::{CredentialPlugin, PluginError, Prompts};
+use runbooks_plugin_transport::{CredentialPlugin, PluginError, Prompts, quoted};
 use serde_json::Map;
 use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinSet;
 
-use crate::az::{Az, AzDir, Interactive, Listing, Refusal, Tenant, Token, TokenError};
+use crate::az::{Az, AzDir, Interactive, Listing, Refusal, Tenant, TenantList, Token, TokenError};
 use crate::choose::{self, Choice, Pins, Resolution, TenantPin};
 use crate::claims::{Principal, PrincipalKind};
 use crate::cloud::Cloud;
@@ -41,7 +48,8 @@ use crate::log;
 use crate::params::{self, Constraints};
 use crate::roles::{self, MissingRole, RoleRequirement};
 use crate::service_principal::{self, Credential, Found, ServicePrincipal};
-use crate::session::{Chosen, Session, SignInMethod, Stage};
+use crate::session::{AzDefault, Chosen, Session, SignInMethod, Stage};
+use crate::shown::QUOTED_CHARS;
 use crate::state_dir::StateDir;
 
 /// The `source` of a credential found in the environment.
@@ -217,7 +225,7 @@ impl<C: Connect> AzurePlugin<C> {
         } else {
             keep_or_remove(&configured.state, &dir, session).await
         };
-        unusable_is_none(session, &[ErrorKind::NotSignedIn, ErrorKind::Expired])
+        signed_out_is_none(session)
     }
 
     /// The `cli` source: a copy of the person's own `az` login, if they have
@@ -262,7 +270,7 @@ impl<C: Connect> AzurePlugin<C> {
         };
         for found in service_principal::from_vars(prefix.unwrap_or_default(), get) {
             let session = self.detect_service_principal(configured, found, constraints);
-            if let Some(session) = refusals.keep(session.await) {
+            if let Some(session) = refusals.keep(session.await.map(Some)) {
                 return Some(session);
             }
         }
@@ -270,29 +278,34 @@ impl<C: Connect> AzurePlugin<C> {
     }
 
     /// A service principal from the environment or an earlier block, signed
-    /// in to a new directory, if the pins allow it. Its subscription is the
-    /// block's unless the block pins one. An error names its variables.
+    /// in to a new directory. Its subscription is the block's unless the
+    /// block pins one. An error names its variables.
     async fn detect_service_principal(
         &self,
         configured: &Configured<C::Az>,
         found: Found,
         constraints: &Constraints,
-    ) -> Result<Option<Session>, PluginError> {
-        if let (Some(TenantRef::Id(pin)), TenantRef::Id(tenant)) =
-            (&constraints.tenant, &found.principal.tenant)
-            && pin != tenant
-        {
-            return Ok(None);
-        }
-        let mut constraints = constraints.clone();
-        if constraints.subscription.is_none() {
-            constraints.subscription = found.subscription;
-        }
-        let session = self
-            .sign_in_service_principal(configured, found.principal, &constraints)
-            .await;
-        // A secret that az refuses is an error the person should see.
-        unusable_is_none(session, &[]).map_err(|error| error.context(&found.variables))
+    ) -> Result<Session, PluginError> {
+        let session = async {
+            if let (Some(TenantRef::Id(pin)), TenantRef::Id(tenant)) =
+                (&constraints.tenant, &found.principal.tenant)
+                && pin != tenant
+            {
+                return Err(PluginError::new(
+                    ErrorKind::PinMismatch,
+                    format!("The block pins tenant {pin}, not {tenant}."),
+                ));
+            }
+            let mut constraints = constraints.clone();
+            if constraints.subscription.is_none() {
+                constraints.subscription = found.subscription;
+            }
+            self.sign_in_service_principal(configured, found.principal, &constraints)
+                .await
+        };
+        session
+            .await
+            .map_err(|error| error.context(&found.variables))
     }
 
     /// What an earlier block's outputs hold: each service principal, tried
@@ -312,7 +325,7 @@ impl<C: Connect> AzurePlugin<C> {
         let holds_principal = !principals.is_empty();
         for found in principals {
             let session = self.detect_service_principal(configured, found, constraints);
-            if let Some(session) = refusals.keep(session.await) {
+            if let Some(session) = refusals.keep(session.await.map(Some)) {
                 return Some(session);
             }
         }
@@ -406,7 +419,8 @@ async fn keep_or_remove(
 }
 
 /// Why detection found nothing: the first login that lacked a requirement,
-/// since it names what's missing, else the first refusal.
+/// since it names what's missing, else the first other failure, such as a
+/// login the pins rule out.
 #[derive(Default)]
 struct Refusals {
     unmet: Option<PluginError>,
@@ -436,24 +450,21 @@ impl Refusals {
     }
 }
 
-/// A detected credential the block cannot use as it is is not found: one
-/// the pins rule out, or one of `unusable`'s kinds. Any other error is the
-/// answer.
-fn unusable_is_none(
+/// A detected login that is signed out is not found. Any other error, an
+/// expired login's too, is the answer.
+fn signed_out_is_none(
     session: Result<Session, PluginError>,
-    unusable: &[ErrorKind],
 ) -> Result<Option<Session>, PluginError> {
     match session {
         Ok(session) => Ok(Some(session)),
         Err(error) => match error.kind() {
-            ErrorKind::PinMismatch => Ok(None),
-            kind if unusable.contains(&kind) => Ok(None),
+            ErrorKind::NotSignedIn => Ok(None),
             ErrorKind::ToolMissing
             | ErrorKind::NotConfigured
             | ErrorKind::UnsupportedProtocolVersion
             | ErrorKind::InvalidParams
-            | ErrorKind::NotSignedIn
             | ErrorKind::Expired
+            | ErrorKind::PinMismatch
             | ErrorKind::RequirementNotMet
             | ErrorKind::AccessDenied
             | ErrorKind::InteractionRequired
@@ -509,14 +520,7 @@ async fn establish<A: Az>(
         (answered, _) => answered?,
     };
     let cloud = az.cloud(&dir).await?;
-    // Azure's tenant list adds only names and tenants with no subscription:
-    // the sign-in works without it, as it does today, and logs why.
-    let listed = az.tenants(&dir).await.unwrap_or_else(|error| {
-        log(format_args!(
-            "signing in without Azure's tenant list: {error}"
-        ));
-        Vec::new()
-    });
+    let listed = listed_tenants(az, &dir, cloud).await;
     let tenants = choose::visible_tenants(listed, &accounts, &home.tenant_id);
     let home_warning = (from == TokenFrom::Another).then(|| read_elsewhere(&mut home, &tenants));
     let pins = Pins {
@@ -559,13 +563,16 @@ async fn establish<A: Az>(
                 subscription: subscription.clone(),
             }
         }
-        Some(_) | None => choose::resolve(&session.tenants, &session.subscriptions, &session.pins)?,
+        Some(_) | None => choose::resolve(&session.tenants, &session.subscriptions, &session.pins)
+            .map_err(|error| error.context(&session.home.name))?,
     };
     session.stage = match resolution {
         Resolution::Chosen {
             tenant,
             subscription,
-        } => Stage::Ready(commit(az, &session, &tenant, subscription.as_ref()).await?),
+        } => Stage::Ready(Box::new(
+            commit(az, &session, &tenant, subscription.as_ref()).await?,
+        )),
         Resolution::Open { tenant } => Stage::Choosing { tenant },
     };
     Ok(session)
@@ -619,6 +626,27 @@ async fn first_token<A: Az>(az: &A, dir: &AzDir) -> Result<(Token, TokenFrom), P
     }
 }
 
+/// Azure's tenant list in `cloud`, as far as it was read, or none. It adds
+/// only names and tenants with no subscription, so a sign-in works without
+/// it, and logs why.
+async fn listed_tenants<A: Az>(az: &A, dir: &AzDir, cloud: Option<Cloud>) -> Vec<Tenant> {
+    match az.tenants(dir, cloud).await {
+        Ok(TenantList::Complete(tenants)) => tenants,
+        Ok(TenantList::Partial { tenants, why }) => {
+            log(format_args!(
+                "using the start of Azure's tenant list: {why}"
+            ));
+            tenants
+        }
+        Err(error) => {
+            log(format_args!(
+                "signing in without Azure's tenant list: {error}"
+            ));
+            Vec::new()
+        }
+    }
+}
+
 /// Read in another tenant, a person's kind in their default tenant is
 /// unknown: they are a user, and the warning says so.
 fn read_elsewhere(home: &mut Principal, tenants: &[Tenant]) -> String {
@@ -633,28 +661,6 @@ fn read_elsewhere(home: &mut Principal, tenants: &[Tenant]) -> String {
     format!(
         "Who you are was read in {tenant}: your default tenant wants multi-factor authentication, so whether you are a guest there is unknown."
     )
-}
-
-/// Whether az's default is `found` after a failed login, put back if the
-/// login moved it. Errors are logged: the login's is the one returned.
-async fn default_kept<A: Az>(az: &A, dir: &AzDir, found: Option<&SubscriptionId>) -> bool {
-    let now = match az.accounts(dir, Listing::Saved).await {
-        Ok(accounts) => accounts.in_use.map(|account| account.id),
-        Err(error) => {
-            log(format_args!("az's default after a failed login: {error}"));
-            return false;
-        }
-    };
-    if now.as_ref() == found {
-        return true;
-    }
-    let Some(account) = found else {
-        return false;
-    };
-    az.set_subscription(dir, account)
-        .await
-        .map_err(|error| log(format_args!("putting az's default back: {error}")))
-        .is_ok()
 }
 
 /// Signs `principal` in to `dir` again, so its token file is read, or its
@@ -853,7 +859,25 @@ async fn commit<A: Az>(
         tenant,
         subscription,
         principal,
+        account: account.cloned(),
+        az_default: AzDefault::Chosen,
     })
+}
+
+/// Makes the chosen account az's default again if a signInTo moved it.
+///
+/// # Errors
+///
+/// `az account set`'s, leaving it moved.
+async fn put_back_default<A: Az>(az: &A, session: &mut Session) -> Result<(), PluginError> {
+    let Stage::Ready(chosen) = &mut session.stage else {
+        return Ok(());
+    };
+    if let (AzDefault::Moved, Some(account)) = (chosen.az_default, &chosen.account) {
+        az.set_subscription(&session.dir, account).await?;
+    }
+    chosen.az_default = AzDefault::Chosen;
+    Ok(())
 }
 
 async fn check_roles<A: Az>(
@@ -962,13 +986,15 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
         for source in &params.sources {
             match source {
                 Source::Named { name } if name != CLI_SOURCE => problems.add(format!(
-                    "source {name:?} is not one this plugin names: it names {CLI_SOURCE:?}"
+                    "source {} is not one this plugin names: it names {CLI_SOURCE:?}",
+                    quoted(name, QUOTED_CHARS)
                 )),
                 Source::Env {
                     prefix: Some(prefix),
                 } if !prefix.is_empty() && !service_principal::is_prefix(prefix) => {
                     problems.add(format!(
-                        "the env source's prefix must be capital letters, digits and underscores, starting with a letter and ending with _, such as CI_, not {prefix:?}"
+                        "the env source's prefix must be capital letters, digits and underscores, starting with a letter and ending with _, such as CI_, not {}",
+                        quoted(prefix, QUOTED_CHARS)
                     ));
                 }
                 Source::Named { .. } | Source::Env { .. } | Source::Values { .. } => {}
@@ -1071,7 +1097,8 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
                     PluginError::new(
                         ErrorKind::InvalidParams,
                         format!(
-                            "targets: the {SUBSCRIPTION_LEVEL} level needs parent, a tenant id from the {TENANT_LEVEL} level, not {parent:?}"
+                            "targets: the {SUBSCRIPTION_LEVEL} level needs parent, a tenant id from the {TENANT_LEVEL} level, not {}",
+                            quoted(parent, QUOTED_CHARS)
                         ),
                     )
                 })?;
@@ -1105,7 +1132,7 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
             subscription.as_ref(),
         )?;
         let chosen = commit(&configured.az, session, &tenant, subscription.as_ref()).await?;
-        session.stage = Stage::Ready(chosen);
+        session.stage = Stage::Ready(Box::new(chosen));
         let identity = session.identity();
         drop(held);
         Ok(SelectResult(identity))
@@ -1114,21 +1141,37 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
     async fn env(&self) -> Result<EnvResult, PluginError> {
         let mut held = self.session.lock().await;
         let session = held.as_mut().ok_or_else(not_signed_in)?;
+        put_back_default(&self.configured()?.az, session).await?;
         let Stage::Ready(chosen) = &session.stage else {
             return Err(PluginError::new(
                 ErrorKind::NotSignedIn,
                 "Choose a tenant and subscription first.",
             ));
         };
-        if let Some(principal) = session.renewal((self.now)()) {
+        let now = (self.now)();
+        if let Some(principal) = session.renewal(now) {
             session.token_expires_at = renew(&self.configured()?.az, &session.dir, principal)
                 .await
                 .map_err(|error| error.context("renewing the federated sign-in"))?;
         }
+        let expires_at = session.expires_at();
+        if let Some(expired) = expires_at.filter(|at| *at <= now) {
+            let at = expired
+                .format(&Rfc3339)
+                .unwrap_or_else(|_| expired.to_string());
+            return Err(PluginError::new(
+                ErrorKind::Expired,
+                format!(
+                    "The federated sign-in expired at {at}. Sign in again with a new federated token."
+                ),
+            ));
+        }
         let values = session.env(chosen);
-        let expires_at = session.expires_at().map(Into::into);
         drop(held);
-        Ok(EnvResult { expires_at, values })
+        Ok(EnvResult {
+            expires_at: expires_at.map(Into::into),
+            values,
+        })
     }
 
     async fn reach(&self, params: ReachParams) -> Result<ReachResult, PluginError> {
@@ -1198,29 +1241,33 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
             }
         };
         let az = &configured.az;
-        let found = az
-            .accounts(&session.dir, Listing::Saved)
-            .await?
-            .in_use
-            .map(|account| account.id);
-        let stage = mem::replace(&mut session.stage, Stage::Choosing { tenant: None });
-        if let Err(error) = login(az, how, &session.dir, Some(&tenant), &prompts).await {
-            if default_kept(az, &session.dir, found.as_ref()).await {
-                session.stage = stage;
-            }
-            return Err(error);
+        // Set before the login, so a call dropped during it leaves env to put it back.
+        if let Stage::Ready(chosen) = &mut session.stage {
+            chosen.az_default = AzDefault::Moved;
         }
-        if let Some(account) = &found {
-            az.set_subscription(&session.dir, account).await?;
-            session.stage = stage;
-        }
-        let accounts = az.accounts(&session.dir, Listing::Saved).await?;
-        let listed = az.tenants(&session.dir).await.unwrap_or_else(|error| {
+        let signed_in = login(az, how, &session.dir, Some(&tenant), &prompts).await;
+        if let Err(error) = put_back_default(az, session).await {
             log(format_args!(
-                "keeping the tenant list from before signInTo: {error}"
+                "putting az's default back, which env tries again: {error}"
             ));
-            session.tenants.clone()
-        });
+        }
+        signed_in?;
+        let accounts = az.accounts(&session.dir, Listing::Saved).await?;
+        let listed = match az.tenants(&session.dir, session.cloud).await {
+            Ok(TenantList::Complete(tenants)) => tenants,
+            Ok(TenantList::Partial { why, .. }) => {
+                log(format_args!(
+                    "keeping the tenant list from before signInTo: {why}"
+                ));
+                session.tenants.clone()
+            }
+            Err(error) => {
+                log(format_args!(
+                    "keeping the tenant list from before signInTo: {error}"
+                ));
+                session.tenants.clone()
+            }
+        };
         session.tenants = choose::visible_tenants(listed, &accounts, &session.home.tenant_id);
         session.subscriptions = accounts.subscriptions;
         session.defaults = accounts.defaults;

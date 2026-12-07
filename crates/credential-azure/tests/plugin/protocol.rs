@@ -6,14 +6,15 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use runbooks_credential_azure::az::{Interactive, Refusal};
+use runbooks_credential_azure::cloud::Cloud;
 use runbooks_credential_azure::{AzurePlugin, REACH_WITHIN};
 use runbooks_plugin_protocol::credential::{ConfigureResult, ErrorKind};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use crate::fake_az::{
-    CONTOSO, Call, DEV, DEVICE_CODE, DEVICE_URL, FABRIKAM, FakeAz, Left, PROD, SHARED, World,
-    subscription_id, tenant_id,
+    CLIENT, CONTOSO, Call, DEV, DEVICE_CODE, DEVICE_URL, FABRIKAM, FakeAz, Left, PROD, SHARED,
+    World, subscription_id, tenant_id,
 };
 use crate::support::{
     App, TestResult, assert_valid, at, configure_params, detect_params, env_value, error_kind,
@@ -327,6 +328,114 @@ async fn every_env_value_is_a_declared_name_and_only_names_go_to_outputs() -> Te
     Ok(())
 }
 
+/// An error quotes only the start of a value it refuses: the app, a block's
+/// author or a template may have put anything there.
+#[tokio::test]
+async fn an_error_quotes_only_the_start_of_a_long_value() -> TestResult {
+    let long = "é".repeat(100_000);
+    let az = FakeAz::new(World::one_subscription()?);
+    let mut unconfigured = App::start(AzurePlugin::new(host([]), az, now))?;
+    let settings = configure_params(Path::new("/abs/path"), &many_keys(70_000))?;
+    let response = unconfigured.call("configure", settings).await?;
+    assert_eq!(error_kind(&response), Some("invalidParams"), "configure");
+    let mut messages = vec![error_message(&response).unwrap_or_default().to_owned()];
+
+    let mut fixture = Fixture::new(World::one_subscription()?).await?;
+    fixture.log_in_locally()?;
+    fixture.app.result("detect", cli_detect()).await?;
+    let cli = json!([{"kind": "named", "name": "cli"}]);
+    let calls = [
+        (
+            "detect",
+            detect_params(&cli, &json!({"tenant": long}), &json!([])),
+        ),
+        (
+            "detect",
+            detect_params(
+                &json!([{"kind": "named", "name": long}]),
+                &json!({}),
+                &json!([]),
+            ),
+        ),
+        (
+            "detect",
+            detect_params(
+                &json!([{"kind": "env", "prefix": long}]),
+                &json!({}),
+                &json!([]),
+            ),
+        ),
+        (
+            "select",
+            json!({"targets": {"tenant": long, "subscription": null}}),
+        ),
+        (
+            "select",
+            json!({"targets": {"tenant": CONTOSO, "subscription": long}}),
+        ),
+        ("targets", json!({"level": "subscription", "parent": long})),
+        (
+            "signIn",
+            sign_in_params(
+                "service_principal",
+                &json!({"tenantId": CONTOSO, "clientId": CLIENT, "clientSecret": "s"}),
+                &json!({"subscription": long}),
+            ),
+        ),
+        (
+            "detect",
+            detect_params(&cli, &json!({}), &roles(&long, "/")),
+        ),
+        (
+            "detect",
+            detect_params(&cli, &json!({}), &roles("Owner", &long)),
+        ),
+        (
+            "detect",
+            detect_params(&cli, &json!({}), &roles("\u{1b}[2J\nOwner\u{202e}", "/")),
+        ),
+        (
+            "detect",
+            detect_params(&cli, &json!({}), &nameless_roles(60_000)),
+        ),
+    ];
+    for (method, params) in calls {
+        let response = fixture.app.call(method, params).await?;
+        // The transport answers internal in place of a line past its limit.
+        assert_ne!(error_kind(&response), Some("internal"), "{method}");
+        messages.push(error_message(&response).unwrap_or_default().to_owned());
+    }
+    for message in messages {
+        assert!(
+            !message.is_empty()
+                && message.len() < 2048
+                && !message.contains(['\u{1b}', '\n', '\u{202e}']),
+            "{} bytes: {}",
+            message.len(),
+            message.chars().take(200).collect::<String>()
+        );
+    }
+    Ok(())
+}
+
+/// A requirement of `role` at `scope`.
+fn roles(role: &str, scope: &str) -> Value {
+    json!([{"kind": "roles", "roles": [{"role": role, "scope": scope}]}])
+}
+
+/// `count` required roles with no name.
+fn nameless_roles(count: usize) -> Value {
+    json!([{"kind": "roles", "roles": vec![json!({"role": ""}); count]}])
+}
+
+/// An object with `count` keys that name no setting.
+fn many_keys(count: usize) -> Value {
+    (0..count)
+        .map(|n| (format!("k{n}"), json!("x")))
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
 #[tokio::test]
 async fn detect_finds_nothing_without_a_local_login() -> TestResult {
     let mut fixture = Fixture::new(World::one_subscription()?).await?;
@@ -336,23 +445,77 @@ async fn detect_finds_nothing_without_a_local_login() -> TestResult {
     Ok(())
 }
 
+/// A login the pins rule out answers why, naming its account and the pin,
+/// and leaves no copy.
 #[tokio::test]
-async fn detect_skips_a_login_the_pins_rule_out_and_leaves_no_copy() -> TestResult {
+async fn detect_answers_pin_mismatch_for_a_login_the_pins_rule_out_and_leaves_no_copy() -> TestResult
+{
     let mut fixture = Fixture::new(World::one_subscription()?).await?;
     fixture.log_in_locally()?;
-    for pins in [
-        json!({"tenant": FABRIKAM}),
-        json!({"subscription": "Staging"}),
+    for (pins, pinned) in [
+        (json!({"tenant": FABRIKAM}), FABRIKAM),
+        (json!({"subscription": "Staging"}), "Staging"),
     ] {
         let params = detect_params(
             &json!([{"kind": "named", "name": "cli"}]),
             &pins,
             &json!([]),
         );
-        let detected = fixture.app.result("detect", params).await?;
-        assert_eq!(detected, json!({"found": false}), "{pins}");
+        let response = fixture.app.call("detect", params).await?;
+        assert_eq!(error_kind(&response), Some("pinMismatch"), "{response}");
+        let message = error_message(&response).unwrap_or_default();
+        assert!(
+            message.contains("ana@contoso.com") && message.contains(pinned),
+            "{message}"
+        );
     }
     assert_eq!(sign_in_dirs(fixture.state.path())?, Vec::<String>::new());
+    Ok(())
+}
+
+/// detect answers the failure of the first source that fails, whichever
+/// order the sources come in, unless a later one matches. A missing role
+/// wins over any other failure.
+#[tokio::test]
+async fn detect_answers_the_first_failure_unless_a_source_matches() -> TestResult {
+    let vars = [
+        ("ARM_CLIENT_ID", CLIENT),
+        ("ARM_TENANT_ID", FABRIKAM),
+        ("ARM_CLIENT_SECRET", "s"),
+    ];
+    let mut fixture = Fixture::with_env(World::one_subscription()?, &vars, REACH_WITHIN).await?;
+    fixture.log_in_locally()?;
+    fixture.az.world().login_error = Some(runbooks_plugin_transport::PluginError::new(
+        ErrorKind::AccessDenied,
+        "AADSTS7000215: Invalid client secret provided.",
+    ));
+    let (cli, env) = (
+        json!({"kind": "named", "name": "cli"}),
+        json!({"kind": "env"}),
+    );
+    let owner = json!([{"kind": "roles", "roles": [{"role": "Owner", "scope": "/"}]}]);
+    // The login can't see Fabrikam, and az refuses the principal there.
+    let refused = (json!({"tenant": FABRIKAM}), json!([]));
+    // The principal is in another tenant, and the login lacks a role.
+    let unmet = (json!({"tenant": CONTOSO}), owner);
+    for ((pins, requirements), cli_first, env_first) in [
+        (refused, "pinMismatch", "accessDenied"),
+        (unmet, "requirementNotMet", "requirementNotMet"),
+    ] {
+        for (sources, kind) in [
+            (json!([cli, env]), cli_first),
+            (json!([env, cli]), env_first),
+        ] {
+            let params = detect_params(&sources, &pins, &requirements);
+            let response = fixture.app.call("detect", params).await?;
+            assert_eq!(error_kind(&response), Some(kind), "{sources} {pins}");
+        }
+    }
+    for sources in [json!([cli, env]), json!([env, cli])] {
+        let params = detect_params(&sources, &json!({"tenant": CONTOSO}), &json!([]));
+        let detected = fixture.app.result("detect", params).await?;
+        assert_eq!(at(&detected, "/source"), "cli", "{sources}");
+    }
     Ok(())
 }
 
@@ -651,7 +814,7 @@ async fn a_missing_role_fails_select_and_another_subscription_can_be_chosen() ->
     );
     let message = error_message(&response).unwrap_or_default();
     assert!(
-        message.contains(&format!("owner at /subscriptions/{PROD}")),
+        message.contains(&format!("\"owner\" at \"/subscriptions/{PROD}\"")),
         "{message}"
     );
     let env = fixture.app.call("env", json!({})).await?;
@@ -1144,16 +1307,45 @@ async fn sign_in_to_signs_in_to_a_tenant_and_keeps_the_choice() -> TestResult {
     Ok(())
 }
 
-/// A signInTo that can't put az's default back, because setting it fails
-/// or az had none, leaves the block to be chosen again, so no run uses the
-/// other tenant's account.
+/// signInTo keeps the tenant list from before when the new one stops early,
+/// and both are read in the cloud az is in.
 #[tokio::test]
-async fn a_sign_in_to_that_cannot_put_azs_default_back_needs_a_choice_again() -> TestResult {
+async fn sign_in_to_keeps_the_earlier_tenant_list_over_a_partial_one() -> TestResult {
+    let mut fixture = Fixture::new(World::two_tenants()?).await?;
+    fixture.az.world().accounts.defaults.clear();
+    sign_in(&mut fixture, &json!({})).await?;
+    fixture.az.world().listing_stops_after = Some(1);
+    let id = fixture
+        .app
+        .request("signInTo", json!({"level": "tenant", "id": FABRIKAM}))
+        .await?;
+    fixture.app.receive().await?;
+    let response = fixture.app.receive().await?;
+    assert_eq!(at(&response, "/id"), id);
+    assert_eq!(at(&response, "/result"), json!({}), "{response}");
+
+    let tenants = fixture
+        .app
+        .result("targets", json!({"level": "tenant"}))
+        .await?;
+    assert_eq!(
+        at(&tenants, "/targets"),
+        json!([{"id": CONTOSO, "name": "Contoso"}, {"id": FABRIKAM, "name": "Fabrikam"}])
+    );
+    assert_eq!(fixture.az.world().listed_in, [Some(Cloud::Public); 2]);
+    Ok(())
+}
+
+/// signInTo keeps the choice when az had no default before it, and when
+/// setting the default back fails: env sets it before a run, and fails
+/// while it can't.
+#[tokio::test]
+async fn sign_in_to_keeps_the_choice_with_no_default_or_a_failed_put_back() -> TestResult {
     for set_fails in [true, false] {
         let mut fixture = Fixture::new(World::two_tenants()?).await?;
         sign_in(&mut fixture, &json!({})).await?;
         let chosen = json!({"targets": {"tenant": CONTOSO, "subscription": DEV}});
-        fixture.app.result("select", chosen.clone()).await?;
+        fixture.app.result("select", chosen).await?;
         if set_fails {
             fixture.az.world().set_error = Some(runbooks_plugin_transport::PluginError::new(
                 ErrorKind::Internal,
@@ -1170,35 +1362,104 @@ async fn a_sign_in_to_that_cannot_put_azs_default_back_needs_a_choice_again() ->
         fixture.app.receive().await?;
         let response = fixture.app.receive().await?;
         assert_eq!(at(&response, "/id"), id);
+        assert_eq!(at(&response, "/result"), json!({}), "{response}");
         if set_fails {
-            assert_eq!(error_kind(&response), Some("internal"), "{response}");
-        } else {
-            assert_eq!(at(&response, "/result"), json!({}), "{response}");
+            let env = fixture.app.call("env", json!({})).await?;
+            assert_eq!(error_kind(&env), Some("internal"), "{env}");
+            fixture.az.world().set_error = None;
         }
-        let env = fixture.app.call("env", json!({})).await?;
-        assert_eq!(error_kind(&env), Some("notSignedIn"), "{env}");
-
-        fixture.az.world().set_error = None;
-        fixture.app.result("select", chosen).await?;
-        fixture.env().await?;
+        let env = fixture.env().await?;
+        assert_eq!(env_value(&env, "AZURE_SUBSCRIPTION_ID"), Some(DEV));
         assert_eq!(fixture.az.world().default.as_deref(), Some(DEV));
     }
     Ok(())
 }
 
-/// A failed signInTo whose login moved az's default puts it back. The block
-/// is left to be chosen again when it can't: the put-back fails, az had no
-/// default to put back, or az's accounts can't be listed.
+/// A choice sets az's default once. env sets it again only after a
+/// signInTo whose login may have moved it and that could not put it back.
+#[tokio::test]
+async fn env_sets_azs_default_only_when_a_sign_in_to_left_it_moved() -> TestResult {
+    let mut fixture = Fixture::new(World::two_tenants()?).await?;
+    sign_in(&mut fixture, &json!({})).await?;
+    let sets = |fixture: &Fixture| {
+        let world = fixture.az.world();
+        let set = |call: &&Call| matches!(call, Call::SetSubscription { .. });
+        world.calls.iter().filter(set).count()
+    };
+    let chosen = json!({"targets": {"tenant": CONTOSO, "subscription": DEV}});
+    fixture.app.result("select", chosen).await?;
+    let after_select = sets(&fixture);
+    fixture.env().await?;
+    assert_eq!(sets(&fixture), after_select, "env after a choice");
+
+    let id = fixture
+        .app
+        .request("signInTo", json!({"level": "tenant", "id": FABRIKAM}))
+        .await?;
+    fixture.app.receive().await?;
+    let response = fixture.app.receive().await?;
+    assert_eq!(at(&response, "/id"), id);
+    assert_eq!(sets(&fixture), after_select + 1, "signInTo puts it back");
+    fixture.env().await?;
+    fixture.env().await?;
+    assert_eq!(sets(&fixture), after_select + 1, "env after a put-back");
+    Ok(())
+}
+
+/// A signInTo the app stops waiting for, here at its time limit, keeps the
+/// choice: env puts back the default its login moved.
+#[tokio::test]
+async fn a_dropped_sign_in_to_keeps_the_choice() -> TestResult {
+    let state = tempfile::tempdir()?;
+    let az = FakeAz::new(World::two_tenants()?);
+    let mut app = App::start(AzurePlugin::new(host([]), az.clone(), now))?;
+    let mut limits = runbooks_limits();
+    // The transport answers timedOut a second before the limit.
+    limits
+        .as_object_mut()
+        .ok_or("limits")?
+        .insert("signInTo".to_owned(), json!(1_100));
+    let state_dir = state.path().to_str().ok_or("not UTF-8")?;
+    app.result(
+        "configure",
+        json!({"protocolVersion": "1", "caller": "runbooks/0.31.0", "stateDir": state_dir, "callTimeoutsMillis": limits, "settings": {}}),
+    )
+    .await?;
+    app.request(
+        "signIn",
+        sign_in_params("device_code", &json!({}), &json!({})),
+    )
+    .await?;
+    app.receive().await?;
+    app.receive().await?;
+    let chosen = json!({"targets": {"tenant": CONTOSO, "subscription": DEV}});
+    app.result("select", chosen).await?;
+
+    az.world().login_hangs = true;
+    app.request("signInTo", json!({"level": "tenant", "id": FABRIKAM}))
+        .await?;
+    app.receive().await?;
+    let dropped = app.receive().await?;
+    assert_eq!(error_kind(&dropped), Some("timedOut"), "{dropped}");
+    assert_eq!(az.world().default.as_deref(), Some(SHARED));
+    let env = app.result("env", json!({})).await?;
+    assert_eq!(env_value(&env, "AZURE_SUBSCRIPTION_ID"), Some(DEV));
+    assert_eq!(az.world().default.as_deref(), Some(DEV));
+    Ok(())
+}
+
+/// A failed signInTo keeps the choice, and puts back a default its login
+/// moved. env fails with the reason while the default can't be put back.
 #[tokio::test]
 async fn a_failed_sign_in_to_puts_back_a_default_its_login_moved() -> TestResult {
     let moved = || Left::Default(FABRIKAM.to_owned());
     let set_error =
         runbooks_plugin_transport::PluginError::new(ErrorKind::Internal, "az account set failed");
-    for (left, set_error, default_before, kept) in [
-        (moved(), None, Some(DEV), true),
-        (moved(), Some(set_error), Some(DEV), false),
-        (moved(), None, None, false),
-        (Left::NoProfile, None, Some(DEV), false),
+    for (left, set_error, default_before, refused) in [
+        (moved(), None, Some(DEV), None),
+        (moved(), Some(set_error), Some(DEV), Some("internal")),
+        (moved(), None, None, None),
+        (Left::NoProfile, None, Some(DEV), Some("notSignedIn")),
     ] {
         let mut fixture = Fixture::new(World::two_tenants()?).await?;
         sign_in(&mut fixture, &json!({})).await?;
@@ -1218,12 +1479,17 @@ async fn a_failed_sign_in_to_puts_back_a_default_its_login_moved() -> TestResult
         let signed_in_to = json!({"level": "tenant", "id": FABRIKAM});
         let response = fixture.app.call("signInTo", signed_in_to).await?;
         assert_eq!(error_kind(&response), Some("accessDenied"), "{response}");
-        if kept {
+        if refused.is_none() {
             assert_eq!(fixture.az.world().default.as_deref(), Some(DEV));
-            fixture.env().await?;
+        }
+        let env = fixture.app.call("env", json!({})).await?;
+        if let Some(kind) = refused {
+            assert_eq!(error_kind(&env), Some(kind), "{env}");
         } else {
-            let env = fixture.app.call("env", json!({})).await?;
-            assert_eq!(error_kind(&env), Some("notSignedIn"), "{env}");
+            assert_eq!(
+                env_value(&at(&env, "/result"), "AZURE_SUBSCRIPTION_ID"),
+                Some(DEV)
+            );
         }
     }
     Ok(())

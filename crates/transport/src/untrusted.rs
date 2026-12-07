@@ -19,6 +19,18 @@ pub fn quoted(text: &str, max_chars: usize) -> String {
     quoted
 }
 
+/// The first `max` of `items` joined by `separator`, then how many more
+/// there are. For a list from outside the plugin inside a message.
+#[must_use]
+pub fn listed(items: &[impl AsRef<str>], separator: &str, max: usize) -> String {
+    let shown: Vec<&str> = items.iter().take(max).map(AsRef::as_ref).collect();
+    let shown = shown.join(separator);
+    match items.len().saturating_sub(max) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    }
+}
+
 /// `c` as `{:?}` shows it in a string: as [`char::escape_debug`] does, but
 /// `'` without its backslash.
 fn escaped(c: char) -> impl Iterator<Item = char> {
@@ -59,7 +71,15 @@ impl fmt::Display for DisplayName {
 
 #[cfg(test)]
 mod tests {
-    use super::{DisplayName, quoted};
+    use super::{DisplayName, listed, quoted};
+
+    #[test]
+    fn a_list_names_its_first_items_and_counts_the_rest() {
+        let none: [&str; 0] = [];
+        assert_eq!(listed(&none, ", ", 2), "");
+        assert_eq!(listed(&["a", "b"], ", ", 2), "a, b");
+        assert_eq!(listed(&["a", "b", "c", "d"], "; ", 2), "a; b and 2 more");
+    }
 
     #[test]
     fn a_quoted_value_escapes_what_a_terminal_acts_on_and_is_cut_to_fit() {
