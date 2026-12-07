@@ -15,7 +15,7 @@ use runbooks_plugin_protocol::credential::{
     Target, TargetsParams, TargetsResult,
 };
 use runbooks_plugin_transport::{
-    CredentialPlugin, OwnerOnly, PluginError, Prompts, read_ca_bundle, refused_proxy, shown_name,
+    CredentialPlugin, OwnerOnly, PluginError, Prompts, read_ca_bundle, refused_proxy,
     unusable_ca_bundle,
 };
 use serde_json::Map;
@@ -115,11 +115,6 @@ impl<A> State<A> {
     fn select(&mut self, params: SelectParams) -> Result<SelectResult, PluginError> {
         let mut targets = params.targets;
         let project = targets.remove(PROJECT);
-        if let Some(level) = targets.keys().next() {
-            return Err(invalid_params(format!(
-                "targets has level {level:?}; this plugin's only level is \"project\""
-            )));
-        }
         let Some(project) = project.flatten().filter(|project| !project.is_empty()) else {
             return Err(invalid_params("select needs targets.project"));
         };
@@ -248,11 +243,7 @@ impl<A: GoogleApi> GooglePlugin<A> {
         fields: HashMap<String, String>,
         constraints: &Constraints,
     ) -> Result<Session, PluginError> {
-        let mut fields = MethodFields::new(
-            SERVICE_ACCOUNT,
-            fields,
-            &["key", "keyFile", "project", DEFAULT_REGION],
-        )?;
+        let mut fields = MethodFields(fields);
         let choice = region_field(fields.take_given(DEFAULT_REGION))?;
         let key = fields.take("key").map(Secret::new);
         let key_file = fields.take("keyFile");
@@ -303,11 +294,7 @@ impl<A: GoogleApi> GooglePlugin<A> {
         constraints: &Constraints,
         prompts: &Prompts,
     ) -> Result<Session, PluginError> {
-        let mut fields = MethodFields::new(
-            OAUTH,
-            fields,
-            &["clientId", "clientSecret", "clientFile", DEFAULT_REGION],
-        )?;
+        let mut fields = MethodFields(fields);
         let choice = region_field(fields.take_given(DEFAULT_REGION))?;
         let client = ClientFields {
             id: fields.take("clientId"),
@@ -343,7 +330,7 @@ impl<A: GoogleApi> GooglePlugin<A> {
         fields: HashMap<String, String>,
         constraints: &Constraints,
     ) -> Result<Session, PluginError> {
-        let mut fields = MethodFields::new(GCLOUD, fields, &["configuration", DEFAULT_REGION])?;
+        let mut fields = MethodFields(fields);
         let choice = region_field(fields.take_given(DEFAULT_REGION))?;
         let requested = fields.take_given("configuration");
         let root = Root::resolve(&self.host.env).ok_or_else(|| {
@@ -646,33 +633,11 @@ impl Refusals {
     }
 }
 
-/// A method's fields, refused if any is unknown. An empty field is absent,
-/// except to [`MethodFields::take_given`].
+/// A method's fields. An empty field is absent, except to
+/// [`MethodFields::take_given`].
 struct MethodFields(HashMap<String, String>);
 
 impl MethodFields {
-    fn new(
-        method: &str,
-        fields: HashMap<String, String>,
-        known: &[&str],
-    ) -> Result<Self, PluginError> {
-        let mut unknown: Vec<&str> = fields
-            .keys()
-            .map(String::as_str)
-            .filter(|name| !known.contains(name))
-            .map(shown_name)
-            .collect();
-        if !unknown.is_empty() {
-            unknown.sort_unstable();
-            return Err(invalid_params(format!(
-                "{method} has no field {}; its fields are {}",
-                unknown.join(", "),
-                known.join(", ")
-            )));
-        }
-        Ok(Self(fields))
-    }
-
     fn take(&mut self, name: &str) -> Option<String> {
         self.take_given(name).filter(|value| !value.is_empty())
     }
@@ -1119,13 +1084,7 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
         Ok(SignInResult(session.identity()))
     }
 
-    async fn targets(&self, params: TargetsParams) -> Result<TargetsResult, PluginError> {
-        if params.level != PROJECT {
-            return Err(invalid_params(format!(
-                "targets has level {:?}; this plugin's only level is \"project\"",
-                params.level
-            )));
-        }
+    async fn targets(&self, _params: TargetsParams) -> Result<TargetsResult, PluginError> {
         let api = self.configured()?.api;
         let session = self.session()?;
         let origin = Origin::of(&session.credential);

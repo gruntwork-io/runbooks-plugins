@@ -72,15 +72,9 @@ pub(crate) struct Constraints {
 impl Constraints {
     /// # Errors
     ///
-    /// Kind `invalidParams` for a pin on a level other than `project`, or a
-    /// requirement other than `scopes`.
+    /// Kind `invalidParams` for a requirement other than `scopes`.
     pub(crate) fn parse(pins: &Pins, requirements: &[Requirement]) -> Result<Self, PluginError> {
         let mut problems = Vec::new();
-        for level in pins.keys().filter(|level| level.as_str() != PROJECT) {
-            problems.push(format!(
-                "pins has level {level:?}; this plugin's only level is \"project\""
-            ));
-        }
         let mut scopes = Vec::new();
         for requirement in requirements {
             match requirement {
