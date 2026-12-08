@@ -4,6 +4,7 @@
 
 use std::path::Path;
 
+use runbooks_plugin_transport::{MAX_QUOTED_CHARS, quoted};
 use serde_json::json;
 
 use crate::support::{App, CLOUD_PLATFORM, Grant, NOW, TestResult, at, detect, env_value, google};
@@ -247,6 +248,35 @@ async fn a_url_that_refuses_or_answers_no_token_is_named_without_its_address() -
         );
         assert_eq!(google.federation(), [format!("fetch {TOKEN_REQUEST_URL}")]);
     }
+    Ok(())
+}
+
+/// The field an answer lacks is named quoted and cut, whatever the document
+/// calls it.
+#[tokio::test]
+async fn a_missing_subject_token_field_is_named_quoted_and_cut() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = url_account(dir.path())?;
+    let field = "\u{1b}".repeat(8000);
+    let mut document: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+    *document
+        .pointer_mut("/credential_source/format/subject_token_field_name")
+        .ok_or("no field name")? = json!(field);
+    std::fs::write(&path, document.to_string())?;
+    let google = pool();
+    google.url(TOKEN_REQUEST_URL, Ok(json!({"count": 1}).to_string()));
+    let mut app = App::start(&[("GOOGLE_APPLICATION_CREDENTIALS", &path)], &google)?;
+    app.configure(&dir.path().join("state")).await?;
+    let error = app
+        .error("detect", detect(&json!([{"kind": "env"}])), "invalidParams")
+        .await?;
+    let message = at(&error, "/message");
+    let message = message.as_str().ok_or("message")?;
+    assert!(
+        message.len() < 2048 && message.contains(&quoted(&field, MAX_QUOTED_CHARS)),
+        "{}",
+        message.len()
+    );
     Ok(())
 }
 

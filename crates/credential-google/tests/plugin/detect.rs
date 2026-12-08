@@ -161,8 +161,23 @@ async fn a_prefix_reads_its_own_names_and_a_bad_one_is_refused_before_any_read()
         .and_then(Value::as_str)
         .unwrap_or_default();
     assert!(
-        message.contains("\"ci-\"") && message.contains("\"keychain\""),
+        message.contains("env prefix") && message.contains("named keychain"),
         "{message}"
+    );
+
+    let many: Vec<Value> = (0..20_000)
+        .map(|n| json!({"kind": "named", "name": format!("k{n}")}))
+        .collect();
+    let error = app
+        .error("detect", detect(&json!(many)), "invalidParams")
+        .await?;
+    let message = at(&error, "/message");
+    let message = message.as_str().ok_or("no message")?;
+    assert!(
+        message.len() < 16 * 1024 && message.ends_with(" and 19992 more"),
+        "{}: {}",
+        message.len(),
+        message.chars().take(200).collect::<String>()
     );
     Ok(())
 }
