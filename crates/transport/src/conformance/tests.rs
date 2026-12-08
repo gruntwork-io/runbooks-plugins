@@ -72,6 +72,16 @@ fn answer(
     let method = request.get("method").and_then(Value::as_str);
     let params = request.get("params").unwrap_or(&Value::Null);
     if method == Some("configure") {
+        let version_rule = if configured.is_some() {
+            Case::ConfigureAnotherProtocolVersion
+        } else {
+            Case::AnotherProtocolVersion
+        };
+        if params.pointer("/protocolVersion").and_then(Value::as_str) != Some(PROTOCOL_VERSION)
+            && keeps(fault, version_rule)
+        {
+            return Err(ErrorKind::UnsupportedProtocolVersion);
+        }
         configure(fault, params)?;
         match configured {
             Some(first) if first != params && keeps(fault, Case::ConfigureElsewhere) => {
@@ -152,11 +162,6 @@ fn answer(
 }
 
 fn configure(fault: Fault, params: &Value) -> Result<(), ErrorKind> {
-    if params.pointer("/protocolVersion").and_then(Value::as_str) != Some(PROTOCOL_VERSION)
-        && keeps(fault, Case::AnotherProtocolVersion)
-    {
-        return Err(ErrorKind::UnsupportedProtocolVersion);
-    }
     let object = |pointer| params.pointer(pointer).and_then(Value::as_object);
     let zero = object("/callTimeoutsMillis")
         .is_some_and(|limits| limits.values().any(|limit| limit.as_u64() == Some(0)));
