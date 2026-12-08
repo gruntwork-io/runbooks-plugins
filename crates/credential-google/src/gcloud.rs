@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use runbooks_plugin_transport::PluginError;
+use runbooks_plugin_transport::{DisplayName, PluginError};
 
 use crate::credential::{Document, MAX_DOCUMENT_BYTES, parse_document};
 use crate::files::{self, ReadError};
@@ -26,6 +26,10 @@ const MAX_CHOICES: usize = 999;
 /// The longest configuration name: `config_<name>` must fit a 255-byte file
 /// name.
 const MAX_CONFIGURATION_NAME_BYTES: usize = 248;
+/// The most bytes a [`Configuration::detail`] holds, so that the most
+/// configurations a field lists, with the longest names and settings, fit in
+/// one line. Google's longest project, region and zone names fit whole.
+const MAX_DETAIL_BYTES: usize = 96;
 
 /// gcloud's configuration directory.
 #[derive(Clone, Debug)]
@@ -242,6 +246,29 @@ impl Configuration {
         }
         configuration
     }
+
+    /// Its project, region and zone, each fit to show, cut to
+    /// [`MAX_DETAIL_BYTES`]. `None` when it sets none.
+    pub(crate) fn detail(&self) -> Option<String> {
+        let shown = |setting: &Option<String>| setting.as_deref().and_then(DisplayName::new);
+        let parts: Vec<String> = [
+            shown(&self.project).map(|project| format!("Project {project}")),
+            shown(&self.region).map(|region| region.to_string()),
+            shown(&self.zone).map(|zone| zone.to_string()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if parts.is_empty() {
+            return None;
+        }
+        let mut detail = parts.join(" · ");
+        if detail.len() > MAX_DETAIL_BYTES {
+            detail.truncate(detail.floor_char_boundary(MAX_DETAIL_BYTES - '…'.len_utf8()));
+            detail.push('…');
+        }
+        Some(detail)
+    }
 }
 
 #[cfg(test)]
@@ -304,6 +331,38 @@ mod tests {
                 zone: None,
             }
         );
+        Ok(())
+    }
+
+    fn detail_of(text: &str) -> Result<Option<String>, String> {
+        let name = ConfigurationName::parse("dev".to_owned())?;
+        Ok(Configuration::parse(name, text).detail())
+    }
+
+    /// The longest detail Google's names make, 94 bytes, is whole, as is one
+    /// of 96 bytes. One of 97 is cut to 96, ending in `…`.
+    #[test]
+    fn a_detail_is_whole_up_to_96_bytes() -> Result<(), String> {
+        let longest = "[core]\nproject = sandbox-1234-sandbox-1234-abcd\n[compute]\nregion = northamerica-northeast1\nzone = northamerica-northeast1-a\n";
+        assert_eq!(
+            detail_of(longest)?.as_deref(),
+            Some(
+                "Project sandbox-1234-sandbox-1234-abcd · northamerica-northeast1 · northamerica-northeast1-a"
+            )
+        );
+        let project = |a: usize| format!("[core]\nproject = {}\n", "a".repeat(a));
+        let whole = format!("Project {}", "a".repeat(88));
+        assert_eq!(detail_of(&project(88))?, Some(whole));
+        let cut = format!("Project {}…", "a".repeat(85));
+        assert_eq!(detail_of(&project(89))?, Some(cut));
+        Ok(())
+    }
+
+    #[test]
+    fn a_detail_is_cut_at_the_last_character_that_fits() -> Result<(), String> {
+        let text = format!("[core]\nproject = {}\n", "\u{1d11e}".repeat(300));
+        let cut = format!("Project {}…", "\u{1d11e}".repeat(21));
+        assert_eq!(detail_of(&text)?, Some(cut));
         Ok(())
     }
 

@@ -146,9 +146,9 @@ async fn without_a_region_of_its_own_a_profile_takes_the_default_region() -> Tes
     Ok(())
 }
 
-/// The `profile` field's choices, as (value, label).
-fn profile_choices(configured: &Value) -> Result<Vec<(String, String)>, Box<dyn Error>> {
-    let choices = configured
+/// The `profile` field's choices, as configure sent them.
+fn profile_choices(configured: &Value) -> Result<Vec<Value>, Box<dyn Error>> {
+    Ok(configured
         .pointer("/methods")
         .and_then(Value::as_array)
         .and_then(|methods| methods.iter().find(|m| m["name"] == "profile"))
@@ -158,20 +158,12 @@ fn profile_choices(configured: &Value) -> Result<Vec<(String, String)>, Box<dyn 
         .get("choices")
         .and_then(Value::as_array)
         .cloned()
-        .unwrap_or_default();
-    choices
-        .iter()
-        .map(|choice| {
-            Ok((
-                choice["value"].as_str().ok_or("value")?.to_owned(),
-                choice["label"].as_str().ok_or("label")?.to_owned(),
-            ))
-        })
-        .collect()
+        .unwrap_or_default())
 }
 
 /// As the block's Local Profile tab lists them: static keys, or a role with
-/// a source profile or credential source, once each, sorted. No other field
+/// a source profile or credential source, once each, sorted. Each choice is
+/// its name alone, with no detail and nothing unavailable. No other field
 /// lists choices, and never a secret one.
 #[tokio::test]
 async fn configure_lists_the_profiles_with_keys_or_a_role_as_the_profile_fields_choices()
@@ -212,9 +204,9 @@ role_arn = arn:aws:iam::123456789012:role/x
     let configured = app
         .ok("configure", configure_params(&json!({})), "configureResult")
         .await?;
-    let listed: Vec<(String, String)> = ["ci", "default", "deploy", "dev", "eks"]
+    let listed: Vec<Value> = ["ci", "default", "deploy", "dev", "eks"]
         .iter()
-        .map(|name| ((*name).to_owned(), (*name).to_owned()))
+        .map(|name| json!({"value": name, "label": name}))
         .collect();
     assert_eq!(profile_choices(&configured)?, listed);
 
@@ -289,7 +281,8 @@ async fn more_profiles_than_the_schema_allows_list_none() -> TestResult {
         let choices = profile_choices(&configured)?;
         assert_eq!(choices.len(), listed, "{count} profiles");
         if let (Some(first), Some(last)) = (choices.first(), choices.last()) {
-            assert_eq!((first.0.as_str(), last.0.as_str()), ("p0000", "p0999"));
+            let values = (first["value"].as_str(), last["value"].as_str());
+            assert_eq!(values, (Some("p0000"), Some("p0999")));
         }
     }
     Ok(())
@@ -793,7 +786,7 @@ async fn a_file_that_does_not_parse_names_its_line_and_never_its_values() -> Tes
     let configured = app
         .ok("configure", configure_params(&json!({})), "configureResult")
         .await?;
-    assert_eq!(profile_choices(&configured)?, Vec::new());
+    assert_eq!(profile_choices(&configured)?, Vec::<Value>::new());
     let error = app
         .fails("signIn", profile_sign_in("dev", &[])?, "invalidParams")
         .await?;

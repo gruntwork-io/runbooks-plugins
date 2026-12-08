@@ -95,9 +95,9 @@ async fn configure_offers_the_gcloud_method_and_named_sources() -> TestResult {
             "label": "gcloud Config",
             "fields": [
                 {"name": "configuration", "label": "gcloud configuration", "required": false, "secret": false, "choices": [
-                    {"value": "dev", "label": "dev (active)"},
+                    {"value": "dev", "label": "dev (active)", "detail": "Project sandbox-1234 · europe-west1 · europe-west1-b"},
                     {"value": "", "label": "No configuration"},
-                    {"value": "default", "label": "default"},
+                    {"value": "default", "label": "default", "detail": "Project quota-5678"},
                 ]},
                 {"name": "defaultRegion", "label": "Default Region", "required": false, "secret": false},
             ],
@@ -106,11 +106,19 @@ async fn configure_offers_the_gcloud_method_and_named_sources() -> TestResult {
 
     // Each configure reads gcloud's configurations again.
     let configurations = std::path::Path::new(&root).join("configurations");
-    std::fs::write(configurations.join("config_later"), "[core]\n")?;
+    std::fs::write(
+        configurations.join("config_later"),
+        "[compute]\nzone = us-east1-b\n",
+    )?;
+    std::fs::write(configurations.join("config_empty"), "[core]\n")?;
     let offered = app.configure(&dir.path().join("state")).await?;
     assert_eq!(
         at(&offered, "/methods/2/fields/0/choices/3"),
-        json!({"value": "later", "label": "later"})
+        json!({"value": "empty", "label": "empty"})
+    );
+    assert_eq!(
+        at(&offered, "/methods/2/fields/0/choices/4"),
+        json!({"value": "later", "label": "later", "detail": "us-east1-b"})
     );
     Ok(())
 }
@@ -120,19 +128,14 @@ async fn configure_offers_the_gcloud_method_and_named_sources() -> TestResult {
 /// because gcloud's active configuration doesn't exist, the identity warns.
 #[tokio::test]
 async fn the_first_configuration_choice_is_what_an_untouched_field_uses() -> TestResult {
-    let active = |name: &str| json!({"value": name, "label": format!("{name} (active)")});
+    let active =
+        json!({"value": "default", "label": "default (active)", "detail": "Project sandbox-1234"});
     let none = json!({"value": "", "label": "No configuration"});
     let missing = |quoted: &str| json!([{"message": format!("gcloud's active configuration {quoted} doesn't exist, so this sign-in uses the Application Default Credentials with no configuration.")}]);
     let long = format!("{}\n", "a".repeat(300));
     for (variable, active_config, removed, first, warnings) in [
-        (
-            Some("default"),
-            "dev\n",
-            None,
-            active("default"),
-            Value::Null,
-        ),
-        (None, "", None, active("default"), Value::Null),
+        (Some("default"), "dev\n", None, active.clone(), Value::Null),
+        (None, "", None, active.clone(), Value::Null),
         (None, "", Some("config_default"), none.clone(), Value::Null),
         (None, "gone\n", None, none.clone(), missing(r#""gone""#)),
         (
@@ -240,11 +243,12 @@ async fn without_configurations_the_field_offers_only_no_configuration() -> Test
 }
 
 /// A configuration set up for another account than the Application Default
-/// Credentials sign in as names it, escaped and cut. When Google refuses, or
-/// doesn't say who they are within 5 s, none is named. With no configuration
-/// set up for an account, Google isn't asked.
+/// Credentials sign in as is unavailable, naming the account escaped and cut,
+/// and signing in with it is refused. When Google refuses, or doesn't say who
+/// they are within 5 s, none is unavailable. With no configuration set up for
+/// an account, Google isn't asked.
 #[tokio::test(start_paused = true)]
-async fn a_configuration_set_up_for_another_account_names_it() -> TestResult {
+async fn a_configuration_set_up_for_another_account_is_unavailable() -> TestResult {
     let dir = tempfile::tempdir()?;
     let root = gcloud_root(dir.path(), Some(USER_ADC))?;
     let root = std::path::Path::new(&root);
@@ -256,20 +260,19 @@ async fn a_configuration_set_up_for_another_account_names_it() -> TestResult {
     )?;
     std::fs::write(root.join("active_config"), "other\n")?;
     let env = [("CLOUDSDK_CONFIG", root.to_str().ok_or("utf-8")?)];
-    let named = format!(
-        r#"other (active, another account: "ana\"{}…")"#,
-        "a".repeat(59)
-    );
+    let unavailable = format!(r#"Set up for another account: "ana\"{}…""#, "a".repeat(59));
+    let marked = json!({"value": "other", "label": "other (active)", "unavailable": unavailable});
+    let unmarked = json!({"value": "other", "label": "other (active)"});
     let refused = google();
     refused.grant(USER_REFRESH_TOKEN, Err(OAuthError::InvalidGrant));
     let (no_token, no_info) = (google(), google());
     no_token.stall(Call::Token);
     no_info.stall(Call::TokenInfo);
     for (google, other, waited) in [
-        (google(), named.as_str(), 0),
-        (refused, "other (active)", 0),
-        (no_token, "other (active)", 5),
-        (no_info, "other (active)", 5),
+        (google(), &marked, 0),
+        (refused, &unmarked, 0),
+        (no_token, &unmarked, 5),
+        (no_info, &unmarked, 5),
     ] {
         let mut app = App::start(&env, &google)?;
         let started = Instant::now();
@@ -278,13 +281,18 @@ async fn a_configuration_set_up_for_another_account_names_it() -> TestResult {
         assert_eq!(
             at(&offered, "/methods/2/fields/0/choices"),
             json!([
-                {"value": "other", "label": other},
+                other,
                 {"value": "", "label": "No configuration"},
-                {"value": "default", "label": "default"},
-                {"value": "dev", "label": "dev"},
+                {"value": "default", "label": "default", "detail": "Project quota-5678"},
+                {"value": "dev", "label": "dev", "detail": "Project sandbox-1234 · europe-west1 · europe-west1-b"},
             ])
         );
     }
+
+    let mut app = App::start(&env, &google())?;
+    app.configure(&dir.path().join("state")).await?;
+    let other = sign_in("gcloud", &json!({"configuration": "other"}));
+    app.error("signIn", other, "notSignedIn").await?;
 
     for name in ["config_other", "config_dev"] {
         std::fs::write(configurations.join(name), "")?;
@@ -296,22 +304,56 @@ async fn a_configuration_set_up_for_another_account_names_it() -> TestResult {
     Ok(())
 }
 
-/// The most configurations gcloud lists, with the longest names, each set up
-/// for another account, still fit in one line.
+/// A detail holds no control characters, and every other character as the
+/// configuration file holds it.
 #[tokio::test]
-async fn the_most_configurations_set_up_for_other_accounts_fit_in_a_line() -> TestResult {
+async fn a_detail_drops_control_characters_and_keeps_the_rest() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let root = gcloud_root(dir.path(), None)?;
+    let kept = "\"\\é\u{1d11e}\u{202e}\u{2066}\u{200b}\u{feff}\u{2028}";
+    std::fs::write(
+        std::path::Path::new(&root).join("configurations/config_dev"),
+        format!("[core]\nproject = a\u{1b}[31m\t\r\u{7f}\u{85}{kept}b\n"),
+    )?;
+    let mut app = App::start(&[("CLOUDSDK_CONFIG", &root)], &google())?;
+    let offered = app.configure(&dir.path().join("state")).await?;
+    assert_eq!(
+        at(&offered, "/methods/2/fields/0/choices/0/detail"),
+        json!(format!("Project a[31m{kept}b"))
+    );
+    Ok(())
+}
+
+/// The most configurations a field lists, each with the longest name, set up
+/// for another account, and with the costliest detail, still fit in one line.
+/// The costliest detail is 96 `"`: each takes two bytes in JSON, and one that
+/// fits whole has no `Project ` or `…` to take room from it.
+#[tokio::test]
+async fn the_most_configurations_with_the_longest_settings_fit_in_a_line() -> TestResult {
     let dir = tempfile::tempdir()?;
     let root = gcloud_root(dir.path(), Some(USER_ADC))?;
-    let configurations = std::path::Path::new(&root).join("configurations");
-    let other = format!("[core]\naccount = {}\n", "\u{1d11e}".repeat(300));
-    for i in 0..997 {
+    let root = std::path::Path::new(&root);
+    let configurations = root.join("configurations");
+    for file in ["config_dev", "config_default"] {
+        std::fs::remove_file(configurations.join(file))?;
+    }
+    let quotes = "\"".repeat(96);
+    let other = format!(
+        "[core]\naccount = {}\n[compute]\nregion = {quotes}\n",
+        "\u{1d11e}".repeat(300)
+    );
+    for i in 0..999 {
         std::fs::write(configurations.join(format!("config_c{i:0>247}")), &other)?;
     }
-    let google = google();
-    let mut app = App::start(&[("CLOUDSDK_CONFIG", root.as_str())], &google)?;
+    std::fs::write(root.join("active_config"), format!("c{:0>247}\n", 0))?;
+    let env = [("CLOUDSDK_CONFIG", root.to_str().ok_or("utf-8")?)];
+    let mut app = App::start(&env, &google())?;
     let offered = app.configure(&dir.path().join("state")).await?;
     let choices = at(&offered, "/methods/2/fields/0/choices");
     assert_eq!(choices.as_array().map(Vec::len), Some(1000));
+    let active = at(&choices, "/0");
+    assert!(active.get("unavailable").is_some(), "{active}");
+    assert_eq!(at(&active, "/detail"), json!(quotes));
     Ok(())
 }
 

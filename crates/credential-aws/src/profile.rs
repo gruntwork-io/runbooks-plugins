@@ -135,7 +135,9 @@ pub(crate) fn choices(profiles: &Profiles) -> Vec<FieldChoicesItem> {
         .filter(|name| profiles.get(name).is_some_and(usable))
         .take(MAX_CHOICES + 1)
         .map(|name| FieldChoicesItem {
+            detail: None,
             label: name.to_owned(),
+            unavailable: None,
             value: name.to_owned(),
         })
         .collect();
