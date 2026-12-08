@@ -136,7 +136,7 @@ pub(crate) struct Session {
     pub(crate) method: String,
     pub(crate) principal: String,
     pub(crate) kind: IdentityKind,
-    pub(crate) project: Option<ChosenProject>,
+    pub(crate) project: ProjectChoice,
     pub(crate) pinned_project: Option<String>,
     /// Only a bare access token expires: every document refreshes itself.
     pub(crate) expires_at: Option<OffsetDateTime>,
@@ -144,6 +144,16 @@ pub(crate) struct Session {
     pub(crate) zone: Option<String>,
     pub(crate) configuration: Option<ConfigurationName>,
     pub(crate) warning: Option<String>,
+}
+
+/// What the optional project level holds.
+#[derive(Clone, Debug)]
+pub(crate) enum ProjectChoice {
+    /// Not chosen yet.
+    Open,
+    /// Runs use no project.
+    NoProject,
+    Chosen(ChosenProject),
 }
 
 /// The project runs use.
@@ -205,8 +215,10 @@ impl<A: GoogleApi> Prover<'_, A> {
             .or(candidate.project)
             .or_else(|| credential.own_project());
         let project = match project_id {
-            None => None,
-            Some(id) => Some(self.project(&token, id, constraints, &principal).await?),
+            None => ProjectChoice::Open,
+            Some(id) => {
+                ProjectChoice::Chosen(self.project(&token, id, constraints, &principal).await?)
+            }
         };
         let expires_at = match credential_type {
             CredentialType::AccessToken => info
@@ -428,13 +440,17 @@ fn listed(scopes: &[String]) -> String {
 impl Session {
     pub(crate) fn identity(&self) -> Identity {
         let mut targets = HashMap::new();
-        if let Some(project) = &self.project {
-            targets.insert(PROJECT.to_owned(), Some(project.target.clone()));
+        let mut project_warning = None;
+        match &self.project {
+            ProjectChoice::Open => {}
+            ProjectChoice::NoProject => {
+                targets.insert(PROJECT.to_owned(), None);
+            }
+            ProjectChoice::Chosen(project) => {
+                targets.insert(PROJECT.to_owned(), Some(project.target.clone()));
+                project_warning = project.warning.as_ref();
+            }
         }
-        let project_warning = self
-            .project
-            .as_ref()
-            .and_then(|project| project.warning.as_ref());
         Identity {
             expires_at: self.expires_at.map(Timestamp::from),
             kind: self.kind,
@@ -470,7 +486,7 @@ impl Session {
             (Credential::Document(_), Some(path)) => set(&CREDENTIAL_FILE_VARS, path, File, BOTH),
             (Credential::Document(_), None) => {}
         }
-        if let Some(project) = &self.project {
+        if let ProjectChoice::Chosen(project) = &self.project {
             set(&PROJECT_VARS, &project.target.id, Plain, BOTH);
         }
         if !self.principal.is_empty() {
