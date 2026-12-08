@@ -149,7 +149,7 @@ pub(crate) struct Session {
 /// What the optional project level holds.
 #[derive(Clone, Debug)]
 pub(crate) enum ProjectChoice {
-    /// Not chosen yet: Runbooks asks for one.
+    /// Not chosen yet.
     Open,
     /// Runs use no project.
     NoProject,
