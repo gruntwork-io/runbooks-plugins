@@ -70,6 +70,7 @@ pub struct AwsPlugin<A, C> {
     connect: Connect<A>,
     clock: C,
     env: Environment,
+    os: Os,
     state: Mutex<State<A>>,
 }
 
@@ -192,12 +193,14 @@ fn ready(ready: Ready) -> (Session, Identity) {
 impl<A: Aws, C: Clock> AwsPlugin<A, C> {
     /// `connect` makes the [`Aws`] the plugin calls from what `configure`
     /// says of the network. `env` is the environment the `env` detection
-    /// source reads.
-    pub fn new(connect: Connect<A>, clock: C, env: Environment) -> Self {
+    /// source reads. `os` decides which of `env`'s variables give the home
+    /// directory the profile files are under.
+    pub fn new(connect: Connect<A>, clock: C, env: Environment, os: Os) -> Self {
         Self {
             connect,
             clock,
             env,
+            os,
             state: Mutex::new(State {
                 configured: None,
                 generation: 0,
@@ -343,7 +346,7 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
         &self,
         sign_in: &ProfileSignIn,
     ) -> Result<(profile::Plan, Region), PluginError> {
-        let profiles = read_profiles(profile::file_env(&self.env), Os::real())
+        let profiles = read_profiles(profile::file_env(&self.env), self.os)
             .await
             .map_err(|e| invalid_params(&format!("{e}: fix the line it names")))?;
         let plan = profile::plan(&profiles, &sign_in.name, &self.env, self.clock.now())
@@ -701,7 +704,7 @@ impl<A: Aws, C: Clock> CredentialPlugin for AwsPlugin<A, C> {
             NetworkError::NoCertificate | NetworkError::BadCertificate => unusable_ca_bundle(),
             NetworkError::Proxy => refused_proxy(),
         })?;
-        let choices = match read_profiles(profile::file_env(&self.env), Os::real()).await {
+        let choices = match read_profiles(profile::file_env(&self.env), self.os).await {
             Ok(profiles) => profile::choices(&profiles),
             Err(_unparsed) => Vec::new(),
         };
