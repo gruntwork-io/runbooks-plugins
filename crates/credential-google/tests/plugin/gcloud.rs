@@ -304,33 +304,37 @@ async fn a_configuration_set_up_for_another_account_is_unavailable() -> TestResu
     Ok(())
 }
 
-/// The most configurations gcloud lists, with the longest names, each set up
-/// for another account and with the longest settings, still fit in one line.
-/// Each detail drops control characters and is cut short.
+/// The most configurations a field lists, each with the longest name, set up
+/// for another account, and with the costliest detail, still fit in one line.
+/// A `"` takes two bytes in JSON, and a detail without a project has no
+/// `Project ` to take room from it.
 #[tokio::test]
 async fn the_most_configurations_with_the_longest_settings_fit_in_a_line() -> TestResult {
     let dir = tempfile::tempdir()?;
     let root = gcloud_root(dir.path(), Some(USER_ADC))?;
-    let configurations = std::path::Path::new(&root).join("configurations");
-    let setting = format!("\u{1b}{}", "\"".repeat(300));
+    let root = std::path::Path::new(&root);
+    let configurations = root.join("configurations");
+    for file in ["config_dev", "config_default"] {
+        std::fs::remove_file(configurations.join(file))?;
+    }
+    let quotes = "\"".repeat(300);
     let other = format!(
-        "[core]\naccount = {}\nproject = {setting}\n[compute]\nregion = {setting}\nzone = {setting}\n",
+        "[core]\naccount = {}\n[compute]\nregion = {quotes}\nzone = {quotes}\n",
         "\u{1d11e}".repeat(300)
     );
-    for i in 0..997 {
+    for i in 0..999 {
         std::fs::write(configurations.join(format!("config_c{i:0>247}")), &other)?;
     }
-    let google = google();
-    let mut app = App::start(&[("CLOUDSDK_CONFIG", root.as_str())], &google)?;
+    std::fs::write(root.join("active_config"), format!("c{:0>247}\n", 0))?;
+    let env = [("CLOUDSDK_CONFIG", root.to_str().ok_or("utf-8")?)];
+    let mut app = App::start(&env, &google())?;
     let offered = app.configure(&dir.path().join("state")).await?;
     let choices = at(&offered, "/methods/2/fields/0/choices");
     assert_eq!(choices.as_array().map(Vec::len), Some(1000));
-    let longest = at(&choices, "/2");
-    assert!(longest.get("unavailable").is_some(), "{longest}");
-    let detail = at(&longest, "/detail");
-    let detail = detail.as_str().ok_or("no detail")?;
-    assert!(detail.ends_with('…'), "{detail}");
-    assert!(!detail.chars().any(char::is_control), "{detail:?}");
+    let active = at(&choices, "/0");
+    assert!(active.get("unavailable").is_some(), "{active}");
+    let detail = format!("{}…", "\"".repeat(93));
+    assert_eq!(at(&active, "/detail"), json!(detail));
     Ok(())
 }
 
