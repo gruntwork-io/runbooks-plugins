@@ -182,7 +182,7 @@ async fn without_a_default_region_field_a_run_gets_the_blocks() -> TestResult {
         .account(ACCOUNT, "Production", &["deploy"])?
         .role_keys(ACCOUNT, "deploy", vec![Ok(keys("ASIASSO", IN_AN_HOUR))])
         .caller("ASIASSO", ACCOUNT, SSO_ARN)?;
-    let mut app = App::serving(aws.clone(), Environment::default())?;
+    let mut app = App::serving(aws.clone(), Environment::default(), Os::Unix)?;
     app.wait = PAUSED_WAIT;
     app.ok(
         "configure",
