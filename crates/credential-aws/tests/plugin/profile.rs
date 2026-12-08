@@ -525,14 +525,15 @@ region = us-gov-east-1
 
 /// Signing in again reads the same file, so only a new token there helps.
 #[tokio::test]
-async fn an_expired_or_refused_web_identity_token_names_its_file() -> TestResult {
+async fn an_expired_or_refused_web_identity_token_names_its_file_and_role() -> TestResult {
     let tokens = tempfile::tempdir()?;
     let token_file = tokens.path().join("token");
     fs::write(&token_file, "test-oidc-token")?;
+    let role = format!("{OPS_ROLE}\u{1b}[2J{}", "r".repeat(300));
     let config = format!(
         "
 [profile ci]
-role_arn = {OPS_ROLE}
+role_arn = {role}
 web_identity_token_file = {}
 ",
         token_file.display()
@@ -540,7 +541,7 @@ web_identity_token_file = {}
     let (_home, env) = home(&config, "", &[])?;
     let sts = |kind, detail| Err(AwsError::new(Service::Sts, kind, detail));
     let aws = FakeAws::default().assumes(
-        OPS_ROLE,
+        &role,
         vec![
             sts(
                 AwsErrorKind::Expired,
@@ -554,12 +555,14 @@ web_identity_token_file = {}
     );
     let mut app = App::start(aws, env).await?;
     let file = token_file.display().to_string();
+    // The role shows its first 256 characters, the escaped ESC taking 6.
+    let refused = format!(
+        "while assuming role \"{OPS_ROLE}\\u{{1b}}[2J{}…\" in us-east-1 (IDPRejectedClaim: Incorrect token audience): write a new token there, or check that the role's trust policy accepts its claims",
+        "r".repeat(256 - OPS_ROLE.len() - 9)
+    );
     for (kind, says) in [
         ("expired", "write a new token there, then sign in again"),
-        (
-            "accessDenied",
-            "check that the role's trust policy accepts its claims",
-        ),
+        ("accessDenied", refused.as_str()),
     ] {
         let error = app
             .fails("signIn", profile_sign_in("ci", &[])?, kind)
@@ -816,11 +819,21 @@ async fn a_missing_profile_shows_the_name_files_and_first_ten_profiles_escaped_a
         .fails("signIn", profile_sign_in(&name, &[])?, "invalidParams")
         .await?;
     let shown = message(&error)?;
+    // An escaped ESC takes 6 of the 64 characters, "[2J" 3 more.
     assert!(
-        shown.starts_with("there is no AWS profile \"\\u{1b}[2Jz"),
+        shown.starts_with(&format!(
+            "there is no AWS profile \"\\u{{1b}}[2J{}…\" in /abs/\\u{{1b}}[2Jy",
+            "z".repeat(55)
+        )),
         "{shown}"
     );
-    assert!(shown.contains(" in /abs/\\u{1b}[2Jy"), "{shown}");
+    assert!(
+        shown.contains(&format!(
+            ": the profiles are \"a{}…\", \"p01\"",
+            "x".repeat(63)
+        )),
+        "{shown}"
+    );
     assert!(shown.ends_with(", \"p09\" and 3 more"), "{shown}");
     assert!(shown.chars().count() < 2_000, "{shown}");
     Ok(())
@@ -911,7 +924,7 @@ region = us-gov-east-1
         .await?;
     let error = app.fails("env", json!({}), "network").await?;
     assert!(
-        message(&error)?.contains(&format!("assuming role {DEPLOY_ROLE}")),
+        message(&error)?.contains(&format!("assuming role \"{DEPLOY_ROLE}\" in ")),
         "{error}"
     );
     assert_eq!(aws.sso_log().len(), 2);
