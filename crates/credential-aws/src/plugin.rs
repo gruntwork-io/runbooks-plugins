@@ -378,13 +378,7 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
             .aws
             .assume_role_with_web_identity(&request, home)
             .await
-            .map_err(|e| {
-                error::web_identity(
-                    &e,
-                    web,
-                    &format!("assuming role {} in {home}", request.role_arn),
-                )
-            })
+            .map_err(|e| error::web_identity(&e, web, &assuming(&request.role_arn, home)))
     }
 
     /// Assumes a detected web identity's role in the partition of `region`,
@@ -432,9 +426,7 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
                 .aws
                 .assume_role(&credentials, role, &home)
                 .await
-                .map_err(|e| {
-                    error::aws(&e, &format!("assuming role {} in {home}", role.role_arn))
-                })?;
+                .map_err(|e| error::aws(&e, &assuming(&role.role_arn, &home)))?;
         }
         let mut ready = self
             .check(
@@ -619,6 +611,14 @@ fn not_signed_in() -> PluginError {
     PluginError::new(
         ErrorKind::NotSignedIn,
         "not signed in to AWS: sign in first",
+    )
+}
+
+/// What a failed role assumption was doing, for its error.
+fn assuming(role_arn: &str, home: &Region) -> String {
+    format!(
+        "assuming role {} in {home}",
+        quoted(role_arn, MAX_QUOTED_CHARS)
     )
 }
 
