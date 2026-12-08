@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use runbooks_plugin_transport::PluginError;
+use runbooks_plugin_transport::{PluginError, shown_path};
 
 use crate::credential::{Document, MAX_DOCUMENT_BYTES, parse_document};
 use crate::files::{self, AbsolutePath, ReadError};
@@ -153,14 +153,14 @@ impl Root {
             Err(error) => {
                 return Err(invalid_params(format!(
                     "The Application Default Credentials file {}: the file {error}",
-                    path.display()
+                    shown_path(&path)
                 )));
             }
         };
         parse_document(text).map(Some).map_err(|error| {
             invalid_params(format!(
                 "The Application Default Credentials file {} {error}. Run: {ADC_LOGIN}",
-                path.display()
+                shown_path(&path)
             ))
         })
     }

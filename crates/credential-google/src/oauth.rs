@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use reqwest::Url;
 use runbooks_plugin_protocol::credential::{ErrorKind, MethodUnavailable};
-use runbooks_plugin_transport::{PluginError, Prompts};
+use runbooks_plugin_transport::{PluginError, Prompts, shown_path};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -169,12 +169,12 @@ async fn read_client_file(
     let text = files::read_text(&path, MAX_CLIENT_FILE_BYTES)
         .await
         .map_err(|error: ReadError| {
-            invalid_params(format!("{what} {}: the file {error}", path.display()))
+            invalid_params(format!("{what} {}: the file {error}", shown_path(&path)))
         })?;
     parse_client(&text).map_err(|problem| {
         invalid_params(format!(
             "{what} {} {problem}. Download a Desktop app client's JSON from the Google Cloud console.",
-            path.display()
+            shown_path(&path)
         ))
     })
 }
