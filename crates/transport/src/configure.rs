@@ -136,7 +136,7 @@ mod tests {
     async fn a_ca_bundle_is_its_bytes_up_to_1_mib() -> Result<(), Box<dyn Error>> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("ca.pem");
-        let mut pem = [b"# Autorit\xe9\r\n".as_slice(), BEGIN, b"\r\n"].concat();
+        let mut pem = [b"# Autorit\xe9\r\n".as_slice(), BEGIN, b" \t\r\n"].concat();
         pem.resize(1024 * 1024, b'A');
         fs::write(&path, &pem)?;
         assert_eq!(read_ca_bundle(&path).await?, pem);
