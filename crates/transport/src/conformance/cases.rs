@@ -18,6 +18,7 @@ pub(super) enum Case {
     UnusableProxy,
     ConfigureAgain,
     ConfigureElsewhere,
+    ConfigureAnotherProtocolVersion,
     MissingCaBundle,
     CaBundleDirectory,
     CaBundleWithoutCertificate,
@@ -34,7 +35,7 @@ pub(super) enum Case {
     SignOutBeforeSignIn,
 }
 
-pub(super) const CASES: [Case; 22] = [
+pub(super) const CASES: [Case; 23] = [
     Case::AnotherProtocolVersion,
     Case::BeforeConfigure,
     Case::UnknownSetting,
@@ -43,6 +44,7 @@ pub(super) const CASES: [Case; 22] = [
     Case::UnusableProxy,
     Case::ConfigureAgain,
     Case::ConfigureElsewhere,
+    Case::ConfigureAnotherProtocolVersion,
     Case::MissingCaBundle,
     Case::CaBundleDirectory,
     Case::CaBundleWithoutCertificate,
@@ -90,6 +92,11 @@ impl Case {
                 plugin.configure().await?;
                 let elsewhere = json!(text(&plugin.dir.join("elsewhere"))?);
                 refuses_configure(plugin, ("stateDir", elsewhere), INVALID).await
+            }
+            Self::ConfigureAnotherProtocolVersion => {
+                plugin.configure().await?;
+                let version = ("protocolVersion", json!("2"));
+                refuses_configure(plugin, version, ErrorKind::UnsupportedProtocolVersion).await
             }
             Self::MissingCaBundle => {
                 let missing = plugin.dir.join("missing.pem");
@@ -146,6 +153,7 @@ async fn unusable_proxy(plugin: &mut Plugin) -> Result<(), Failure> {
     for proxy in [
         "proxy.example.com:3128",
         "socks5://proxy.example.com:1080",
+        "ftp://proxy.example.com:21",
         "http://",
         "http://proxy.example.com:99999",
         "http://proxy.example.com:notaport",
