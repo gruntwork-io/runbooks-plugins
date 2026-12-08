@@ -212,7 +212,7 @@ async fn a_missing_active_configuration_and_an_unreadable_project_both_warn() ->
         at(&signed_in, "/result/warnings"),
         json!([
             {"message": "gcloud's active configuration \"gone\" doesn't exist, so this sign-in uses the Application Default Credentials with no configuration."},
-            {"message": format!("{USER_EMAIL} can't read project \"locked-9999\": commands that use it may be refused.")},
+            {"message": format!("\"{USER_EMAIL}\" can't read project \"locked-9999\": commands that use it may be refused.")},
         ]),
         "{signed_in}"
     );
