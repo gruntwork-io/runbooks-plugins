@@ -384,10 +384,22 @@ fn read_request(stream: impl Read) -> io::Result<Head> {
 /// the environment, and configures it with the `network` params, such as
 /// `proxy`.
 async fn start(dir: &Path, network: &[(&str, &str)]) -> TestResult<App> {
-    let mut app = App::serving(GooglePlugin::new(
+    let params = configure_params(dir, network)?;
+    let mut app = serving()?;
+    app.ok("configure", "configureResult", params).await?;
+    Ok(app)
+}
+
+fn serving() -> TestResult<App> {
+    App::serving(GooglePlugin::new(
         host(&[("GOOGLE_OAUTH_ACCESS_TOKEN", BARE_TOKEN)]),
         Box::new(HttpApi::new),
-    ))?;
+    ))
+}
+
+/// `configure`'s params, with a `stateDir` under `dir` and the `network`
+/// params.
+fn configure_params(dir: &Path, network: &[(&str, &str)]) -> TestResult<Value> {
     let state_dir = dir.join("state");
     let mut params = Map::from_iter([
         ("protocolVersion".to_owned(), json!(PROTOCOL_VERSION)),
@@ -403,9 +415,33 @@ async fn start(dir: &Path, network: &[(&str, &str)]) -> TestResult<App> {
             .iter()
             .map(|(name, value)| ((*name).to_owned(), json!(value))),
     );
-    app.ok("configure", "configureResult", Value::Object(params))
-        .await?;
-    Ok(app)
+    Ok(Value::Object(params))
+}
+
+/// A CA bundle past 1 MiB is refused even when it holds a CA the plugin
+/// could use, and so is a FIFO, whose read would wait for a writer.
+#[tokio::test]
+async fn configure_refuses_a_ca_bundle_past_1_mib_or_that_is_no_regular_file() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    make_certificates(dir.path())?;
+    let mut pem = fs::read(dir.path().join("ca.pem"))?;
+    pem.resize(1024 * 1024 + 1, b'\n');
+    let large = dir.path().join("large.pem");
+    fs::write(&large, pem)?;
+    let mut refused = vec![large];
+    if cfg!(unix) {
+        let fifo = dir.path().join("fifo.pem");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status()?;
+        assert!(made.success(), "mkfifo: {made}");
+        refused.push(fifo);
+    }
+    for bundle in refused {
+        let bundle = bundle.to_str().ok_or("a temp dir is UTF-8")?;
+        let params = configure_params(dir.path(), &[("caBundleFile", bundle)])?;
+        let mut app = serving()?;
+        app.error("configure", params, "invalidParams").await?;
+    }
+    Ok(())
 }
 
 /// A CA bundle is bytes: a comment that is not UTF-8 is not refused.
