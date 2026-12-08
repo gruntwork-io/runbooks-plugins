@@ -157,8 +157,19 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let indented = dir.path().join("indented.pem");
         fs::write(&indented, [b"x".as_slice(), BEGIN, b"\n"].concat())?;
-        let followed = dir.path().join("followed.pem");
-        fs::write(&followed, [BEGIN, b"x\n"].concat())?;
+        let not_exact = [
+            ("followed.pem", [BEGIN, b"x\n"].concat()),
+            (
+                "space-indented.pem",
+                [b" ".as_slice(), BEGIN, b"\n"].concat(),
+            ),
+            (
+                "bom.pem",
+                [b"\xef\xbb\xbf".as_slice(), BEGIN, b"\n"].concat(),
+            ),
+            ("lowercase.pem", BEGIN.to_ascii_lowercase()),
+            ("nbsp.pem", [BEGIN, "\u{a0}\n".as_bytes()].concat()),
+        ];
         let empty = dir.path().join("empty.pem");
         fs::write(&empty, "")?;
         let missing = dir.path().join("missing.pem");
@@ -166,10 +177,18 @@ mod tests {
             (missing.as_path(), "does not exist"),
             (dir.path(), "not a regular file"),
             (indented.as_path(), "holds no PEM certificate"),
-            (followed.as_path(), "holds no PEM certificate"),
             (empty.as_path(), "holds no PEM certificate"),
         ] {
             assert_refused(read_ca_bundle(path).await.as_ref().err(), path, why);
+        }
+        for (name, pem) in not_exact {
+            let path = dir.path().join(name);
+            fs::write(&path, pem)?;
+            assert_refused(
+                read_ca_bundle(&path).await.as_ref().err(),
+                &path,
+                "holds no PEM certificate",
+            );
         }
         Ok(())
     }
