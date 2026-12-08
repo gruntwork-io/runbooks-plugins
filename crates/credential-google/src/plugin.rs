@@ -20,6 +20,7 @@ use runbooks_plugin_transport::{
 };
 use serde_json::Map;
 use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use tokio::time::timeout;
 
 use crate::Secret;
@@ -1129,6 +1130,15 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
     async fn env(&self) -> Result<EnvResult, PluginError> {
         let state_dir = self.configured()?.state_dir;
         let session = self.session()?;
+        if let Some(expired) = session.expires_at.filter(|at| *at <= (self.host.now)()) {
+            let at = expired
+                .format(&Rfc3339)
+                .unwrap_or_else(|_unformattable| expired.to_string());
+            return Err(PluginError::new(
+                ErrorKind::Expired,
+                format!("This access token expired at {at}. Sign in again."),
+            ));
+        }
         let file = match &session.credential {
             Credential::AccessToken(_) => None,
             Credential::Document(document) => {
