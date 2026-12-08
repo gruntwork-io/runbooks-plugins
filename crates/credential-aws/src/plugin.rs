@@ -13,7 +13,7 @@ use runbooks_plugin_protocol::credential::{
 };
 use runbooks_plugin_transport::{
     CredentialPlugin, DisplayName, MAX_QUOTED_CHARS, PluginError, Prompts, quoted, read_ca_bundle,
-    refused_proxy, unusable_ca_bundle,
+    refused_proxy, shown_path, unusable_ca_bundle,
 };
 use serde_json::Map;
 use time::OffsetDateTime;
@@ -378,13 +378,7 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
             .aws
             .assume_role_with_web_identity(&request, home)
             .await
-            .map_err(|e| {
-                error::web_identity(
-                    &e,
-                    web,
-                    &format!("assuming role {} in {home}", request.role_arn),
-                )
-            })
+            .map_err(|e| error::web_identity(&e, web, &assuming(&request.role_arn, home)))
     }
 
     /// Assumes a detected web identity's role in the partition of `region`,
@@ -432,9 +426,7 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
                 .aws
                 .assume_role(&credentials, role, &home)
                 .await
-                .map_err(|e| {
-                    error::aws(&e, &format!("assuming role {} in {home}", role.role_arn))
-                })?;
+                .map_err(|e| error::aws(&e, &assuming(&role.role_arn, &home)))?;
         }
         let mut ready = self
             .check(
@@ -622,6 +614,14 @@ fn not_signed_in() -> PluginError {
     )
 }
 
+/// What a failed role assumption was doing, for its error.
+fn assuming(role_arn: &str, home: &Region) -> String {
+    format!(
+        "assuming role {} in {home}",
+        quoted(role_arn, MAX_QUOTED_CHARS)
+    )
+}
+
 /// The OIDC token in a web identity's file, without the whitespace around
 /// it. The plugin's working directory is not the person's, so a relative
 /// path is refused.
@@ -630,7 +630,7 @@ async fn read_web_identity_token(web: &WebIdentity) -> Result<Secret, PluginErro
         invalid_params(&format!(
             "{} {} {why}",
             web.setting(),
-            web.token_file().display()
+            shown_path(web.token_file())
         ))
     };
     if !web.token_file().is_absolute() {
