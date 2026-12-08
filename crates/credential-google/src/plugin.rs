@@ -16,7 +16,7 @@ use runbooks_plugin_protocol::credential::{
 };
 use runbooks_plugin_transport::{
     CredentialPlugin, MAX_QUOTED_CHARS, OwnerOnly, PluginError, Prompts, quoted, read_ca_bundle,
-    refused_proxy, shown_name, unusable_ca_bundle,
+    refused_proxy, shown_name, shown_path, unusable_ca_bundle,
 };
 use serde_json::Map;
 use time::OffsetDateTime;
@@ -355,7 +355,7 @@ impl<A: GoogleApi> GooglePlugin<A> {
                 ErrorKind::NotSignedIn,
                 format!(
                     "There are no Application Default Credentials in {}. Run: {ADC_LOGIN}",
-                    root.path().display()
+                    shown_path(root.path())
                 ),
             )
         })?;
@@ -462,7 +462,7 @@ async fn active_configuration_name(
         .map_err(|_name| {
             invalid_params(format!(
                 "gcloud's active configuration, from CLOUDSDK_ACTIVE_CONFIG_NAME or {}, must be {}.",
-                root.path().join("active_config").display(),
+                shown_path(&root.path().join("active_config")),
                 ConfigurationName::rule()
             ))
         })
@@ -485,7 +485,7 @@ async fn missing_configuration(root: &Root, name: &ConfigurationName) -> PluginE
     let listed = if names.is_empty() {
         format!(
             "there are none in {}. Run: gcloud init",
-            root.path().display()
+            shown_path(root.path())
         )
     } else {
         format!("its configurations are {}", names.join(", "))
@@ -504,7 +504,7 @@ async fn read_configuration(
         invalid_params(format!(
             "gcloud's configuration {} in {}: the file {error}",
             name.as_str(),
-            root.path().display()
+            shown_path(root.path())
         ))
     })
 }
@@ -656,9 +656,12 @@ async fn read_document(
                 | ReadError::NotAFile
                 | ReadError::Io(_) => ErrorKind::InvalidParams,
             };
-            PluginError::new(kind, format!("{what} {}: the file {error}", path.display()))
+            PluginError::new(
+                kind,
+                format!("{what} {}: the file {error}", shown_path(path)),
+            )
         })?;
-    parse(text).map_err(|error| invalid_params(format!("{what} {} {error}", path.display())))
+    parse(text).map_err(|error| invalid_params(format!("{what} {} {error}", shown_path(path))))
 }
 
 /// The region choice a sign-in saved under `state_dir`, or none.
@@ -670,7 +673,7 @@ async fn saved_choice(state_dir: &Path) -> Result<RegionChoice, PluginError> {
         Err(error) => {
             return Err(PluginError::new(
                 ErrorKind::Internal,
-                format!("The saved region {}: the file {error}", path.display()),
+                format!("The saved region {}: the file {error}", shown_path(&path)),
             ));
         }
     };
@@ -679,7 +682,7 @@ async fn saved_choice(state_dir: &Path) -> Result<RegionChoice, PluginError> {
             ErrorKind::Internal,
             format!(
                 "The saved region {} is not a region name. Delete it and sign in again.",
-                path.display()
+                shown_path(&path)
             ),
         )
     })
@@ -707,7 +710,7 @@ async fn save_choice(
             ErrorKind::Internal,
             format!(
                 "The region choice {} could not be {failed}: {error}",
-                path.display()
+                shown_path(&path)
             ),
         )
     })
@@ -1150,7 +1153,7 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
         let mut failed = Vec::new();
         for name in [CREDENTIALS_FILE, REGION_FILE] {
             if let Err(error) = files::remove(&state_dir, name).await {
-                failed.push(format!("{}: {error}", state_dir.join(name).display()));
+                failed.push(format!("{}: {error}", shown_path(&state_dir.join(name))));
             }
         }
         if failed.is_empty() {

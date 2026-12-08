@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use runbooks_credential_google::{GooglePlugin, Host, OAuthError, TokenRequest};
-use runbooks_plugin_transport::OwnerOnly;
+use runbooks_plugin_transport::{OwnerOnly, shown_path};
 use serde_json::{Value, json};
 
 use crate::support::{
@@ -294,6 +294,61 @@ async fn a_key_given_as_a_path_is_refused_by_name_unshown() -> TestResult {
         }
     }
     assert!(shown.is_empty(), "{shown:#?}");
+    Ok(())
+}
+
+/// An absolute path the plugin was given is shown as `shown_path` shows it:
+/// escaped, and cut to its start.
+#[tokio::test]
+async fn a_given_path_is_shown_escaped_and_cut() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let state = dir.path().join("state");
+    let path = dir.path().join(format!("\u{1b}[2J{}", "a".repeat(600_000)));
+    let shown = shown_path(&path);
+    let given = path.to_str().ok_or("the temporary directory isn't UTF-8")?;
+    let set = |name: &'static str| vec![(name, given.to_owned())];
+    let home = if cfg!(windows) { "APPDATA" } else { "HOME" };
+    let adc = detect(&json!([{"kind": "named", "name": "adc"}]));
+    let cases = [
+        (
+            vec![],
+            "signIn",
+            sign_in("service_account", &json!({"keyFile": given})),
+        ),
+        (
+            vec![],
+            "signIn",
+            sign_in("oauth", &json!({"clientFile": given})),
+        ),
+        (
+            set("GOOGLE_OAUTH_CLIENT_CREDENTIALS"),
+            "signIn",
+            sign_in("oauth", &json!({})),
+        ),
+        (
+            set("GOOGLE_APPLICATION_CREDENTIALS"),
+            "detect",
+            detect(&json!([{"kind": "env"}])),
+        ),
+        (
+            set("CLOUDSDK_CONFIG"),
+            "signIn",
+            sign_in("gcloud", &json!({})),
+        ),
+        (set("CLOUDSDK_CONFIG"), "detect", adc),
+        (set(home), "signIn", sign_in("gcloud", &json!({}))),
+    ];
+    let mut unshown = Vec::new();
+    for (env, method, params) in cases {
+        let response = answer(&state, &env, method, params).await?;
+        let as_shown = at(&response, "/error/message")
+            .as_str()
+            .is_some_and(|message| message.contains(&shown) && message.len() < 2 * shown.len());
+        if !as_shown {
+            unshown.push(response.to_string().chars().take(300).collect::<String>());
+        }
+    }
+    assert!(unshown.is_empty(), "{unshown:#?}");
     Ok(())
 }
 
