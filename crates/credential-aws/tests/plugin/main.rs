@@ -833,6 +833,47 @@ async fn configure_offers_static_keys_the_levels_and_every_name_it_sets_or_keeps
     Ok(())
 }
 
+/// For keys that never expire, and for keys that do, which add
+/// `AWS_CREDENTIAL_EXPIRATION`.
+#[tokio::test]
+async fn every_name_env_returns_is_one_configure_declares() -> TestResult {
+    let aws = FakeAws::default()
+        .caller("AKIAKEYS", OTHER_ACCOUNT, USER_ARN)?
+        .caller("ASIAOUT", ACCOUNT, ROLE_ARN)?;
+    let mut app = App::start(aws, Environment::default()).await?;
+    let configured = app
+        .ok("configure", configure_params(&json!({})), "configureResult")
+        .await?;
+    let declared = configured
+        .get("names")
+        .and_then(Value::as_array)
+        .ok_or("names")?;
+
+    app.ok("signIn", keys_sign_in("AKIAKEYS", &[])?, "signInResult")
+        .await?;
+    let keys = app.ok("env", json!({}), "envResult").await?;
+    let expiring = json!({
+        "AWS_ACCESS_KEY_ID": "ASIAOUT",
+        "AWS_SECRET_ACCESS_KEY": SECRET,
+        "AWS_SESSION_TOKEN": TOKEN,
+        "AWS_CREDENTIAL_EXPIRATION": "2026-11-24T19:00:00Z",
+    });
+    app.detect(
+        json!([{"kind": "values", "from": "keys", "values": expiring}]),
+        json!({}),
+    )
+    .await?;
+    let expiring = app.ok("env", json!({}), "envResult").await?;
+    assert!(values_of(&expiring)?.contains_key("AWS_CREDENTIAL_EXPIRATION"));
+
+    for env in [keys, expiring] {
+        for name in values_of(&env)?.keys() {
+            assert!(declared.contains(&json!(name)), "{name} is not declared");
+        }
+    }
+    Ok(())
+}
+
 /// The block's `defaultRegion` is the run's region when the credential and
 /// the sign-in name none, and decides the partition the keys are checked in.
 #[tokio::test]
