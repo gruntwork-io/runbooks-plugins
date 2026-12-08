@@ -326,8 +326,8 @@ async fn a_detail_drops_control_characters_and_keeps_the_rest() -> TestResult {
 
 /// The most configurations a field lists, each with the longest name, set up
 /// for another account, and with the costliest detail, still fit in one line.
-/// A `"` takes two bytes in JSON, and a detail without a project has no
-/// `Project ` to take room from it.
+/// The costliest detail is 96 `"`: each takes two bytes in JSON, and one that
+/// fits whole has no `Project ` or `…` to take room from it.
 #[tokio::test]
 async fn the_most_configurations_with_the_longest_settings_fit_in_a_line() -> TestResult {
     let dir = tempfile::tempdir()?;
@@ -337,9 +337,9 @@ async fn the_most_configurations_with_the_longest_settings_fit_in_a_line() -> Te
     for file in ["config_dev", "config_default"] {
         std::fs::remove_file(configurations.join(file))?;
     }
-    let quotes = "\"".repeat(300);
+    let quotes = "\"".repeat(96);
     let other = format!(
-        "[core]\naccount = {}\n[compute]\nregion = {quotes}\nzone = {quotes}\n",
+        "[core]\naccount = {}\n[compute]\nregion = {quotes}\n",
         "\u{1d11e}".repeat(300)
     );
     for i in 0..999 {
@@ -353,8 +353,7 @@ async fn the_most_configurations_with_the_longest_settings_fit_in_a_line() -> Te
     assert_eq!(choices.as_array().map(Vec::len), Some(1000));
     let active = at(&choices, "/0");
     assert!(active.get("unavailable").is_some(), "{active}");
-    let detail = format!("{}…", "\"".repeat(93));
-    assert_eq!(at(&active, "/detail"), json!(detail));
+    assert_eq!(at(&active, "/detail"), json!(quotes));
     Ok(())
 }
 
