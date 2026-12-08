@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use runbooks_plugin_protocol::credential::ErrorKind;
-use runbooks_plugin_transport::{PluginError, shown_path};
+use runbooks_plugin_transport::{MAX_QUOTED_CHARS, PluginError, quoted, shown_path};
 use serde_json::{Map, Value};
 
 use crate::Secret;
@@ -62,7 +62,7 @@ enum SubjectError {
     Empty,
     #[error("is not UTF-8 text")]
     NotText,
-    #[error("is not a JSON object with a string {0:?}")]
+    #[error("is not a JSON object with a string {}", quoted(.0, MAX_QUOTED_CHARS))]
     NoField(String),
 }
 
