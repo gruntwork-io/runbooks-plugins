@@ -335,7 +335,8 @@ impl<A: GoogleApi> GooglePlugin<A> {
         })?;
         let untouched = untouched_configuration(&root, &self.host.env).await;
         let configuration = match (requested.as_deref(), &untouched) {
-            (Some(NO_CONFIGURATION), _) | (None, Untouched::Missing(_) | Untouched::Unset) => None,
+            (Some(NO_CONFIGURATION), _)
+            | (None, Untouched::Missing(_) | Untouched::Invalid | Untouched::Unset) => None,
             (Some(name), _) => {
                 let name = ConfigurationName::parse(name.to_owned()).map_err(|_name| {
                     invalid_params(format!(
@@ -347,10 +348,17 @@ impl<A: GoogleApi> GooglePlugin<A> {
             }
             (None, Untouched::Held(name)) => read_configuration(&root, name).await?,
         };
+        let fallback =
+            "so this sign-in uses the Application Default Credentials with no configuration";
         let warning = match (&configuration, untouched) {
-            (None, Untouched::Missing(given)) => Some(format!(
-                "gcloud's active configuration {} doesn't exist, so this sign-in uses the Application Default Credentials with no configuration.",
-                quoted(&given, MAX_QUOTED_CHARS)
+            (None, Untouched::Missing(name)) => Some(format!(
+                "gcloud's active configuration {} doesn't exist, {fallback}.",
+                quoted(name.as_str(), MAX_QUOTED_CHARS)
+            )),
+            (None, Untouched::Invalid) => Some(format!(
+                "gcloud's active configuration, from CLOUDSDK_ACTIVE_CONFIG_NAME or {}, isn't {}, {fallback}.",
+                shown_path(&root.path().join("active_config")),
+                ConfigurationName::rule()
             )),
             (Some(_), _) | (None, Untouched::Held(_) | Untouched::Unset) => None,
         };
@@ -435,21 +443,28 @@ impl<A: GoogleApi> GooglePlugin<A> {
 enum Untouched {
     /// The active one, else `default`, which a file holds.
     Held(ConfigurationName),
-    /// None: gcloud's active one, as given, names none a file holds.
-    Missing(String),
+    /// None: gcloud's active one names none a file holds.
+    Missing(ConfigurationName),
+    /// None: gcloud's active one isn't a name gcloud accepts.
+    Invalid,
     /// None: no configuration is active, and `default` doesn't exist.
     Unset,
 }
 
 async fn untouched_configuration(root: &Root, env: &HashMap<String, String>) -> Untouched {
-    let active = root.active_name(env).await;
-    let name = match active.clone().map(ConfigurationName::parse) {
-        Some(Ok(name)) => name,
-        Some(Err(given)) => return Untouched::Missing(given),
-        None => ConfigurationName::gcloud_default(),
+    let Ok(active) = root
+        .active_name(env)
+        .await
+        .map(ConfigurationName::parse)
+        .transpose()
+    else {
+        return Untouched::Invalid;
     };
+    let name = active
+        .clone()
+        .unwrap_or_else(ConfigurationName::gcloud_default);
     match (root.configuration(&name).await, active) {
-        (Ok(None), Some(given)) => Untouched::Missing(given),
+        (Ok(None), Some(active)) => Untouched::Missing(active),
         (Ok(None), None) => Untouched::Unset,
         (Ok(Some(_)) | Err(_), _) => Untouched::Held(name),
     }
@@ -746,7 +761,7 @@ async fn configuration_choices<A: GoogleApi>(
     };
     let untouched = match untouched_configuration(&root, env).await {
         Untouched::Held(name) => Some(name),
-        Untouched::Missing(_) | Untouched::Unset => None,
+        Untouched::Missing(_) | Untouched::Invalid | Untouched::Unset => None,
     };
     let rest = names
         .into_iter()
