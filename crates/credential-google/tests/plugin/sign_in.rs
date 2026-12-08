@@ -4,8 +4,8 @@ use runbooks_credential_google::{TOKEN_URL, TokenRequest};
 use serde_json::{Value, json};
 
 use crate::support::{
-    App, CLOUD_PLATFORM, NOW, SA_EMAIL, TestResult, USER_ADC, at, ec_key, env_value, google,
-    rsa_key, runbooks_limits, sa_key, sign_in, verifies,
+    App, BARE_TOKEN, CLOUD_PLATFORM, NOW, SA_EMAIL, TestResult, USER_ADC, at, detect, ec_key,
+    env_value, gcloud_root, google, rsa_key, runbooks_limits, sa_key, sign_in, verifies,
 };
 
 #[tokio::test]
@@ -58,6 +58,48 @@ async fn configure_offers_the_methods_project_level_scopes_and_every_name() -> T
     ] {
         assert!(names.contains(&json!(name)), "{name} is not declared");
     }
+    Ok(())
+}
+
+/// Each name env returns is one configure declares: a gcloud configuration's
+/// login with its project, region, zone and configuration, and a bare access
+/// token.
+#[tokio::test]
+async fn every_name_env_returns_is_declared() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let root = gcloud_root(dir.path(), Some(USER_ADC))?;
+    let paths = [
+        (
+            "gcloud",
+            ("CLOUDSDK_CONFIG", root.as_str()),
+            json!([{"kind": "named", "name": "gcloud"}]),
+        ),
+        (
+            "access token",
+            ("GOOGLE_OAUTH_ACCESS_TOKEN", BARE_TOKEN),
+            json!([{"kind": "env"}]),
+        ),
+    ];
+    let mut undeclared = Vec::new();
+    for (path, var, sources) in paths {
+        let mut app = App::start(&[var], &google())?;
+        let offered = app.configure(&dir.path().join("state")).await?;
+        let declared = at(&offered, "/names");
+        let declared = declared.as_array().ok_or("no names")?;
+        app.ok("detect", "detectResult", detect(&sources)).await?;
+        let result = app.ok("env", "envResult", json!({})).await?;
+        let values = at(&result, "/values");
+        let values = values.as_array().ok_or("no values")?;
+        assert!(!values.is_empty(), "{path}: {result}");
+        undeclared.extend(
+            values
+                .iter()
+                .map(|value| at(value, "/name"))
+                .filter(|name| !declared.contains(name))
+                .map(|name| format!("{path}: {name}")),
+        );
+    }
+    assert!(undeclared.is_empty(), "{undeclared:?}");
     Ok(())
 }
 
