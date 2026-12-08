@@ -132,7 +132,7 @@ async fn without_a_region_of_its_own_a_profile_takes_the_default_region() -> Tes
     assert_eq!(values.get("AWS_REGION").ok_or("no region")?.0, "us-east-1");
 
     // With the field left empty, the block's.
-    let mut app = App::serving(aws, env)?;
+    let mut app = App::serving(aws, env, Os::Unix)?;
     app.ok(
         "configure",
         configure_params(&json!({"defaultRegion": "eu-north-1"})),
@@ -713,6 +713,33 @@ async fn the_overrides_name_the_files_and_tilde_is_the_home_directory() -> TestR
         .await?;
     let values = values_of(&app.ok("env", json!({}), "envResult").await?)?;
     assert_eq!(values.get("AWS_REGION").ok_or("no region")?.0, "ap-south-1");
+    Ok(())
+}
+
+/// Configure and a sign-in both find the files under the home directory of
+/// the OS the plugin is given, whatever OS runs the test.
+#[tokio::test]
+async fn on_windows_configure_and_a_sign_in_read_the_files_under_userprofile() -> TestResult {
+    let (profile, _) = home("", KEYS, &[])?;
+    let env = environment(&[(
+        "USERPROFILE",
+        profile
+            .path()
+            .to_str()
+            .ok_or("a UTF-8 temporary directory")?,
+    )]);
+    let aws = FakeAws::default().caller("AKIADEV", OTHER_ACCOUNT, USER_ARN)?;
+    let mut app = App::serving(aws, env, Os::Windows)?;
+    let configured = app
+        .ok("configure", configure_params(&json!({})), "configureResult")
+        .await?;
+    let names: Vec<String> = profile_choices(&configured)?
+        .into_iter()
+        .map(|(value, _)| value)
+        .collect();
+    assert_eq!(names, ["default", "dev"]);
+    app.ok("signIn", profile_sign_in("dev", &[])?, "signInResult")
+        .await?;
     Ok(())
 }
 

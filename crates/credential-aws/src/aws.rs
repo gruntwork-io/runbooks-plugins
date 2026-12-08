@@ -15,7 +15,7 @@ use crate::identity::AccountId;
 use crate::region::Region;
 use crate::secret::Secret;
 
-pub(crate) use aws_runtime::fs_util::Os;
+pub use aws_runtime::fs_util::Os;
 pub(crate) use profile_file::{PROFILE_FILE_VARIABLES, ProfileSettings, Profiles, read_profiles};
 pub use sdk::SdkAws;
 
