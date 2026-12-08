@@ -13,7 +13,7 @@ use runbooks_plugin_protocol::credential::{
 };
 use runbooks_plugin_transport::{
     CredentialPlugin, DisplayName, MAX_QUOTED_CHARS, PluginError, Prompts, quoted, read_ca_bundle,
-    refused_proxy, unusable_ca_bundle,
+    refused_proxy, shown_path, unusable_ca_bundle,
 };
 use serde_json::Map;
 use time::OffsetDateTime;
@@ -630,7 +630,7 @@ async fn read_web_identity_token(web: &WebIdentity) -> Result<Secret, PluginErro
         invalid_params(&format!(
             "{} {} {why}",
             web.setting(),
-            web.token_file().display()
+            shown_path(web.token_file())
         ))
     };
     if !web.token_file().is_absolute() {
