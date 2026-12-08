@@ -723,9 +723,10 @@ async fn save_choice(
 
 /// The `configuration` field's choices: the configuration an absent field
 /// uses, then [`NO_CONFIGURATION`], then the rest of gcloud's
-/// configurations. One set up for another account than the Application
-/// Default Credentials sign in as names it. With more than it can list,
-/// none, so the field takes any name instead of hiding some.
+/// configurations, each with its [`Configuration::detail`]. One set up for
+/// another account than the Application Default Credentials sign in as is
+/// unavailable. With more than it can list, none, so the field takes any name
+/// instead of hiding some.
 async fn configuration_choices<A: GoogleApi>(
     env: &HashMap<String, String>,
     prover: &Prover<'_, A>,
@@ -751,48 +752,53 @@ async fn configuration_choices<A: GoogleApi>(
         .filter(|name| Some(name) != untouched.as_ref());
     let mut listed = Vec::new();
     for name in untouched.iter().cloned().chain(rest) {
-        let account = account_of(&root, &name).await;
-        listed.push((name, account));
+        let configuration = configuration_of(&root, &name).await;
+        listed.push((name, configuration));
     }
-    let user = if listed.iter().any(|(_, account)| account.is_some()) {
+    let user = if listed
+        .iter()
+        .flat_map(|(_, c)| c)
+        .any(|c| c.account.is_some())
+    {
         adc_user(&root, prover).await
     } else {
         None
     };
-    let mut choices = Vec::new();
-    for (name, account) in listed {
-        let mut notes = Vec::new();
-        if Some(&name) == untouched.as_ref() {
-            notes.push("active".to_owned());
-        }
-        let another = account.filter(|account| {
-            user.as_deref()
-                .is_some_and(|user| session::another_account(account, user))
-        });
-        if let Some(account) = another {
-            let shown = quoted(&account, MAX_LABEL_ACCOUNT_CHARS);
-            notes.push(format!("another account: {shown}"));
-        }
-        let value = name.as_str().to_owned();
-        let label = if notes.is_empty() {
-            value.clone()
-        } else {
-            format!("{value} ({})", notes.join(", "))
-        };
-        choices.push(FieldChoicesItem {
-            detail: None,
-            label,
-            unavailable: None,
-            value,
-        });
-    }
+    let mut choices: Vec<FieldChoicesItem> = listed
+        .into_iter()
+        .map(|(name, configuration)| {
+            let value = name.as_str().to_owned();
+            let label = if Some(&name) == untouched.as_ref() {
+                format!("{value} (active)")
+            } else {
+                value.clone()
+            };
+            let configuration = configuration.as_ref();
+            FieldChoicesItem {
+                detail: configuration.and_then(Configuration::detail),
+                label,
+                unavailable: configuration.and_then(|c| unavailable(c, user.as_deref())),
+                value,
+            }
+        })
+        .collect();
     choices.insert(usize::from(untouched.is_some()), no_configuration);
     choices
 }
 
-/// The most characters a label shows of an account, so that the most
+/// Why signing in with `configuration` fails: it was set up for another
+/// account than `user`.
+fn unavailable(configuration: &Configuration, user: Option<&str>) -> Option<String> {
+    let account = configuration.account.as_deref()?;
+    session::another_account(account, user?).then(|| {
+        let shown = quoted(account, MAX_UNAVAILABLE_ACCOUNT_CHARS);
+        format!("Set up for another account: {shown}")
+    })
+}
+
+/// The most characters `unavailable` shows of an account, so that the most
 /// configurations gcloud lists, with the longest names, fit in one line.
-const MAX_LABEL_ACCOUNT_CHARS: usize = 64;
+const MAX_UNAVAILABLE_ACCOUNT_CHARS: usize = 64;
 
 /// How long `configure` waits for Google to say who the Application Default
 /// Credentials sign in as.
@@ -817,10 +823,10 @@ async fn adc_user<A: GoogleApi>(root: &Root, prover: &Prover<'_, A>) -> Option<S
     None
 }
 
-/// The account gcloud's configuration `name` was set up for.
-async fn account_of(root: &Root, name: &ConfigurationName) -> Option<String> {
+/// gcloud's configuration `name`, when it can be read.
+async fn configuration_of(root: &Root, name: &ConfigurationName) -> Option<Configuration> {
     match read_configuration(root, name).await {
-        Ok(configuration) => configuration?.account,
+        Ok(configuration) => configuration,
         Err(error) => {
             log(format_args!("{}", error.message()));
             None

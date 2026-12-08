@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use runbooks_plugin_transport::PluginError;
+use runbooks_plugin_transport::{DisplayName, PluginError};
 
 use crate::credential::{Document, MAX_DOCUMENT_BYTES, parse_document};
 use crate::files::{self, ReadError};
@@ -26,6 +26,10 @@ const MAX_CHOICES: usize = 999;
 /// The longest configuration name: `config_<name>` must fit a 255-byte file
 /// name.
 const MAX_CONFIGURATION_NAME_BYTES: usize = 248;
+/// The most bytes a [`Configuration::detail`] holds, so that the most
+/// configurations a field lists, with the longest names and settings, fit in
+/// one line.
+const MAX_DETAIL_BYTES: usize = 96;
 
 /// gcloud's configuration directory.
 #[derive(Clone, Debug)]
@@ -242,6 +246,29 @@ impl Configuration {
         }
         configuration
     }
+
+    /// Its project, region and zone, each fit to show, cut to
+    /// [`MAX_DETAIL_BYTES`]. `None` when it sets none.
+    pub(crate) fn detail(&self) -> Option<String> {
+        let shown = |setting: &Option<String>| setting.as_deref().and_then(DisplayName::new);
+        let parts: Vec<String> = [
+            shown(&self.project).map(|project| format!("Project {project}")),
+            shown(&self.region).map(|region| region.to_string()),
+            shown(&self.zone).map(|zone| zone.to_string()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if parts.is_empty() {
+            return None;
+        }
+        let mut detail = parts.join(" · ");
+        if detail.len() > MAX_DETAIL_BYTES {
+            detail.truncate(detail.floor_char_boundary(MAX_DETAIL_BYTES - '…'.len_utf8()));
+            detail.push('…');
+        }
+        Some(detail)
+    }
 }
 
 #[cfg(test)]
@@ -249,7 +276,7 @@ mod tests {
     use std::collections::HashMap;
     use std::path::PathBuf;
 
-    use super::{Configuration, ConfigurationName, Root};
+    use super::{Configuration, ConfigurationName, MAX_DETAIL_BYTES, Root};
 
     fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs
@@ -304,6 +331,33 @@ mod tests {
                 zone: None,
             }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_detail_that_just_fits_is_whole() -> Result<(), String> {
+        let project = "a".repeat(MAX_DETAIL_BYTES - "Project ".len());
+        let text = format!("[core]\nproject = {project}\n");
+        let name = ConfigurationName::parse("dev".to_owned())?;
+        let detail = Configuration::parse(name, &text).detail();
+        assert_eq!(detail, Some(format!("Project {project}")));
+        Ok(())
+    }
+
+    #[test]
+    fn a_detail_is_cut_at_the_last_character_that_fits() -> Result<(), String> {
+        let text = format!("[core]\nproject = {}\n", "\u{1d11e}".repeat(300));
+        let name = ConfigurationName::parse("dev".to_owned())?;
+        let detail = Configuration::parse(name, &text)
+            .detail()
+            .ok_or("no detail")?;
+        assert!(detail.len() <= MAX_DETAIL_BYTES, "{}", detail.len());
+        assert!(
+            detail.len() + '\u{1d11e}'.len_utf8() > MAX_DETAIL_BYTES,
+            "{}",
+            detail.len()
+        );
+        assert!(detail.ends_with('…'), "{detail}");
         Ok(())
     }
 
