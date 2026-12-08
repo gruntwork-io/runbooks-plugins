@@ -271,7 +271,7 @@ async fn targets_and_select_check_their_level_and_the_sign_in() -> TestResult {
 
 /// Someone with no Google Cloud project still runs the block: env answers
 /// the login without project variables, before a project is chosen and once
-/// none is.
+/// none is. None is chosen with null, not an empty ID.
 #[tokio::test]
 async fn a_login_runs_with_no_project() -> TestResult {
     let dir = tempfile::tempdir()?;
@@ -289,6 +289,8 @@ async fn a_login_runs_with_no_project() -> TestResult {
     let env = app.ok("env", "envResult", json!({})).await?;
     assert!(runs_without_a_project(&env), "{env}");
 
+    let empty = json!({"targets": {"project": ""}});
+    app.error("select", empty, "invalidParams").await?;
     let none = json!({"targets": {"project": null}});
     let identity = app.ok("select", "selectResult", none).await?;
     assert_eq!(at(&identity, "/targets"), json!({"project": null}));
