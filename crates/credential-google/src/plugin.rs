@@ -130,7 +130,11 @@ impl<A> State<A> {
         {
             return Err(PluginError::new(
                 ErrorKind::PinMismatch,
-                format!("The block pins project {pinned}, so {project} can't be selected."),
+                format!(
+                    "The block pins project {}, so {} can't be selected.",
+                    quoted(pinned, MAX_QUOTED_CHARS),
+                    quoted(&project, MAX_QUOTED_CHARS)
+                ),
             ));
         }
         session.project = Some(ChosenProject {

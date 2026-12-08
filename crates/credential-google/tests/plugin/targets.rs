@@ -1,8 +1,10 @@
 use runbooks_credential_google::MAX_PAGES;
+use runbooks_plugin_transport::{MAX_QUOTED_CHARS, quoted};
 use serde_json::{Value, json};
 
 use crate::support::{
-    App, Google, SA_ACCESS_TOKEN, TestResult, USER_ADC, at, google, rsa_key, sa_key, sign_in,
+    App, CLOUD_PLATFORM, Google, Grant, NOW, SA_ACCESS_TOKEN, TestResult, USER_ADC, at, detect,
+    google, rsa_key, sa_key, sign_in,
 };
 
 fn ids(result: &Value) -> Vec<&str> {
@@ -156,6 +158,82 @@ async fn a_pinned_project_cannot_be_changed_or_reached_without_access() -> TestR
         )
         .await?;
     assert_eq!(at(&same, "/targets/project/id"), "unknown-0002");
+    Ok(())
+}
+
+/// A pinned or selected project ID and the principal reach a message quoted
+/// and cut, whatever they hold.
+#[tokio::test]
+async fn a_pin_and_the_principal_are_shown_escaped_and_cut() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let hostile = |tail: &str| format!("\u{1b}[2J\n\u{202e}{}", tail.repeat(5000));
+    let (pinned, selected) = (hostile("p"), hostile("s"));
+    let principal: &'static str = format!("{}@example.com", hostile("e")).leak();
+    let google = google();
+    google
+        .grant(
+            "jwt",
+            Ok(Grant {
+                access_token: SA_ACCESS_TOKEN,
+                email: Some(principal),
+                scopes: &[CLOUD_PLATFORM],
+                expires_at: Some(NOW + 3600),
+            }),
+        )
+        .deny(&pinned, SA_ACCESS_TOKEN)
+        .deny("locked-9999", SA_ACCESS_TOKEN);
+    let key = sa_key(&rsa_key()?);
+    let env = [
+        ("GOOGLE_CREDENTIALS", key.as_str()),
+        ("GOOGLE_CLOUD_PROJECT", "locked-9999"),
+    ];
+    let mut app = App::start(&env, &google)?;
+    app.configure(dir.path()).await?;
+    let signed_in = |pins: Value| json!({"method": "service_account", "fields": {"key": key}, "pins": pins, "requirements": []});
+    let shown = |text: &str| quoted(text, MAX_QUOTED_CHARS);
+
+    let mut messages = Vec::new();
+    let refused = app
+        .error(
+            "signIn",
+            signed_in(json!({"project": pinned})),
+            "pinMismatch",
+        )
+        .await?;
+    messages.push((
+        at(&refused, "/message"),
+        vec![shown(&pinned), shown(principal)],
+    ));
+    let warned = app
+        .ok("detect", "detectResult", detect(&json!([{"kind": "env"}])))
+        .await?;
+    messages.push((
+        at(&warned, "/identity/warnings/0/message"),
+        vec![shown(principal)],
+    ));
+    app.ok(
+        "signIn",
+        "signInResult",
+        signed_in(json!({"project": hostile("k")})),
+    )
+    .await?;
+    let other = json!({"targets": {"project": selected}});
+    let mismatched = app.error("select", other, "pinMismatch").await?;
+    messages.push((
+        at(&mismatched, "/message"),
+        vec![shown(&hostile("k")), shown(&selected)],
+    ));
+
+    let unshown: Vec<String> = messages
+        .iter()
+        .filter(|(message, parts)| {
+            message.as_str().is_none_or(|message| {
+                message.len() > 1024 || !parts.iter().all(|part| message.contains(part))
+            })
+        })
+        .map(|(message, _)| message.to_string().chars().take(200).collect())
+        .collect();
+    assert!(unshown.is_empty(), "{unshown:#?}");
     Ok(())
 }
 
