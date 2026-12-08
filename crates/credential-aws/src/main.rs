@@ -15,8 +15,10 @@ fn main() -> ExitCode {
     let env: HashMap<String, String> = std::env::vars_os()
         .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
         .collect();
-    #[expect(clippy::disallowed_methods, reason = "the only read of the host's OS")]
-    let os = Os::real();
+    let os = match std::env::consts::OS {
+        "windows" => Os::Windows,
+        _ => Os::Unix,
+    };
     let plugin = AwsPlugin::new(
         Box::new(SdkAws::new),
         SystemClock,
