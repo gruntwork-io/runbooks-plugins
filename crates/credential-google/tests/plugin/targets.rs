@@ -229,6 +229,9 @@ async fn a_pin_and_the_principal_are_shown_escaped_and_cut() -> TestResult {
         at(&mismatched, "/message"),
         vec![shown(&hostile("k")), shown(&selected)],
     ));
+    let none = json!({"targets": {"project": null}});
+    let unchosen = app.error("select", none, "pinMismatch").await?;
+    messages.push((at(&unchosen, "/message"), vec![shown(&hostile("k"))]));
 
     let unshown: Vec<String> = messages
         .iter()
@@ -271,7 +274,8 @@ async fn targets_and_select_check_their_level_and_the_sign_in() -> TestResult {
 
 /// Someone with no Google Cloud project still runs the block: env answers
 /// the login without project variables, before a project is chosen and once
-/// none is. None is chosen with null, not an empty ID.
+/// none is. None is chosen with null, not an empty ID. A project chosen
+/// after none, or none after a project, wins.
 #[tokio::test]
 async fn a_login_runs_with_no_project() -> TestResult {
     let dir = tempfile::tempdir()?;
@@ -282,19 +286,38 @@ async fn a_login_runs_with_no_project() -> TestResult {
         .ok("detect", "detectResult", detect(&json!([{"kind": "env"}])))
         .await?;
     assert_eq!(at(&found, "/identity/targets"), json!({}));
-    let runs_without_a_project = |env: &Value| {
-        env_value(env, "GOOGLE_OAUTH_ACCESS_TOKEN").is_some()
-            && env_value(env, "CLOUDSDK_CORE_PROJECT").is_none()
+    let project_vars = [
+        "GOOGLE_CLOUD_PROJECT",
+        "CLOUDSDK_CORE_PROJECT",
+        "GOOGLE_PROJECT",
+    ];
+    let project = |env: &Value| {
+        assert!(
+            env_value(env, "GOOGLE_OAUTH_ACCESS_TOKEN").is_some(),
+            "{env}"
+        );
+        project_vars.map(|name| env_value(env, name).map(|value| value.0.to_owned()))
     };
     let env = app.ok("env", "envResult", json!({})).await?;
-    assert!(runs_without_a_project(&env), "{env}");
+    assert_eq!(project(&env), [None, None, None]);
 
     let empty = json!({"targets": {"project": ""}});
     app.error("select", empty, "invalidParams").await?;
-    let none = json!({"targets": {"project": null}});
-    let identity = app.ok("select", "selectResult", none).await?;
-    assert_eq!(at(&identity, "/targets"), json!({"project": null}));
-    let env = app.ok("env", "envResult", json!({})).await?;
-    assert!(runs_without_a_project(&env), "{env}");
+    let chosen = Some("sandbox-1234".to_owned());
+    for (choice, expected) in [
+        (None, [None, None, None]),
+        (
+            Some("sandbox-1234"),
+            [chosen.clone(), chosen.clone(), chosen],
+        ),
+        (None, [None, None, None]),
+    ] {
+        let select = json!({"targets": {"project": choice}});
+        let identity = app.ok("select", "selectResult", select).await?;
+        assert_eq!(at(&identity, "/targets/project/id").as_str(), choice);
+        assert!(at(&identity, "/targets").get("project").is_some());
+        let env = app.ok("env", "envResult", json!({})).await?;
+        assert_eq!(project(&env), expected, "{choice:?}");
+    }
     Ok(())
 }
