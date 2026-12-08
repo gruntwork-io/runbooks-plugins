@@ -62,31 +62,43 @@ async fn an_access_token_in_the_environment_is_found_with_its_expiry() -> TestRe
 /// An access token can't be refreshed, so env refuses one whose expiry has
 /// come rather than hand a run a dead token.
 #[tokio::test]
-async fn env_refuses_an_access_token_at_its_expiry() -> TestResult {
-    let dir = tempfile::tempdir()?;
-    let google = google();
-    google.grant(
-        "bare",
-        Ok(Grant {
-            access_token: BARE_TOKEN,
-            email: Some(USER_EMAIL),
-            scopes: &[CLOUD_PLATFORM],
-            expires_at: Some(NOW),
-        }),
-    );
-    let env = [
-        ("GOOGLE_OAUTH_ACCESS_TOKEN", BARE_TOKEN),
-        ("GOOGLE_CLOUD_PROJECT", "sandbox-1234"),
-    ];
-    let mut app = App::start(&env, &google)?;
-    app.configure(dir.path()).await?;
-    app.ok("detect", "detectResult", detect(&json!([{"kind": "env"}])))
-        .await?;
-    let error = app.error("env", json!({}), "expired").await?;
-    assert_eq!(
-        at(&error, "/message"),
-        "This access token expired at 2027-01-15T08:00:00Z. Sign in again."
-    );
+async fn env_answers_expired_once_a_given_access_token_lapses() -> TestResult {
+    for (expires_at, time, refused) in [
+        (NOW - 1, "2027-01-15T07:59:59Z", true),
+        (NOW, "2027-01-15T08:00:00Z", true),
+        (NOW + 1, "2027-01-15T08:00:01Z", false),
+        (NOW + 300, "2027-01-15T08:05:00Z", false),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let google = google();
+        google.grant(
+            "bare",
+            Ok(Grant {
+                access_token: BARE_TOKEN,
+                email: Some(USER_EMAIL),
+                scopes: &[CLOUD_PLATFORM],
+                expires_at: Some(expires_at),
+            }),
+        );
+        let env = [
+            ("GOOGLE_OAUTH_ACCESS_TOKEN", BARE_TOKEN),
+            ("GOOGLE_CLOUD_PROJECT", "sandbox-1234"),
+        ];
+        let mut app = App::start(&env, &google)?;
+        app.configure(dir.path()).await?;
+        app.ok("detect", "detectResult", detect(&json!([{"kind": "env"}])))
+            .await?;
+        if refused {
+            let error = app.error("env", json!({}), "expired").await?;
+            assert_eq!(
+                at(&error, "/message"),
+                format!("This access token expired at {time}. Sign in again.")
+            );
+        } else {
+            let answered = app.ok("env", "envResult", json!({})).await?;
+            assert_eq!(at(&answered, "/expiresAt"), time);
+        }
+    }
     Ok(())
 }
 
