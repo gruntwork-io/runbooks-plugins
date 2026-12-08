@@ -4,8 +4,9 @@ use std::{fmt, iter};
 /// The most characters a message shows of a value it quotes.
 pub const MAX_QUOTED_CHARS: usize = 256;
 
-/// The most characters a message shows of a path: a path's end names its
-/// file.
+/// The most characters a message shows of a path. More than
+/// [`MAX_QUOTED_CHARS`]: a path's end names its file, and a temporary
+/// directory alone can take up much of a quoted value's limit.
 const MAX_PATH_CHARS: usize = 1024;
 
 /// `text` as `{:?}` shows it. Past `max_chars` characters between the
@@ -110,8 +111,8 @@ mod tests {
             format!("{whole}…")
         );
         assert_eq!(
-            shown_path(Path::new("C:\\a \"b\"\u{1b}[2J\n\u{202e}")),
-            "C:\\a \"b\"\\u{1b}[2J\\n\\u{202e}"
+            shown_path(Path::new("C:\\a \"b\" 'c'\u{1b}[2J\n\u{202e}")),
+            "C:\\a \"b\" 'c'\\u{1b}[2J\\n\\u{202e}"
         );
     }
 
