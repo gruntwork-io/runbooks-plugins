@@ -28,7 +28,7 @@ const MAX_CHOICES: usize = 999;
 const MAX_CONFIGURATION_NAME_BYTES: usize = 248;
 /// The most bytes a [`Configuration::detail`] holds, so that the most
 /// configurations a field lists, with the longest names and settings, fit in
-/// one line.
+/// one line. Google's longest project, region and zone names fit whole.
 const MAX_DETAIL_BYTES: usize = 96;
 
 /// gcloud's configuration directory.
@@ -276,7 +276,7 @@ mod tests {
     use std::collections::HashMap;
     use std::path::PathBuf;
 
-    use super::{Configuration, ConfigurationName, MAX_DETAIL_BYTES, Root};
+    use super::{Configuration, ConfigurationName, Root};
 
     fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs
@@ -334,30 +334,35 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn a_detail_that_just_fits_is_whole() -> Result<(), String> {
-        let project = "a".repeat(MAX_DETAIL_BYTES - "Project ".len());
-        let text = format!("[core]\nproject = {project}\n");
+    fn detail_of(text: &str) -> Result<Option<String>, String> {
         let name = ConfigurationName::parse("dev".to_owned())?;
-        let detail = Configuration::parse(name, &text).detail();
-        assert_eq!(detail, Some(format!("Project {project}")));
+        Ok(Configuration::parse(name, text).detail())
+    }
+
+    /// The longest detail Google's names make, 94 bytes, is whole, as is one
+    /// of 96 bytes. One of 97 is cut to 96, ending in `…`.
+    #[test]
+    fn a_detail_is_whole_up_to_96_bytes() -> Result<(), String> {
+        let longest = "[core]\nproject = sandbox-1234-sandbox-1234-abcd\n[compute]\nregion = northamerica-northeast1\nzone = northamerica-northeast1-a\n";
+        assert_eq!(
+            detail_of(longest)?.as_deref(),
+            Some(
+                "Project sandbox-1234-sandbox-1234-abcd · northamerica-northeast1 · northamerica-northeast1-a"
+            )
+        );
+        let project = |a: usize| format!("[core]\nproject = {}\n", "a".repeat(a));
+        let whole = format!("Project {}", "a".repeat(88));
+        assert_eq!(detail_of(&project(88))?, Some(whole));
+        let cut = format!("Project {}…", "a".repeat(85));
+        assert_eq!(detail_of(&project(89))?, Some(cut));
         Ok(())
     }
 
     #[test]
     fn a_detail_is_cut_at_the_last_character_that_fits() -> Result<(), String> {
         let text = format!("[core]\nproject = {}\n", "\u{1d11e}".repeat(300));
-        let name = ConfigurationName::parse("dev".to_owned())?;
-        let detail = Configuration::parse(name, &text)
-            .detail()
-            .ok_or("no detail")?;
-        assert!(detail.len() <= MAX_DETAIL_BYTES, "{}", detail.len());
-        assert!(
-            detail.len() + '\u{1d11e}'.len_utf8() > MAX_DETAIL_BYTES,
-            "{}",
-            detail.len()
-        );
-        assert!(detail.ends_with('…'), "{detail}");
+        let cut = format!("Project {}…", "\u{1d11e}".repeat(21));
+        assert_eq!(detail_of(&text)?, Some(cut));
         Ok(())
     }
 
