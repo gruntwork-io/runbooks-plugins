@@ -788,7 +788,7 @@ region = eu-west-1
         ("nothing", "profile \"nothing\" has no keys"),
         (
             "nope",
-            "there is no AWS profile \"nope\" in ~/.aws/config or ~/.aws/credentials: the profiles are default, dev, ghostly",
+            "there is no AWS profile \"nope\" in ~/.aws/config or ~/.aws/credentials: the profiles are \"default\", \"dev\", \"ghostly\"",
         ),
     ] {
         let error = app
@@ -798,6 +798,31 @@ region = eu-west-1
     }
     assert_eq!(aws.calls(), []);
     assert_eq!(aws.sso_log(), Vec::<String>::new());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_missing_profile_shows_the_name_files_and_first_ten_profiles_escaped_and_cut()
+-> TestResult {
+    let mut credentials = format!("[a{}]\nregion = eu-west-1\n", "x".repeat(5_000));
+    for n in 1..=12 {
+        write!(credentials, "[p{n:02}]\nregion = eu-west-1\n")?;
+    }
+    let config_file = format!("/abs/\u{1b}[2J{}", "y".repeat(4_000));
+    let (_home, env) = home("", &credentials, &[("AWS_CONFIG_FILE", &config_file)])?;
+    let mut app = App::start(FakeAws::default(), env).await?;
+    let name = format!("\u{1b}[2J{}", "z".repeat(600_000));
+    let error = app
+        .fails("signIn", profile_sign_in(&name, &[])?, "invalidParams")
+        .await?;
+    let shown = message(&error)?;
+    assert!(
+        shown.starts_with("there is no AWS profile \"\\u{1b}[2Jz"),
+        "{shown}"
+    );
+    assert!(shown.contains(" in /abs/\\u{1b}[2Jy"), "{shown}");
+    assert!(shown.ends_with(", \"p09\" and 3 more"), "{shown}");
+    assert!(shown.chars().count() < 2_000, "{shown}");
     Ok(())
 }
 
