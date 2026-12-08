@@ -16,7 +16,7 @@ use runbooks_plugin_protocol::credential::{
 };
 use runbooks_plugin_transport::{
     CredentialPlugin, MAX_QUOTED_CHARS, OwnerOnly, PluginError, Prompts, quoted, read_ca_bundle,
-    refused_proxy, unusable_ca_bundle,
+    refused_proxy, shown_name, unusable_ca_bundle,
 };
 use serde_json::Map;
 use time::OffsetDateTime;
@@ -28,9 +28,9 @@ use crate::credential::{
     Credential, Document, DocumentError, MAX_DOCUMENT_BYTES, Origin, api_error, parse_document,
     parse_service_account_key,
 };
-use crate::files::{self, CREDENTIALS_FILE, REGION_FILE, ReadError};
+use crate::files::{self, AbsolutePath, CREDENTIALS_FILE, REGION_FILE, ReadError};
 use crate::gcloud::{ADC_LOGIN, Configuration, ConfigurationName, Root};
-use crate::oauth::{self, ClientFields, DEFAULT_SCOPES, expand_home};
+use crate::oauth::{self, ClientFields, DEFAULT_SCOPES, given_file};
 use crate::session::{
     self, Candidate, ChosenConfiguration, ChosenProject, Constraints, PROJECT, Prover, Session,
     invalid_params,
@@ -252,17 +252,7 @@ impl<A: GoogleApi> GooglePlugin<A> {
             (Some(key), None) => parse_service_account_key(key.expose().to_owned())
                 .map_err(|error| invalid_params(format!("The key field {error}")))?,
             (None, Some(path)) => {
-                let path = expand_home(&path, &self.host.env).ok_or_else(|| {
-                    invalid_params(
-                        "keyFile starts with ~, but no home directory is set to expand it",
-                    )
-                })?;
-                if !path.is_absolute() {
-                    return Err(invalid_params(format!(
-                        "keyFile must be an absolute path, not {}",
-                        path.display()
-                    )));
-                }
+                let path = given_file(&path, "keyFile", &self.host.env)?;
                 read_document(&path, "keyFile", parse_service_account_key).await?
             }
             (Some(_), Some(_)) => {
@@ -333,7 +323,7 @@ impl<A: GoogleApi> GooglePlugin<A> {
         let mut fields = MethodFields(fields);
         let choice = region_field(fields.take_given(DEFAULT_REGION))?;
         let requested = fields.take_given("configuration");
-        let root = Root::resolve(&self.host.env).ok_or_else(|| {
+        let root = Root::resolve(&self.host.env)?.ok_or_else(|| {
             PluginError::new(
                 ErrorKind::NotSignedIn,
                 "There is no gcloud configuration directory: CLOUDSDK_CONFIG is set to nothing, or no home directory is set. Run: gcloud init",
@@ -403,7 +393,7 @@ impl<A: GoogleApi> GooglePlugin<A> {
     }
 
     async fn find_adc(&self) -> Result<Option<Candidate>, PluginError> {
-        let Some(root) = Root::resolve(&self.host.env) else {
+        let Some(root) = Root::resolve(&self.host.env)? else {
             return Ok(None);
         };
         Ok(root.adc().await?.map(|document| Candidate {
@@ -420,7 +410,7 @@ impl<A: GoogleApi> GooglePlugin<A> {
     /// A configuration without Application Default Credentials has nothing
     /// to sign in with, however complete it looks.
     async fn find_gcloud(&self) -> Result<Option<Candidate>, PluginError> {
-        let Some(root) = Root::resolve(&self.host.env) else {
+        let Some(root) = Root::resolve(&self.host.env)? else {
             return Ok(None);
         };
         let name = active_configuration_name(&root, &self.host.env)
@@ -550,7 +540,9 @@ async fn candidate_from_vars(found: FoundVars, source: &str) -> Result<Candidate
                 .map_err(|error| invalid_params(format!("{} {error}", found.var)))?,
         ),
         VarCredential::Path(path) => {
-            Credential::Document(read_document(Path::new(&path), &found.var, parse_document).await?)
+            let path = AbsolutePath::parse(PathBuf::from(path))
+                .map_err(|error| invalid_params(format!("{} {error}", found.var)))?;
+            Credential::Document(read_document(&path, &found.var, parse_document).await?)
         }
     };
     Ok(Candidate {
@@ -650,7 +642,7 @@ impl MethodFields {
 
 /// Reads the credentials document at `path`, which `what` names, and parses it with `parse`.
 async fn read_document(
-    path: &Path,
+    path: &AbsolutePath,
     what: &str,
     parse: fn(String) -> Result<Document, DocumentError>,
 ) -> Result<Document, PluginError> {
@@ -734,8 +726,13 @@ async fn configuration_choices<A: GoogleApi>(
         label: "No configuration".to_owned(),
         value: NO_CONFIGURATION.to_owned(),
     };
-    let Some(root) = Root::resolve(env) else {
-        return vec![no_configuration];
+    let root = match Root::resolve(env) {
+        Ok(Some(root)) => root,
+        Ok(None) => return vec![no_configuration],
+        Err(error) => {
+            log(format_args!("{}", error.message()));
+            return vec![no_configuration];
+        }
     };
     let Some(names) = root.all_configuration_names().await else {
         return Vec::new();
@@ -1011,7 +1008,8 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
                         from: None,
                     }),
                     Err(prefix) => problems.push(format!(
-                        "env prefix {prefix:?} must match ^[A-Z][A-Z0-9_]*_$"
+                        "env prefix {} must match ^[A-Z][A-Z0-9_]*_$",
+                        shown_name(&prefix)
                     )),
                 },
                 Source::Values { values, from } => lookups.push(Lookup::Vars {
@@ -1024,7 +1022,8 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
                     ADC => lookups.push(Lookup::Adc),
                     GCLOUD => lookups.push(Lookup::Gcloud),
                     _ => problems.push(format!(
-                        "this plugin has no detection source named {name:?}; its named sources are {ADC} and {GCLOUD}"
+                        "this plugin has no detection source named {}; its named sources are {ADC} and {GCLOUD}",
+                        shown_name(&name)
                     )),
                 },
             }
