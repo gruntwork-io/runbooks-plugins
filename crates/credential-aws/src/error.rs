@@ -103,8 +103,6 @@ mod tests {
     use crate::aws::{AwsError, AwsErrorKind, Service};
     use crate::credential::WebIdentity;
 
-    /// Called directly: macOS opens no path past 1024 bytes, so a token file
-    /// this long never reaches STS.
     #[test]
     fn an_sts_refusal_shows_the_token_file_escaped_and_cut() {
         let path = format!("/abs/\u{1b}[2J{}", "x".repeat(4_000));
