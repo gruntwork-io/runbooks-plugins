@@ -731,7 +731,9 @@ async fn configuration_choices<A: GoogleApi>(
     prover: &Prover<'_, A>,
 ) -> Vec<FieldChoicesItem> {
     let no_configuration = FieldChoicesItem {
+        detail: None,
         label: "No configuration".to_owned(),
+        unavailable: None,
         value: NO_CONFIGURATION.to_owned(),
     };
     let Some(root) = Root::resolve(env) else {
@@ -777,7 +779,12 @@ async fn configuration_choices<A: GoogleApi>(
         } else {
             format!("{value} ({})", notes.join(", "))
         };
-        choices.push(FieldChoicesItem { label, value });
+        choices.push(FieldChoicesItem {
+            detail: None,
+            label,
+            unavailable: None,
+            value,
+        });
     }
     choices.insert(usize::from(untouched.is_some()), no_configuration);
     choices
