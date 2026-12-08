@@ -274,6 +274,18 @@ async fn missing_scopes_message(scopes: &[&str]) -> TestResult<String> {
         .to_owned())
 }
 
+/// A scope is shown whole up to 256 characters, not bytes, and cut after.
+#[tokio::test]
+async fn a_scope_is_cut_after_its_256th_character() -> TestResult {
+    let (whole, long) = ("é".repeat(256), "é".repeat(257));
+    let message = missing_scopes_message(&[&whole, &long]).await?;
+    assert!(
+        message.ends_with(&format!("scopes: \"{whole}\", \"{whole}…\".")),
+        "{message}"
+    );
+    Ok(())
+}
+
 /// A scope is named quoted, with what a terminal would act on escaped.
 #[tokio::test]
 async fn a_missing_scope_is_named_escaped() -> TestResult {
