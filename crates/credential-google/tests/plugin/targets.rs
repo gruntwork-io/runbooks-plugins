@@ -3,8 +3,8 @@ use runbooks_plugin_transport::{MAX_QUOTED_CHARS, quoted};
 use serde_json::{Value, json};
 
 use crate::support::{
-    App, CLOUD_PLATFORM, Google, Grant, NOW, SA_ACCESS_TOKEN, TestResult, USER_ADC, at, detect,
-    google, rsa_key, sa_key, sign_in,
+    App, BARE_TOKEN, CLOUD_PLATFORM, Google, Grant, NOW, SA_ACCESS_TOKEN, TestResult, USER_ADC, at,
+    detect, env_value, google, rsa_key, sa_key, sign_in,
 };
 
 fn ids(result: &Value) -> Vec<&str> {
@@ -107,7 +107,7 @@ async fn select_names_a_listed_project_and_env_follows_it() -> TestResult {
     );
     let env = app.ok("env", "envResult", json!({})).await?;
     assert_eq!(
-        crate::support::env_value(&env, "CLOUDSDK_CORE_PROJECT").map(|v| v.0),
+        env_value(&env, "CLOUDSDK_CORE_PROJECT").map(|v| v.0),
         Some("quota-5678")
     );
 
@@ -147,6 +147,12 @@ async fn a_pinned_project_cannot_be_changed_or_reached_without_access() -> TestR
     app.error(
         "select",
         json!({"targets": {"project": "sandbox-1234"}}),
+        "pinMismatch",
+    )
+    .await?;
+    app.error(
+        "select",
+        json!({"targets": {"project": null}}),
         "pinMismatch",
     )
     .await?;
@@ -260,12 +266,33 @@ async fn targets_and_select_check_their_level_and_the_sign_in() -> TestResult {
     .await?;
     app.error("select", json!({"targets": {}}), "invalidParams")
         .await?;
-    // The project level is not optional, so a null is no project.
-    app.error(
-        "select",
-        json!({"targets": {"project": null}}),
-        "invalidParams",
-    )
-    .await?;
+    Ok(())
+}
+
+/// Someone with no Google Cloud project still runs the block: env answers
+/// the login without project variables, before a project is chosen and once
+/// none is.
+#[tokio::test]
+async fn a_login_runs_with_no_project() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut app = App::start(&[("GOOGLE_OAUTH_ACCESS_TOKEN", BARE_TOKEN)], &google())?;
+    let offered = app.configure(dir.path()).await?;
+    assert_eq!(at(&offered, "/levels/0/optional"), true);
+    let found = app
+        .ok("detect", "detectResult", detect(&json!([{"kind": "env"}])))
+        .await?;
+    assert_eq!(at(&found, "/identity/targets"), json!({}));
+    let runs_without_a_project = |env: &Value| {
+        env_value(env, "GOOGLE_OAUTH_ACCESS_TOKEN").is_some()
+            && env_value(env, "CLOUDSDK_CORE_PROJECT").is_none()
+    };
+    let env = app.ok("env", "envResult", json!({})).await?;
+    assert!(runs_without_a_project(&env), "{env}");
+
+    let none = json!({"targets": {"project": null}});
+    let identity = app.ok("select", "selectResult", none).await?;
+    assert_eq!(at(&identity, "/targets"), json!({"project": null}));
+    let env = app.ok("env", "envResult", json!({})).await?;
+    assert!(runs_without_a_project(&env), "{env}");
     Ok(())
 }

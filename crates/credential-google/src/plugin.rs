@@ -33,8 +33,8 @@ use crate::files::{self, AbsolutePath, CREDENTIALS_FILE, REGION_FILE, ReadError}
 use crate::gcloud::{ADC_LOGIN, Configuration, ConfigurationName, Root};
 use crate::oauth::{self, ClientFields, DEFAULT_SCOPES, given_file};
 use crate::session::{
-    self, Candidate, ChosenConfiguration, ChosenProject, Constraints, PROJECT, Prover, Session,
-    invalid_params,
+    self, Candidate, ChosenConfiguration, ChosenProject, Constraints, PROJECT, ProjectChoice,
+    Prover, Session, invalid_params,
 };
 use crate::settings::{
     DEFAULT_REGION, MAX_LISTED_ITEMS, MAX_NAME_BYTES, NotARegion, RegionChoice, Settings,
@@ -116,36 +116,46 @@ struct State<A> {
 impl<A> State<A> {
     fn select(&mut self, params: SelectParams) -> Result<SelectResult, PluginError> {
         let mut targets = params.targets;
-        let project = targets.remove(PROJECT);
-        let Some(project) = project.flatten().filter(|project| !project.is_empty()) else {
-            return Err(invalid_params("select needs targets.project"));
+        let chosen = match targets.remove(PROJECT) {
+            Some(Some(id)) if !id.is_empty() => Some(ChosenProject {
+                target: Target {
+                    name: self
+                        .project_names
+                        .get(&id)
+                        .cloned()
+                        .unwrap_or_else(|| id.clone()),
+                    id,
+                },
+                warning: None,
+            }),
+            Some(None) => None,
+            Some(Some(_)) | None => {
+                return Err(invalid_params(
+                    "select needs targets.project: a project ID, or null for none",
+                ));
+            }
         };
-        let names = self.project_names.get(&project).cloned();
         let session = self
             .session
             .as_mut()
             .ok_or_else(|| PluginError::new(ErrorKind::NotSignedIn, "Sign in first."))?;
-        if let Some(pinned) = session
-            .pinned_project
-            .as_ref()
-            .filter(|pinned| **pinned != project)
-        {
-            return Err(PluginError::new(
-                ErrorKind::PinMismatch,
-                format!(
-                    "The block pins project {}, so {} can't be selected.",
-                    quoted(pinned, MAX_QUOTED_CHARS),
-                    quoted(&project, MAX_QUOTED_CHARS)
-                ),
-            ));
+        let shown = |id: &str| quoted(id, MAX_QUOTED_CHARS);
+        let refused = match (&session.pinned_project, &chosen) {
+            (Some(pinned), Some(project)) if project.target.id != *pinned => Some(format!(
+                "The block pins project {}, so {} can't be selected.",
+                shown(pinned),
+                shown(&project.target.id)
+            )),
+            (Some(pinned), None) => Some(format!(
+                "The block pins project {}: choose it.",
+                shown(pinned)
+            )),
+            (Some(_), Some(_)) | (None, _) => None,
+        };
+        if let Some(message) = refused {
+            return Err(PluginError::new(ErrorKind::PinMismatch, message));
         }
-        session.project = Some(ChosenProject {
-            target: Target {
-                name: names.unwrap_or_else(|| project.clone()),
-                id: project,
-            },
-            warning: None,
-        });
+        session.project = chosen.map_or(ProjectChoice::NoProject, ProjectChoice::Chosen);
         Ok(SelectResult(session.identity()))
     }
 }
@@ -1006,7 +1016,7 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
                 chosen: LevelChosen::AfterSignIn,
                 label: "Project".to_owned(),
                 name: PROJECT.to_owned(),
-                optional: None,
+                optional: Some(true),
                 reach: None,
                 typed: None,
             }],
