@@ -56,7 +56,8 @@ async fn targets_lists_live_projects_across_pages_up_to_the_cap() -> TestResult 
     Ok(())
 }
 
-/// A project past the cap is reached by typing its ID, checked as a pin is.
+/// A project past the cap is reached by typing its ID or number, checked as
+/// a pin is. A listing replaces the names earlier ones gave.
 #[tokio::test]
 async fn a_typed_project_id_answers_with_that_one_project() -> TestResult {
     let dir = tempfile::tempdir()?;
@@ -68,7 +69,10 @@ async fn a_typed_project_id_answers_with_that_one_project() -> TestResult {
             Some("ACTIVE"),
         );
     }
-    google.deny("locked-9999", USER_ACCESS_TOKEN);
+    google
+        .number("415104041262", "p-598")
+        .deny("locked-zz1", USER_ACCESS_TOKEN)
+        .invalid("invalid-zz2");
     let mut app = App::start(&[("GOOGLE_CREDENTIALS", USER_ADC)], &google)?;
     app.configure(dir.path()).await?;
     app.ok(
@@ -96,26 +100,56 @@ async fn a_typed_project_id_answers_with_that_one_project() -> TestResult {
         )
         .await?;
     assert_eq!(at(&identity, "/targets/project/name"), "Project 599");
+    app.ok("targets", "targetsResult", json!({"level": "project"}))
+        .await?;
+    let identity = app
+        .ok(
+            "select",
+            "selectResult",
+            json!({"targets": {"project": "p-599"}}),
+        )
+        .await?;
+    assert_eq!(at(&identity, "/targets/project/name"), "p-599");
 
-    // An API that can't answer doesn't stop a typed project.
-    let unknown = app
-        .ok("targets", "targetsResult", typed("unknown-0002"))
+    let numbered = app
+        .ok("targets", "targetsResult", typed("415104041262"))
         .await?;
     assert_eq!(
-        unknown,
-        json!({"targets": [{"id": "unknown-0002", "name": "unknown-0002"}]})
+        numbered,
+        json!({"targets": [{"id": "p-598", "name": "Project 598"}]})
     );
+    // An API that can't answer doesn't stop a typed project.
+    for unknown in ["unknown-0002", "example.com:legacy-1"] {
+        let answered = app.ok("targets", "targetsResult", typed(unknown)).await?;
+        assert_eq!(
+            answered,
+            json!({"targets": [{"id": unknown, "name": unknown}]})
+        );
+    }
 
-    for refused in ["locked-9999", " "] {
+    let parts = [
+        quoted(USER_EMAIL, MAX_QUOTED_CHARS),
+        "my-project-123456".to_owned(),
+    ];
+    for refused in [
+        "locked-zz1",
+        "invalid-zz2",
+        "zz\n3",
+        "zz\t4",
+        "zz 5",
+        "zz\u{1b}6",
+        ".",
+        "..",
+        " ",
+    ] {
         let error = app
             .error("targets", typed(refused), "invalidParams")
             .await?;
-        assert_eq!(
-            at(&error, "/message"),
-            format!(
-                "typed must be the ID of a project {USER_EMAIL} can read, such as my-project-123456."
-            ),
-            "{refused:?}"
+        let message = at(&error, "/message");
+        let message = message.as_str().ok_or("no message")?;
+        assert!(
+            parts.iter().all(|part| message.contains(part)) && !message.contains("zz"),
+            "{refused:?}: {message}"
         );
     }
     Ok(())

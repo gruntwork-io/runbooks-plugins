@@ -24,7 +24,7 @@ use time::format_description::well_known::Rfc3339;
 use tokio::time::timeout;
 
 use crate::Secret;
-use crate::api::{GoogleApi, Network, NetworkError, Project};
+use crate::api::{ApiError, GoogleApi, Network, NetworkError, Project};
 use crate::credential::{
     Credential, Document, DocumentError, MAX_DOCUMENT_BYTES, Origin, api_error, denies_project,
     parse_document, parse_service_account_key,
@@ -927,8 +927,10 @@ fn live_target(project: Project) -> Option<Target> {
         })
 }
 
-/// The project whose ID was typed, checked as a pinned one is: refused when
-/// Google says `principal` can't read it, taken as typed when Google can't say.
+/// The project whose ID or number was typed, checked as a pinned one is:
+/// refused when Google says `principal` can't read it or rejects it, taken as
+/// typed when Google can't say. Text no project ID holds is refused before
+/// any call, since a URL path segment drops tabs, newlines, `.` and `..`.
 /// The refusal doesn't repeat what was typed.
 async fn typed_project<A: GoogleApi>(
     api: &A,
@@ -938,11 +940,13 @@ async fn typed_project<A: GoogleApi>(
 ) -> Result<Target, PluginError> {
     let refused = || {
         invalid_params(format!(
-            "typed must be the ID of a project {principal} can read, such as {EXAMPLE_PROJECT}."
+            "Type the ID of a project {} can read, such as {EXAMPLE_PROJECT}.",
+            quoted(principal, MAX_QUOTED_CHARS)
         ))
     };
     let id = typed.trim();
-    if id.is_empty() {
+    let unsendable = |c: char| c.is_control() || c.is_whitespace();
+    if matches!(id, "" | "." | "..") || id.contains(unsendable) {
         return Err(refused());
     }
     match api.get_project(token, id).await {
@@ -950,12 +954,19 @@ async fn typed_project<A: GoogleApi>(
             name: project.display_name.unwrap_or_else(|| project.id.clone()),
             id: project.id,
         }),
-        Err(error) if denies_project(&error) => Err(refused()),
+        Err(error) if denies_project(&error) || rejects_argument(&error) => Err(refused()),
         Err(_unanswered) => Ok(Target {
             id: id.to_owned(),
             name: id.to_owned(),
         }),
     }
+}
+
+fn rejects_argument(error: &ApiError) -> bool {
+    matches!(
+        error,
+        ApiError::Status { status: 400, rpc_status: Some(code), .. } if code == "INVALID_ARGUMENT"
+    )
 }
 
 /// Up to [`MAX_PROJECTS`] live projects the token can see, from at most
