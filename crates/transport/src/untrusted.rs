@@ -1,7 +1,13 @@
+use std::path::Path;
 use std::{fmt, iter};
 
 /// The most characters a message shows of a value it quotes.
 pub const MAX_QUOTED_CHARS: usize = 256;
+
+/// The most characters of a path a message takes, before they are escaped.
+/// More than [`MAX_QUOTED_CHARS`]: a path's end names its file, and a
+/// temporary directory alone can take up much of a quoted value's limit.
+const MAX_PATH_CHARS: usize = 1024;
 
 /// `text` as `{:?}` shows it. Past `max_chars` characters between the
 /// quotes, the rest is cut and `…` added. For a value from outside the
@@ -29,6 +35,27 @@ pub fn listed(items: &[impl AsRef<str>], separator: &str, max: usize) -> String 
         0 => shown,
         more => format!("{shown} and {more} more"),
     }
+}
+
+/// `path` for a message, cut to its first 1024 characters.
+///
+/// Each character a terminal would act on is escaped. Its separators and
+/// quotes stay as they are, so a Windows path reads as one.
+#[must_use]
+pub fn shown_path(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    let mut shown = String::new();
+    for c in path.chars().take(MAX_PATH_CHARS) {
+        if matches!(c, '\\' | '"' | '\'') {
+            shown.push(c);
+        } else {
+            shown.extend(c.escape_debug());
+        }
+    }
+    if path.chars().nth(MAX_PATH_CHARS).is_some() {
+        shown.push('…');
+    }
+    shown
 }
 
 /// `c` as `{:?}` shows it in a string: as [`char::escape_debug`] does, but
@@ -71,7 +98,23 @@ impl fmt::Display for DisplayName {
 
 #[cfg(test)]
 mod tests {
-    use super::{DisplayName, listed, quoted};
+    use std::path::Path;
+
+    use super::{DisplayName, listed, quoted, shown_path};
+
+    #[test]
+    fn a_path_is_shown_whole_up_to_1024_characters_with_controls_escaped() {
+        let whole = format!("/abs/{}", "é".repeat(1019));
+        assert_eq!(shown_path(Path::new(&whole)), whole);
+        assert_eq!(
+            shown_path(Path::new(&format!("{whole}é"))),
+            format!("{whole}…")
+        );
+        assert_eq!(
+            shown_path(Path::new("C:\\a \"b\" 'c'\u{1b}[2J\n\u{202e}")),
+            "C:\\a \"b\" 'c'\\u{1b}[2J\\n\\u{202e}"
+        );
+    }
 
     #[test]
     fn a_list_names_its_first_items_and_counts_the_rest() {
