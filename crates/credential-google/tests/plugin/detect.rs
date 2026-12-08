@@ -161,7 +161,7 @@ async fn a_prefix_reads_its_own_names_and_a_bad_one_is_refused_before_any_read()
         .and_then(Value::as_str)
         .unwrap_or_default();
     assert!(
-        message.contains("\"ci-\"") && message.contains("\"keychain\""),
+        message.contains("env prefix") && message.contains("named keychain"),
         "{message}"
     );
     Ok(())

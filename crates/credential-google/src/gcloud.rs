@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use runbooks_plugin_transport::PluginError;
 
 use crate::credential::{Document, MAX_DOCUMENT_BYTES, parse_document};
-use crate::files::{self, ReadError};
+use crate::files::{self, AbsolutePath, ReadError};
 use crate::session::invalid_params;
 
 /// What gcloud runs to write Application Default Credentials.
@@ -29,35 +29,57 @@ const MAX_CONFIGURATION_NAME_BYTES: usize = 248;
 
 /// gcloud's configuration directory.
 #[derive(Clone, Debug)]
-pub(crate) struct Root(PathBuf);
+pub(crate) struct Root(AbsolutePath);
 
 impl Root {
     /// `CLOUDSDK_CONFIG` when it is set, even to nothing, which means there
     /// is no gcloud configuration; otherwise `%APPDATA%\gcloud` on Windows and
     /// `~/.config/gcloud` elsewhere.
-    pub(crate) fn resolve(env: &HashMap<String, String>) -> Option<Self> {
+    ///
+    /// # Errors
+    ///
+    /// Kind `invalidParams` naming the variable, when the one used isn't an
+    /// absolute path.
+    pub(crate) fn resolve(env: &HashMap<String, String>) -> Result<Option<Self>, PluginError> {
         let set = |name: &str| {
             env.get(name)
                 .map(|value| value.trim())
                 .filter(|value| !value.is_empty())
         };
+        let from = |var: &str, path: PathBuf| {
+            AbsolutePath::parse(path)
+                .map(|path| Some(Self(path)))
+                .map_err(|error| {
+                    invalid_params(format!(
+                        "{var} {error}: gcloud's configuration directory is found from it"
+                    ))
+                })
+        };
         if let Some(root) = env.get("CLOUDSDK_CONFIG") {
             let root = root.trim();
-            return (!root.is_empty()).then(|| Self(PathBuf::from(root)));
+            if root.is_empty() {
+                return Ok(None);
+            }
+            return from("CLOUDSDK_CONFIG", PathBuf::from(root));
         }
         if cfg!(windows) {
             if let Some(app_data) = set("APPDATA") {
-                return Some(Self(PathBuf::from(app_data).join("gcloud")));
+                return from("APPDATA", PathBuf::from(app_data).join("gcloud"));
             }
-            let home = set("USERPROFILE")?;
-            return Some(Self(
+            let Some(home) = set("USERPROFILE") else {
+                return Ok(None);
+            };
+            return from(
+                "USERPROFILE",
                 PathBuf::from(home)
                     .join("AppData")
                     .join("Roaming")
                     .join("gcloud"),
-            ));
+            );
         }
-        set("HOME").map(|home| Self(PathBuf::from(home).join(".config").join("gcloud")))
+        set("HOME").map_or(Ok(None), |home| {
+            from("HOME", PathBuf::from(home).join(".config").join("gcloud"))
+        })
     }
 
     pub(crate) fn path(&self) -> &std::path::Path {
@@ -247,7 +269,8 @@ impl Configuration {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::path::PathBuf;
+    use std::error::Error;
+    use std::path::Path;
 
     use super::{Configuration, ConfigurationName, Root};
 
@@ -259,34 +282,39 @@ mod tests {
     }
 
     #[test]
-    fn cloudsdk_config_wins_and_set_but_empty_means_none() {
-        let root = Root::resolve(&env(&[
-            ("CLOUDSDK_CONFIG", "/opt/gcloud"),
-            ("HOME", "/home/a"),
-        ]));
-        assert_eq!(root.map(|root| root.0), Some(PathBuf::from("/opt/gcloud")));
-        assert!(Root::resolve(&env(&[("CLOUDSDK_CONFIG", " "), ("HOME", "/home/a")])).is_none());
+    fn cloudsdk_config_wins_and_set_but_empty_means_none() -> Result<(), Box<dyn Error>> {
+        let config = std::env::temp_dir().join("gcloud");
+        let given = config
+            .to_str()
+            .ok_or("the temporary directory isn't UTF-8")?;
+        let root = Root::resolve(&env(&[("CLOUDSDK_CONFIG", given), ("HOME", "/home/a")]))?;
+        assert_eq!(root.as_ref().map(Root::path), Some(config.as_path()));
+        let blank = Root::resolve(&env(&[("CLOUDSDK_CONFIG", " "), ("HOME", "/home/a")]))?;
+        assert!(blank.is_none());
+        Ok(())
     }
 
     #[cfg(not(windows))]
     #[test]
-    fn the_default_root_is_under_home() {
-        let root = Root::resolve(&env(&[("HOME", "/home/a")]));
+    fn the_default_root_is_under_home() -> Result<(), Box<dyn Error>> {
+        let root = Root::resolve(&env(&[("HOME", "/home/a")]))?;
         assert_eq!(
-            root.map(|root| root.0),
-            Some(PathBuf::from("/home/a/.config/gcloud"))
+            root.as_ref().map(Root::path),
+            Some(Path::new("/home/a/.config/gcloud"))
         );
-        assert!(Root::resolve(&env(&[])).is_none());
+        assert!(Root::resolve(&env(&[]))?.is_none());
+        Ok(())
     }
 
     #[cfg(windows)]
     #[test]
-    fn the_default_root_is_under_appdata() {
-        let root = Root::resolve(&env(&[("APPDATA", r"C:\Users\a\AppData\Roaming")]));
+    fn the_default_root_is_under_appdata() -> Result<(), Box<dyn Error>> {
+        let root = Root::resolve(&env(&[("APPDATA", r"C:\Users\a\AppData\Roaming")]))?;
         assert_eq!(
-            root.map(|root| root.0),
-            Some(PathBuf::from(r"C:\Users\a\AppData\Roaming\gcloud"))
+            root.as_ref().map(Root::path),
+            Some(Path::new(r"C:\Users\a\AppData\Roaming\gcloud"))
         );
+        Ok(())
     }
 
     #[test]
