@@ -9,6 +9,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
+use std::time::Duration;
 
 use std::collections::BTreeMap;
 
@@ -436,10 +437,19 @@ async fn configure_refuses_a_ca_bundle_past_1_mib_or_that_is_no_regular_file() -
         refused.push(fifo);
     }
     for bundle in refused {
-        let bundle = bundle.to_str().ok_or("a temp dir is UTF-8")?;
-        let params = configure_params(dir.path(), &[("caBundleFile", bundle)])?;
+        let shown = bundle.to_str().ok_or("a temp dir is UTF-8")?;
+        let params = configure_params(dir.path(), &[("caBundleFile", shown)])?;
         let mut app = serving()?;
-        app.error("configure", params, "invalidParams").await?;
+        let refusal = app.error("configure", params, "invalidParams");
+        // Shorter than the app's own wait, so this one ends the read.
+        match tokio::time::timeout(Duration::from_secs(5), refusal).await {
+            Ok(refused) => refused?,
+            Err(_waiting) => {
+                // Opening the FIFO to write ends a read waiting for a writer.
+                drop(fs::OpenOptions::new().write(true).open(&bundle)?);
+                return Err(format!("configure was still reading {shown} after 5 s").into());
+            }
+        };
     }
     Ok(())
 }
