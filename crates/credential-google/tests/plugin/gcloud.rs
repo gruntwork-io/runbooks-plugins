@@ -304,6 +304,26 @@ async fn a_configuration_set_up_for_another_account_is_unavailable() -> TestResu
     Ok(())
 }
 
+/// A detail holds no control characters, and every other character as the
+/// configuration file holds it.
+#[tokio::test]
+async fn a_detail_drops_control_characters_and_keeps_the_rest() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let root = gcloud_root(dir.path(), None)?;
+    let kept = "\"\\é\u{1d11e}\u{202e}\u{2066}\u{200b}\u{feff}\u{2028}";
+    std::fs::write(
+        std::path::Path::new(&root).join("configurations/config_dev"),
+        format!("[core]\nproject = a\u{1b}[31m\t\r\u{7f}\u{85}{kept}b\n"),
+    )?;
+    let mut app = App::start(&[("CLOUDSDK_CONFIG", &root)], &google())?;
+    let offered = app.configure(&dir.path().join("state")).await?;
+    assert_eq!(
+        at(&offered, "/methods/2/fields/0/choices/0/detail"),
+        json!(format!("Project a[31m{kept}b"))
+    );
+    Ok(())
+}
+
 /// The most configurations a field lists, each with the longest name, set up
 /// for another account, and with the costliest detail, still fit in one line.
 /// A `"` takes two bytes in JSON, and a detail without a project has no
