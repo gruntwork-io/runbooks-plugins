@@ -15,8 +15,8 @@ use runbooks_plugin_protocol::credential::{
     Target, TargetsParams, TargetsResult,
 };
 use runbooks_plugin_transport::{
-    CredentialPlugin, MAX_QUOTED_CHARS, OwnerOnly, PluginError, Prompts, quoted, read_ca_bundle,
-    refused_proxy, shown_name, shown_path, unusable_ca_bundle,
+    CredentialPlugin, MAX_QUOTED_CHARS, OwnerOnly, PluginError, Prompts, listed, quoted,
+    read_ca_bundle, refused_proxy, shown_name, shown_path, unusable_ca_bundle,
 };
 use serde_json::Map;
 use time::OffsetDateTime;
@@ -36,7 +36,8 @@ use crate::session::{
     invalid_params,
 };
 use crate::settings::{
-    DEFAULT_REGION, MAX_NAME_BYTES, NotARegion, RegionChoice, Settings, region_field,
+    DEFAULT_REGION, MAX_LISTED_ITEMS, MAX_NAME_BYTES, NotARegion, RegionChoice, Settings,
+    region_field,
 };
 use crate::sources::{self, FoundVars, Prefix, VarCredential};
 
@@ -1051,7 +1052,7 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
             }
         }
         if !problems.is_empty() {
-            return Err(invalid_params(problems.join("; ")));
+            return Err(invalid_params(listed(&problems, "; ", MAX_LISTED_ITEMS)));
         }
 
         // A credential that fails, or lacks a required scope, is skipped for
