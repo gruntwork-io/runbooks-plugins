@@ -6,7 +6,7 @@ use std::fmt;
 use std::io::{self, Write as _};
 use std::process::ExitCode;
 
-use runbooks_credential_aws::{AwsPlugin, Environment, Os, SdkAws, SystemClock};
+use runbooks_credential_aws::{AwsPlugin, Environment, SdkAws, SystemClock, os_named};
 use runbooks_plugin_transport::serve_stdio;
 
 fn main() -> ExitCode {
@@ -15,15 +15,11 @@ fn main() -> ExitCode {
     let env: HashMap<String, String> = std::env::vars_os()
         .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
         .collect();
-    let os = match std::env::consts::OS {
-        "windows" => Os::Windows,
-        _ => Os::Unix,
-    };
     let plugin = AwsPlugin::new(
         Box::new(SdkAws::new),
         SystemClock,
         Environment::new(env),
-        os,
+        os_named(std::env::consts::OS),
     );
 
     let runtime = match tokio::runtime::Builder::new_current_thread()

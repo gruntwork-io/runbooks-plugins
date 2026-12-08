@@ -19,6 +19,16 @@ pub use aws_runtime::fs_util::Os;
 pub(crate) use profile_file::{PROFILE_FILE_VARIABLES, ProfileSettings, Profiles, read_profiles};
 pub use sdk::SdkAws;
 
+/// The [`Os`] whose home directory rules apply to the OS `name`, spelled
+/// as `std::env::consts::OS` spells it.
+#[must_use]
+pub fn os_named(name: &str) -> Os {
+    match name {
+        "windows" => Os::Windows,
+        _ => Os::Unix,
+    }
+}
+
 /// Keys that sign AWS requests.
 #[derive(Clone, Debug)]
 pub struct AwsCredentials {
@@ -352,7 +362,14 @@ impl AwsError {
 
 #[cfg(test)]
 mod tests {
-    use super::{AwsError, AwsErrorKind, Service};
+    use super::{AwsError, AwsErrorKind, Os, Service, os_named};
+
+    #[test]
+    fn only_windows_takes_the_windows_home_rules() {
+        assert_eq!(os_named("windows"), Os::Windows);
+        assert_eq!(os_named("linux"), Os::Unix);
+        assert_eq!(os_named("macos"), Os::Unix);
+    }
 
     #[test]
     fn an_error_names_its_service() {

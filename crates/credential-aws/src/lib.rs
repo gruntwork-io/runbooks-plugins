@@ -73,7 +73,7 @@ mod test_tls;
 pub use aws::{
     AssumeRole, AssumeRoleWithWebIdentity, Aws, AwsCredentials, AwsError, AwsErrorKind,
     CallerIdentity, CredentialSource, DeviceAuthorization, Network, NetworkError, Os, SdkAws,
-    Service, SsoAccount, SsoToken, TokenPoll,
+    Service, SsoAccount, SsoToken, TokenPoll, os_named,
 };
 pub use detect::Environment;
 pub use identity::{AccountId, InvalidAccountId};
