@@ -4,9 +4,9 @@ use std::{fmt, iter};
 /// The most characters a message shows of a value it quotes.
 pub const MAX_QUOTED_CHARS: usize = 256;
 
-/// The most characters a message shows of a path. More than
-/// [`MAX_QUOTED_CHARS`]: a path's end names its file, and a temporary
-/// directory alone can take up much of a quoted value's limit.
+/// The most characters of a path a message takes, before they are escaped.
+/// More than [`MAX_QUOTED_CHARS`]: a path's end names its file, and a
+/// temporary directory alone can take up much of a quoted value's limit.
 const MAX_PATH_CHARS: usize = 1024;
 
 /// `text` as `{:?}` shows it. Past `max_chars` characters between the
