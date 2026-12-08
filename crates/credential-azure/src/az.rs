@@ -1503,21 +1503,31 @@ mod tests {
     }
 
     /// An error line that asks to run the command on the next line ends
-    /// before the ask, in any case: the message leaves that line out.
+    /// before the ask, in any case: the message leaves that line out. İ, a
+    /// byte longer in lower case, does not move the cut.
     #[test]
     fn an_error_line_ends_before_asking_to_run_a_command() {
-        for ask in ["Please run:", "please run:"] {
+        for (said, ask) in [
+            ("Interactive authentication is needed", "Please run:"),
+            ("Interactive authentication is needed", "please run:"),
+            (
+                "Interactive authentication is needed in İzmir",
+                "Please run:",
+            ),
+        ] {
             let error = failure(
                 "az account get-access-token",
                 &stderr(&[
-                    &format!("ERROR: Interactive authentication is needed. {ask}"),
+                    &format!("ERROR: {said}. {ask}"),
                     "az login --scope https://management.core.windows.net//.default",
                 ]),
             );
             assert_eq!(error.kind(), ErrorKind::Expired);
             assert_eq!(
                 error.message(),
-                "az account get-access-token failed: \"Interactive authentication is needed\". The Azure CLI sign-in has expired: sign in again."
+                format!(
+                    "az account get-access-token failed: \"{said}\". The Azure CLI sign-in has expired: sign in again."
+                )
             );
         }
     }
