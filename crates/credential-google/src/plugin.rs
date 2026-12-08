@@ -929,9 +929,10 @@ fn live_target(project: Project) -> Option<Target> {
 
 /// The project whose ID or number was typed, checked as a pinned one is:
 /// refused when Google says `principal` can't read it or rejects it, taken as
-/// typed when Google can't say. Text no project ID holds is refused before
-/// any call, since a URL path segment drops tabs, newlines, `.` and `..`.
-/// The refusal doesn't repeat what was typed.
+/// typed when Google can't say. Text that is `.` or `..`, which a URL path
+/// segment drops, or holds anything but visible ASCII, which no project ID
+/// holds, is refused before any call. The refusal doesn't repeat what was
+/// typed.
 async fn typed_project<A: GoogleApi>(
     api: &A,
     token: &Secret,
@@ -945,8 +946,7 @@ async fn typed_project<A: GoogleApi>(
         ))
     };
     let id = typed.trim();
-    let unsendable = |c: char| c.is_control() || c.is_whitespace();
-    if matches!(id, "" | "." | "..") || id.contains(unsendable) {
+    if matches!(id, "" | "." | "..") || !id.chars().all(|c| c.is_ascii_graphic()) {
         return Err(refused());
     }
     match api.get_project(token, id).await {
