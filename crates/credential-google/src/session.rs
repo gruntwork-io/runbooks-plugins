@@ -43,7 +43,7 @@ const ZONE_VARS: [&str; 2] = ["CLOUDSDK_COMPUTE_ZONE", "GOOGLE_ZONE"];
 const AUTH_TYPE_OUTPUT: &str = "GOOGLE_AUTH_TYPE";
 /// Variables the plugin reads in detection but never sets, declared so the
 /// person's own values of them stay out of a run with this sign-in.
-const STRIPPED_VARS: [&str; 2] = ["GOOGLE_CREDENTIALS", "GCLOUD_PROJECT"];
+const KEPT_OUT_NAMES: [&str; 2] = ["GOOGLE_CREDENTIALS", "GCLOUD_PROJECT"];
 
 /// Every name `configure` declares.
 pub(crate) fn names() -> Vec<String> {
@@ -55,7 +55,7 @@ pub(crate) fn names() -> Vec<String> {
         .chain(&REGION_VARS)
         .chain(&ZONE_VARS)
         .chain(&[CONFIGURATION_VAR, AUTH_TYPE_OUTPUT])
-        .chain(&STRIPPED_VARS)
+        .chain(&KEPT_OUT_NAMES)
         .map(|&name| name.to_owned())
         .collect()
 }
