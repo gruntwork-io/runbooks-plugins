@@ -3,7 +3,7 @@
 //! ARNs, names, and AWS's own error codes and messages.
 
 use runbooks_plugin_protocol::credential::ErrorKind;
-use runbooks_plugin_transport::PluginError;
+use runbooks_plugin_transport::{PluginError, shown_path};
 
 use crate::aws::{AwsError, AwsErrorKind};
 use crate::credential::WebIdentity;
@@ -74,7 +74,7 @@ pub(crate) fn aws(error: &AwsError, doing: &str) -> PluginError {
 /// the same file, so an expired or refused token's error names it.
 pub(crate) fn web_identity(error: &AwsError, web: &WebIdentity, doing: &str) -> PluginError {
     let detail = &error.detail;
-    let file = format!("{} {}", web.setting(), web.token_file().display());
+    let file = format!("{} {}", web.setting(), shown_path(web.token_file()));
     match error.kind {
         AwsErrorKind::Expired => PluginError::new(
             ErrorKind::Expired,
@@ -94,5 +94,36 @@ pub(crate) fn web_identity(error: &AwsError, web: &WebIdentity, doing: &str) -> 
         | AwsErrorKind::TimedOut
         | AwsErrorKind::Tls
         | AwsErrorKind::Unexpected => aws(error, doing),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::web_identity;
+    use crate::aws::{AwsError, AwsErrorKind, Service};
+    use crate::credential::WebIdentity;
+
+    /// Called directly: macOS opens no path past 1024 bytes, so a token file
+    /// this long never reaches STS.
+    #[test]
+    fn an_sts_refusal_shows_the_token_file_escaped_and_cut() {
+        let path = format!("/abs/\u{1b}[2J{}", "x".repeat(4_000));
+        let web = WebIdentity::new(
+            "AWS_WEB_IDENTITY_TOKEN_FILE".to_owned(),
+            &path,
+            "arn:aws:iam::123456789012:role/ci".to_owned(),
+            "ci".to_owned(),
+            None,
+        );
+        for kind in [AwsErrorKind::Expired, AwsErrorKind::Refused] {
+            let error = AwsError::new(Service::Sts, kind, "detail");
+            let error = web_identity(&error, &web, "signing in");
+            let shown = error.message();
+            assert!(
+                shown.starts_with("AWS_WEB_IDENTITY_TOKEN_FILE /abs/\\u{1b}[2Jx"),
+                "{shown}"
+            );
+            assert!(shown.chars().count() < 1_200, "{shown}");
+        }
     }
 }

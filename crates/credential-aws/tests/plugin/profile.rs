@@ -659,6 +659,26 @@ web_identity_token_file = {binary}
 }
 
 #[tokio::test]
+async fn a_web_identity_token_file_is_shown_escaped_and_cut() -> TestResult {
+    let config = format!(
+        "[profile ci]\nrole_arn = {OPS_ROLE}\nweb_identity_token_file = /abs/\u{1b}[2J{}\n",
+        "x".repeat(4_000)
+    );
+    let (_home, env) = home(&config, "", &[])?;
+    let mut app = App::start(FakeAws::default(), env).await?;
+    let error = app
+        .fails("signIn", profile_sign_in("ci", &[])?, "invalidParams")
+        .await?;
+    let shown = message(&error)?;
+    assert!(
+        shown.starts_with("profile \"ci\"'s web_identity_token_file /abs/\\u{1b}[2Jx"),
+        "{shown}"
+    );
+    assert!(shown.chars().count() < 1_200, "{shown}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_overrides_name_the_files_and_tilde_is_the_home_directory() -> TestResult {
     let (home_dir, _) = home("", "", &[])?;
     let custom = home_dir.path().join("custom");
