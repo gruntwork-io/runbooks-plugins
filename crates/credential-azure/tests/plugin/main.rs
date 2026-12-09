@@ -13,3 +13,5 @@ mod resume;
 mod scripted_az;
 mod service_principal;
 mod support;
+#[path = "../common/warm_up.rs"]
+mod warm_up;

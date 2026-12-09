@@ -15,7 +15,7 @@ use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use runbooks_plugin_protocol::PROTOCOL_VERSION;
@@ -23,6 +23,7 @@ use runbooks_plugin_protocol::credential::{ConfigureResult, ErrorKind};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::Command;
+use tokio::time::error::Elapsed;
 use tokio::time::timeout;
 
 use crate::MAX_LINE_BYTES;
@@ -50,6 +51,19 @@ type Exited = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 ///
 /// [`Failures`], naming each case the binary failed.
 pub async fn check(binary: &Path) -> Result<(), Failures> {
+    // Started once with its input closed, which ends it, so no case times its
+    // first start, and killed if still running after WAIT. How it ends, or
+    // that it can't start, is for the cases to judge.
+    if let Ok(mut warm_up) = Command::new(binary)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        let _ended: Result<io::Result<ExitStatus>, Elapsed> = timeout(WAIT, warm_up.wait()).await;
+    }
     check_with(|dir| spawn(binary, dir)).await
 }
 
