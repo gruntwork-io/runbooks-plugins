@@ -609,11 +609,14 @@ mod tests {
     /// shown escaped. Scripts
     /// stand in for `whoami.exe` and `icacls.exe`; icacls records each
     /// call's arguments, puts a file in its target once `icacls.exe.plant`
-    /// exists, and fails once `icacls.exe.fail` exists.
+    /// exists, and fails once `icacls.exe.fail` exists. Each is started once
+    /// first with `FAKE_TOOL_WARM_UP` set, which ends it at its first line,
+    /// so the test doesn't time its first start.
     #[cfg(unix)]
     #[tokio::test]
     async fn each_sign_in_directory_is_left_to_its_owner_or_removed() -> TestResult {
         use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
 
         let root = tempfile::tempdir()?;
         let system32 = root.path().join("System32");
@@ -626,8 +629,16 @@ mod tests {
             ),
         ] {
             let path = system32.join(name);
-            fs::write(&path, format!("#!/bin/sh\n{body}\n"))?;
+            fs::write(
+                &path,
+                format!("#!/bin/sh\n[ -z \"$FAKE_TOOL_WARM_UP\" ] || exit 0\n{body}\n"),
+            )?;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+            let warm_up = Command::new(&path)
+                .env("FAKE_TOOL_WARM_UP", "1")
+                .stdin(Stdio::null())
+                .status()?;
+            assert!(warm_up.success(), "{warm_up}");
         }
         let temp = tempfile::tempdir()?;
         let state_path = temp.path().join("\u{1b}[2J");

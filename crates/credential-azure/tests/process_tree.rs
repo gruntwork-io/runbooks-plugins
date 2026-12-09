@@ -3,6 +3,8 @@
 
 #[path = "common/hanging_az.rs"]
 mod hanging_az;
+#[path = "common/warm_up.rs"]
+mod warm_up;
 
 use std::error::Error;
 use std::process::Stdio;

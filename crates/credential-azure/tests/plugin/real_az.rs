@@ -26,6 +26,7 @@ use crate::support::{
     App, TestResult, WAIT, assert_valid, at, configure_params, detect_params, env_value,
     error_kind, error_message, host, now, runbooks_limits, sign_in_dirs, sign_in_params,
 };
+use crate::warm_up;
 
 fn installed(scripted: &ScriptedAz) -> InstalledAz {
     InstalledAz::new(
@@ -48,17 +49,17 @@ fn spawn_binary(program: &Path, env: Vec<(OsString, OsString)>) -> Result<Child,
     let dir = program.parent().ok_or("the script has no directory")?;
     let path = env::var_os("PATH").unwrap_or_default();
     let path = env::join_paths(iter::once(dir.to_owned()).chain(env::split_paths(&path)))?;
-    Ok(
-        Command::new(env!("CARGO_BIN_EXE_runbooks-credential-azure"))
-            .env_clear()
-            .envs(env)
-            .env("PATH", path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?,
-    )
+    let binary = Path::new(env!("CARGO_BIN_EXE_runbooks-credential-azure"));
+    warm_up::start(binary)?;
+    Ok(Command::new(binary)
+        .env_clear()
+        .envs(env)
+        .env("PATH", path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?)
 }
 
 /// The binary's answer to request `id`, past any notifications.

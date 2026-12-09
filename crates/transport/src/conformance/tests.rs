@@ -292,6 +292,23 @@ async fn a_plugin_that_repeats_a_sign_in_field_fails_each_case_that_sends_one() 
     Ok(())
 }
 
+/// The paused clock runs out each wait in virtual time, so this shows only
+/// that `check` stops waiting for its warm-up, not how the binary ends.
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn check_stops_waiting_for_a_warm_up_that_never_ends() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir()?;
+    let binary = dir.path().join("plugin");
+    fs::write(&binary, "#!/bin/sh\nexec /bin/sleep 1000\n")?;
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))?;
+    if check(&binary).await.is_ok() {
+        return Err("a binary that never ends passed".into());
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_binary_that_cannot_start_fails_every_case() -> TestResult {
     let dir = tempfile::tempdir()?;
