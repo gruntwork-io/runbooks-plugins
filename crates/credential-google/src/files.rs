@@ -186,12 +186,15 @@ mod tests {
     /// On Windows the empty file is left to its owner before the secret is
     /// written into it. Scripts stand in for `whoami.exe` and `icacls.exe`;
     /// icacls records, for each call, the file's size then and its arguments.
+    /// Each is started once first with `FAKE_TOOL_WARM_UP` set, which ends
+    /// it at its first line, so the test doesn't time its first start.
     #[cfg(unix)]
     #[tokio::test]
     async fn icacls_restricts_the_file_before_anything_is_written_to_it()
     -> Result<(), Box<dyn Error>> {
         use std::os::unix::fs::PermissionsExt;
         use std::path::Path;
+        use std::process::{Command, Stdio};
 
         let root = tempfile::tempdir()?;
         let system32 = root.path().join("System32");
@@ -204,8 +207,16 @@ mod tests {
             ),
         ] {
             let path = system32.join(name);
-            std::fs::write(&path, format!("#!/bin/sh\n{body}\n"))?;
+            std::fs::write(
+                &path,
+                format!("#!/bin/sh\n[ -z \"$FAKE_TOOL_WARM_UP\" ] || exit 0\n{body}\n"),
+            )?;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+            let warm_up = Command::new(&path)
+                .env("FAKE_TOOL_WARM_UP", "1")
+                .stdin(Stdio::null())
+                .status()?;
+            assert!(warm_up.success(), "{warm_up}");
         }
         let dir = tempfile::tempdir()?;
         let owner_only = OwnerOnly::icacls(Some(root.path().as_os_str()));

@@ -17,6 +17,8 @@ use runbooks_credential_azure::process_tree::Killer;
 use serde_json::json;
 use tempfile::TempDir;
 
+use crate::warm_up;
+
 /// A token for ana@contoso.com in Contoso, built from its claims. Its
 /// signature stands for the part that must never reach the app.
 pub(crate) fn token() -> String {
@@ -105,13 +107,7 @@ pub(crate) struct ScriptCall {
 impl ScriptedAz {
     pub(crate) fn new() -> Result<Self, Box<dyn Error>> {
         let dir = tempfile::tempdir()?;
-        let program = dir.path().join(SCRIPT.0);
-        fs::write(&program, SCRIPT.1)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&program, fs::Permissions::from_mode(0o755))?;
-        }
+        warm_up::fake_tool(&dir.path().join(SCRIPT.0), SCRIPT.1)?;
         Ok(Self { dir })
     }
 
