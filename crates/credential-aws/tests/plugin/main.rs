@@ -20,7 +20,7 @@ use jsonschema::{Draft, Registry, Validator};
 use runbooks_credential_aws::{
     AccountId, AssumeRole, AssumeRoleWithWebIdentity, Aws, AwsCredentials, AwsError, AwsErrorKind,
     AwsPlugin, CallerIdentity, Clock, Connect, CredentialSource, DeviceAuthorization, Environment,
-    Network, Region, SdkAws, Secret, Service, SsoAccount, SsoToken, TokenPoll,
+    Network, Os, Region, SdkAws, Secret, Service, SsoAccount, SsoToken, TokenPoll,
 };
 use runbooks_plugin_protocol::PROTOCOL_VERSION;
 use runbooks_plugin_protocol::credential::{DetectParams, ErrorKind};
@@ -581,9 +581,9 @@ struct App {
 }
 
 impl App {
-    /// The plugin, configured with no settings.
+    /// The plugin on Unix, configured with no settings.
     async fn start(aws: FakeAws, env: Environment) -> Result<Self, Box<dyn Error>> {
-        let mut app = Self::serving(aws, env)?;
+        let mut app = Self::serving(aws, env, Os::Unix)?;
         let configured = app
             .call(
                 "configure",
@@ -594,8 +594,8 @@ impl App {
         Ok(app)
     }
 
-    /// The plugin, not yet configured.
-    fn serving(aws: FakeAws, env: Environment) -> Result<Self, Box<dyn Error>> {
+    /// The plugin on `os`, not yet configured.
+    fn serving(aws: FakeAws, env: Environment, os: Os) -> Result<Self, Box<dyn Error>> {
         let (stdin, plugin_stdin) = duplex(64 * 1024);
         let (plugin_stdout, stdout) = duplex(64 * 1024);
         let message = json!({ "oneOf": [
@@ -604,7 +604,7 @@ impl App {
             { "$ref": format!("{ROOT}base.schema.json#/$defs/notification") },
         ]});
         let clock = FixedClock(OffsetDateTime::parse(NOW, &Rfc3339)?);
-        let plugin = AwsPlugin::new(connect(aws), clock, env);
+        let plugin = AwsPlugin::new(connect(aws), clock, env, os);
         Ok(Self {
             stdin: Some(stdin),
             stdout: BufReader::new(stdout).lines(),
@@ -883,7 +883,7 @@ async fn the_blocks_default_region_is_the_runs_when_nothing_else_names_one() -> 
         ("AWS_ACCESS_KEY_ID", "AKIAGOV"),
         ("AWS_SECRET_ACCESS_KEY", SECRET),
     ]);
-    let mut app = App::serving(aws.clone(), env)?;
+    let mut app = App::serving(aws.clone(), env, Os::Unix)?;
     app.ok(
         "configure",
         configure_params(&json!({"defaultRegion": "us-gov-east-1"})),
@@ -924,7 +924,7 @@ async fn the_blocks_default_region_is_the_runs_when_nothing_else_names_one() -> 
 /// Every problem with the settings at once, each by name.
 #[tokio::test]
 async fn settings_aws_does_not_have_or_a_bad_region_are_refused_by_name() -> TestResult {
-    let mut app = App::serving(FakeAws::default(), Environment::default())?;
+    let mut app = App::serving(FakeAws::default(), Environment::default(), Os::Unix)?;
     let hidden =
         "AWS has no setting (a name that is not an identifier): its only setting is defaultRegion";
     for (settings, says, never) in [
@@ -990,7 +990,7 @@ async fn configure_refuses_a_ca_bundle_or_proxy_it_cannot_use_by_name() -> TestR
             .map(|network| (network.ca_bundle, network.proxy)),
         Some((None, None))
     );
-    let mut app = App::serving(aws.clone(), Environment::default())?;
+    let mut app = App::serving(aws.clone(), Environment::default(), Os::Unix)?;
 
     let dir = tempfile::tempdir()?;
     let file = |name: &str, bytes: &[u8]| -> Result<String, Box<dyn Error>> {
@@ -1053,7 +1053,7 @@ async fn configure_refuses_a_ca_bundle_or_proxy_it_cannot_use_by_name() -> TestR
     let mut padded = fs::read(bundle)?;
     padded.resize(1024 * 1024, b'\n');
     let padded = file("padded.pem", &padded)?;
-    App::serving(aws, Environment::default())?
+    App::serving(aws, Environment::default(), Os::Unix)?
         .ok(
             "configure",
             network_params(&[("caBundleFile", padded.as_str())])?,
@@ -1649,6 +1649,7 @@ async fn the_plugins_debug_shows_its_credential_but_never_a_secret() -> TestResu
         connect(aws),
         FixedClock(OffsetDateTime::parse(NOW, &Rfc3339)?),
         env,
+        Os::Unix,
     );
     let params: DetectParams = serde_json::from_value(
         json!({"sources": [{"kind": "env"}], "pins": {}, "requirements": []}),
@@ -1672,6 +1673,7 @@ async fn an_unconfigured_plugin_refuses_detect() -> TestResult {
         connect(FakeAws::default()),
         FixedClock(OffsetDateTime::parse(NOW, &Rfc3339)?),
         Environment::default(),
+        Os::Unix,
     );
     let params: DetectParams = serde_json::from_value(
         json!({"sources": [{"kind": "env"}], "pins": {}, "requirements": []}),
