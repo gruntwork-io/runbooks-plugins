@@ -1186,11 +1186,11 @@ async fn detect_finds_env_keys_and_checks_them_in_the_partition_of_their_region(
     );
     assert_eq!(
         values.get("AWS_REGION"),
-        Some(&("us-gov-east-1".to_owned(), false, both))
+        Some(&("us-gov-east-1".to_owned(), false, both.clone()))
     );
     assert_eq!(
         values.get("AWS_DEFAULT_REGION"),
-        Some(&("us-gov-east-1".to_owned(), false, vec!["env".to_owned()]))
+        Some(&("us-gov-east-1".to_owned(), false, both))
     );
     assert_identity_values(
         &env,
@@ -1536,11 +1536,11 @@ async fn static_keys_sign_in_and_a_run_gets_them_with_the_chosen_region() -> Tes
     );
     assert_eq!(
         values.get("AWS_REGION"),
-        Some(&("ca-central-1".to_owned(), false, both))
+        Some(&("ca-central-1".to_owned(), false, both.clone()))
     );
     assert_eq!(
         values.get("AWS_DEFAULT_REGION"),
-        Some(&("ca-central-1".to_owned(), false, vec!["env".to_owned()]))
+        Some(&("ca-central-1".to_owned(), false, both))
     );
     // No session token: the output is empty and the variable unset.
     assert_eq!(

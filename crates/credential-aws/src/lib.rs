@@ -46,8 +46,9 @@
 //! - **A run gets** `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
 //!   `AWS_SESSION_TOKEN` and `AWS_REGION`, as env and as outputs, and
 //!   `AWS_CREDENTIAL_EXPIRATION` when the keys expire. It also gets
-//!   `AWS_DEFAULT_REGION`, equal to `AWS_REGION`, as env only. Keys without
-//!   a session token give `AWS_SESSION_TOKEN` only as an empty output.
+//!   `AWS_DEFAULT_REGION`, equal to `AWS_REGION`, as env and as an output.
+//!   Keys without a session token give `AWS_SESSION_TOKEN` only as an empty
+//!   output.
 //!   `AWS_ACCOUNT_ID`, the checked caller's account, comes as env and as an
 //!   output. As outputs only: `AWS_ACCOUNT_NAME`, the IAM Identity Center
 //!   account name, else the IAM alias, else empty; `AWS_PRINCIPAL_ARN`;

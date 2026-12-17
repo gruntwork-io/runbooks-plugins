@@ -963,12 +963,7 @@ fn env_values(ready: &Ready) -> Result<Vec<EnvValue>, PluginError> {
             |token| EnvValue::new(AWS_SESSION_TOKEN, token.expose(), Sensitive, both()),
         ),
         EnvValue::new(AWS_REGION, ready.region.as_str(), Plain, both()),
-        EnvValue::new(
-            AWS_DEFAULT_REGION,
-            ready.region.as_str(),
-            Plain,
-            vec![EnvValueToItem::Env],
-        ),
+        EnvValue::new(AWS_DEFAULT_REGION, ready.region.as_str(), Plain, both()),
         EnvValue::new(AWS_ACCOUNT_ID, principal.account.as_str(), Plain, both()),
         EnvValue::new(
             AWS_ACCOUNT_NAME,
