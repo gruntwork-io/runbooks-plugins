@@ -402,6 +402,19 @@ fn a_choice_without_a_label_is_refused() -> TestResult {
     )
 }
 
+#[test]
+fn a_choice_carries_a_detail_and_why_it_is_unavailable() -> TestResult {
+    round_trip::<credential::Field>(
+        "credential.schema.json#/$defs/field",
+        &field_with_choices(&json!([{
+            "value": "dev",
+            "label": "dev",
+            "detail": "Project sandbox-1234 · europe-west1",
+            "unavailable": "Set up for another account: \"ana@example.org\"",
+        }])),
+    )
+}
+
 // Runbooks 333e3840 (draft PR #547): a sign-in method can ask for one field
 // of a group.
 
