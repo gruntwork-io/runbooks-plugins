@@ -30,7 +30,7 @@ use crate::credential::{
     parse_document, parse_service_account_key, zones_error,
 };
 use crate::files::{self, AbsolutePath, CREDENTIALS_FILE, REGION_FILE, ReadError};
-use crate::gcloud::{ADC_LOGIN, Configuration, ConfigurationName, Root};
+use crate::gcloud::{ADC_LOGIN, Configuration, ConfigurationError, ConfigurationName, Root};
 use crate::oauth::{self, ClientFields, DEFAULT_SCOPES, given_file};
 use crate::session::{
     self, Candidate, ChosenConfiguration, ChosenProject, Constraints, PROJECT, PROJECT_ID,
@@ -445,8 +445,10 @@ impl<A: GoogleApi> GooglePlugin<A> {
         let name = active_configuration_name(&root, &self.host.env)
             .await?
             .unwrap_or_else(ConfigurationName::gcloud_default);
-        let Some(configuration) = read_configuration(&root, &name).await? else {
-            return Ok(None);
+        let configuration = match implicit_configuration(&root, &name).await {
+            Ok(Some(configuration)) => configuration,
+            Ok(None) => return Ok(None),
+            Err(error) => return Err(unusable_configuration(&root, &name, &error)),
         };
         Ok(root
             .adc()
@@ -480,10 +482,22 @@ async fn untouched_configuration(root: &Root, env: &HashMap<String, String>) -> 
     let name = active
         .clone()
         .unwrap_or_else(ConfigurationName::gcloud_default);
-    match (root.configuration(&name).await, active) {
+    match (implicit_configuration(root, &name).await, active) {
         (Ok(None), Some(active)) => Untouched::Missing(active),
         (Ok(None), None) => Untouched::Unset,
         (Ok(Some(_)) | Err(_), _) => Untouched::Held(name),
+    }
+}
+
+/// Configuration `name`, gcloud's active one or `default`: a link to nothing
+/// counts as absent.
+async fn implicit_configuration(
+    root: &Root,
+    name: &ConfigurationName,
+) -> Result<Option<Configuration>, ConfigurationError> {
+    match root.configuration(name).await {
+        Err(ConfigurationError::Dangling) => Ok(None),
+        read => read,
     }
 }
 
@@ -536,13 +550,21 @@ async fn read_configuration(
     root: &Root,
     name: &ConfigurationName,
 ) -> Result<Option<Configuration>, PluginError> {
-    root.configuration(name).await.map_err(|error| {
-        invalid_params(format!(
-            "gcloud's configuration {} in {}: the file {error}",
-            name.as_str(),
-            shown_path(root.path())
-        ))
-    })
+    root.configuration(name)
+        .await
+        .map_err(|error| unusable_configuration(root, name, &error))
+}
+
+fn unusable_configuration(
+    root: &Root,
+    name: &ConfigurationName,
+    error: &ConfigurationError,
+) -> PluginError {
+    invalid_params(format!(
+        "gcloud's configuration {} in {}: the file {error}",
+        name.as_str(),
+        shown_path(root.path())
+    ))
 }
 
 fn gcloud_candidate(document: Document, configuration: Option<Configuration>) -> Candidate {

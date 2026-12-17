@@ -364,6 +364,72 @@ async fn a_configuration_whose_file_cant_be_used_is_unavailable_saying_why() -> 
     Ok(())
 }
 
+/// A configuration whose file is a link to nothing is unavailable, and
+/// signing in with it says why.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_configuration_linked_to_nothing_is_unavailable_saying_why() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let root = gcloud_root(dir.path(), None)?;
+    let configurations = std::path::Path::new(&root).join("configurations");
+    std::os::unix::fs::symlink(
+        dir.path().join("missing"),
+        configurations.join("config_dangling"),
+    )?;
+    let mut app = App::start(&[("CLOUDSDK_CONFIG", &root)], &google())?;
+    let offered = app.configure(&dir.path().join("state")).await?;
+    let dangling = sign_in("gcloud", &json!({"configuration": "dangling"}));
+    let error = app.error("signIn", dangling, "invalidParams").await?;
+    let message = at(&error, "/message");
+    assert!(
+        message
+            .as_str()
+            .is_some_and(|m| m.ends_with(": the file is a link to a file that can't be found")),
+        "{error}"
+    );
+    assert_eq!(
+        at(&offered, "/methods/2/fields/0/choices/2"),
+        json!({"value": "dangling", "label": "dangling", "unavailable": "Its file is a link to a file that can't be found"})
+    );
+    Ok(())
+}
+
+/// An active configuration whose file is a link to nothing is one that
+/// doesn't exist, but listed unavailable among the rest.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_active_configuration_linked_to_nothing_doesnt_exist() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let root = gcloud_root(dir.path(), Some(USER_ADC))?;
+    let root = std::path::Path::new(&root);
+    std::os::unix::fs::symlink(
+        dir.path().join("missing"),
+        root.join("configurations/config_dangling"),
+    )?;
+    std::fs::write(root.join("active_config"), "dangling\n")?;
+    let mut app = App::start(&[("CLOUDSDK_CONFIG", path_str(root)?)], &google())?;
+    let offered = app.configure(&dir.path().join("state")).await?;
+    let gcloud = detect(&json!([{"kind": "named", "name": "gcloud"}]));
+    let found = app.ok("detect", "detectResult", gcloud).await?;
+    assert_eq!(found, json!({"found": false}));
+    let signed_in = app.call("signIn", sign_in("gcloud", &json!({}))).await?;
+    assert_eq!(
+        at(&signed_in, "/result/warnings"),
+        json!([{"message": "gcloud's active configuration \"dangling\" doesn't exist, so this sign-in uses the Application Default Credentials with no configuration."}]),
+        "{signed_in}"
+    );
+    assert_eq!(
+        at(&offered, "/methods/2/fields/0/choices"),
+        json!([
+            {"value": "", "label": "No configuration"},
+            {"value": "dangling", "label": "dangling", "unavailable": "Its file is a link to a file that can't be found"},
+            {"value": "default", "label": "default", "detail": "Project quota-5678"},
+            {"value": "dev", "label": "dev", "detail": "Project sandbox-1234 · europe-west1 · europe-west1-b"},
+        ])
+    );
+    Ok(())
+}
+
 /// A detail holds no control characters, and every other character as the
 /// configuration file holds it.
 #[tokio::test]

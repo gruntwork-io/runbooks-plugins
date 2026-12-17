@@ -96,6 +96,36 @@ async fn targets_says_more_only_when_a_live_project_is_left_out() -> TestResult 
     Ok(())
 }
 
+#[tokio::test]
+async fn targets_stops_reading_once_a_live_project_is_past_the_cap() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let google = google();
+    // google() holds two.
+    for n in 2..1600 {
+        google.project(
+            &format!("p-{n:04}"),
+            &format!("Project {n}"),
+            Some("ACTIVE"),
+        );
+    }
+    let mut app = App::start(&[("GOOGLE_CREDENTIALS", USER_ADC)], &google)?;
+    app.configure(dir.path()).await?;
+    app.ok(
+        "detect",
+        "detectResult",
+        json!({"sources": [{"kind": "env"}], "pins": {}, "requirements": []}),
+    )
+    .await?;
+
+    let listed = app
+        .ok("targets", "targetsResult", json!({"level": "project"}))
+        .await?;
+    assert_eq!(ids(&listed).len(), MAX_PROJECTS);
+    assert_eq!(listed.get("more"), Some(&Value::Bool(true)));
+    assert_eq!(google.page_sizes().len(), 2);
+    Ok(())
+}
+
 /// A project past the cap is reached by typing its ID or number, checked as
 /// a pin is. A listing replaces the names earlier ones gave.
 #[tokio::test]

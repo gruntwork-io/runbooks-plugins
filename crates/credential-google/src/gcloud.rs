@@ -124,6 +124,13 @@ impl Root {
         let path = self.configurations().join(format!("config_{}", name.0));
         match files::read_text(&path, MAX_CONFIGURATION_BYTES).await {
             Ok(text) => Configuration::parse(name.clone(), &text).map(Some),
+            Err(ReadError::NotFound)
+                if tokio::fs::symlink_metadata(&path)
+                    .await
+                    .is_ok_and(|metadata| metadata.is_symlink()) =>
+            {
+                Err(ConfigurationError::Dangling)
+            }
             Err(ReadError::NotFound) => Ok(None),
             Err(error) => Err(ConfigurationError::Read(error)),
         }
@@ -224,6 +231,8 @@ impl ConfigurationName {
 pub(crate) enum ConfigurationError {
     #[error(transparent)]
     Read(ReadError),
+    #[error("is a link to a file that can't be found")]
+    Dangling,
     #[error("has a core/project that isn't a Google Cloud project ID")]
     Project,
 }
