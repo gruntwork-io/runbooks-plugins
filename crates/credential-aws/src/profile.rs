@@ -6,9 +6,11 @@
 
 use std::collections::HashMap;
 use std::num::ParseIntError;
+use std::path::Path;
 use std::time::Duration;
 
 use runbooks_plugin_protocol::credential::FieldChoicesItem;
+use runbooks_plugin_transport::{listed, quoted, shown_path};
 use time::OffsetDateTime;
 
 use crate::aws::{
@@ -56,7 +58,11 @@ enum RoleSource<'a> {
 /// never a value from the files.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum ProfileError {
-    #[error("there is no AWS profile {name:?} in {files}: {}", listed(profiles))]
+    #[error(
+        "there is no AWS profile {} in {files}: {}",
+        quoted(name, PROFILE_NAME_CHARS),
+        shown_profiles(profiles)
+    )]
     Missing {
         name: String,
         files: String,
@@ -114,11 +120,21 @@ pub(crate) enum ProfileError {
     },
 }
 
-fn listed(profiles: &[String]) -> String {
+/// The most characters of a profile name an error shows.
+const PROFILE_NAME_CHARS: usize = 64;
+
+/// The most profiles an error lists.
+const LISTED_PROFILES: usize = 10;
+
+fn shown_profiles(profiles: &[String]) -> String {
     if profiles.is_empty() {
         "there are no profiles".to_owned()
     } else {
-        format!("the profiles are {}", profiles.join(", "))
+        let names: Vec<String> = profiles
+            .iter()
+            .map(|name| quoted(name, PROFILE_NAME_CHARS))
+            .collect();
+        format!("the profiles are {}", listed(&names, ", ", LISTED_PROFILES))
     }
 }
 
@@ -167,10 +183,11 @@ pub(crate) fn file_env(env: &Environment) -> HashMap<String, String> {
 
 /// The two files, for messages.
 fn files(env: &Environment) -> String {
-    let config = env.get("AWS_CONFIG_FILE").unwrap_or("~/.aws/config");
-    let credentials = env
-        .get("AWS_SHARED_CREDENTIALS_FILE")
-        .unwrap_or("~/.aws/credentials");
+    let [config, credentials] = [
+        ("AWS_CONFIG_FILE", "~/.aws/config"),
+        ("AWS_SHARED_CREDENTIALS_FILE", "~/.aws/credentials"),
+    ]
+    .map(|(variable, default)| shown_path(Path::new(env.get(variable).unwrap_or(default))));
     format!("{config} or {credentials}")
 }
 
