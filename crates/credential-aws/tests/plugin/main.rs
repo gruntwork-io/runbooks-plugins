@@ -42,6 +42,7 @@ const ACCOUNT: &str = "123456789012";
 const OTHER_ACCOUNT: &str = "210987654321";
 const ROLE_ARN: &str = "arn:aws:sts::123456789012:assumed-role/deploy/ci";
 const USER_ARN: &str = "arn:aws:iam::210987654321:user/alice";
+const ROOT_ARN: &str = "arn:aws:iam::210987654321:root";
 /// What the fixed clock reads.
 const NOW: &str = "2026-11-24T18:00:00Z";
 
@@ -193,6 +194,14 @@ impl FakeAws {
         Ok(self)
     }
 
+    /// `access_key_id`'s caller has no IAM alias.
+    fn unaliased(mut self, access_key_id: &str) -> Self {
+        if let Some(Ok(caller)) = self.callers.get_mut(access_key_id) {
+            caller.alias = None;
+        }
+        self
+    }
+
     fn signed_with(mut self, access_key_id: &str, secret: &str) -> Self {
         self.secrets
             .insert(access_key_id.to_owned(), secret.to_owned());
@@ -234,13 +243,21 @@ impl FakeAws {
     fn account(mut self, id: &str, name: &str, roles: &[&str]) -> Result<Self, Box<dyn Error>> {
         self.sso.accounts.push(SsoAccount {
             id: AccountId::parse(id)?,
-            name: name.to_owned(),
+            name: Some(name.to_owned()),
         });
         self.sso.roles.insert(
             id.to_owned(),
             roles.iter().map(|r| (*r).to_owned()).collect(),
         );
         Ok(self)
+    }
+
+    /// The listed account `id` has no name.
+    fn unnamed(mut self, id: &str) -> Self {
+        if let Some(account) = self.sso.accounts.iter_mut().find(|a| a.id.as_str() == id) {
+            account.name = None;
+        }
+        self
     }
 
     /// `GetRoleCredentials` for `role` in `account` answers these, in order.
@@ -646,6 +663,7 @@ impl App {
                 .map_err(|e| format!("{line}: {e}"))?;
             if let Some(answered) = message.get("id").and_then(Value::as_i64) {
                 let method = self.methods.get(&answered).cloned().unwrap_or_default();
+                assert_identity_names(&method, &message)?;
                 self.written.push((method, line));
                 self.early.insert(answered, message);
             } else {
@@ -752,6 +770,48 @@ fn values_of(env: &Value) -> Result<HashMap<String, Delivered>, Box<dyn Error>> 
     Ok(out)
 }
 
+/// Every `env` result has each identity name, not sensitive, even when empty.
+fn assert_identity_names(method: &str, response: &Value) -> TestResult {
+    let Some(env) = response.get("result").filter(|_| method == "env") else {
+        return Ok(());
+    };
+    let values = values_of(env)?;
+    for name in [
+        "AWS_ACCOUNT_ID",
+        "AWS_ACCOUNT_NAME",
+        "AWS_PRINCIPAL_ARN",
+        "AWS_ROLE_NAME",
+        "AWS_AUTH_TYPE",
+    ] {
+        let sensitive = values.get(name).map(|(_, sensitive, _)| *sensitive);
+        assert_eq!(sensitive, Some(false), "{name}");
+    }
+    Ok(())
+}
+
+/// `env`'s identity values, none sensitive: the account id as env and
+/// output, then the account name, principal ARN, role name and auth type as
+/// outputs only.
+fn assert_identity_values(env: &Value, [account, name, arn, role, auth]: [&str; 5]) -> TestResult {
+    let values = values_of(env)?;
+    let both = || vec!["env".to_owned(), "output".to_owned()];
+    let output = || vec!["output".to_owned()];
+    for (variable, value, to) in [
+        ("AWS_ACCOUNT_ID", account, both()),
+        ("AWS_ACCOUNT_NAME", name, output()),
+        ("AWS_PRINCIPAL_ARN", arn, output()),
+        ("AWS_ROLE_NAME", role, output()),
+        ("AWS_AUTH_TYPE", auth, output()),
+    ] {
+        assert_eq!(
+            values.get(variable),
+            Some(&(value.to_owned(), false, to)),
+            "{variable}"
+        );
+    }
+    Ok(())
+}
+
 // configure.
 
 #[tokio::test]
@@ -776,11 +836,15 @@ async fn configure_offers_static_keys_the_levels_and_every_name_it_sets_or_keeps
             "AWS_REGION",
             "AWS_DEFAULT_REGION",
             "AWS_CREDENTIAL_EXPIRATION",
+            "AWS_ACCOUNT_ID",
+            "AWS_ACCOUNT_NAME",
+            "AWS_PRINCIPAL_ARN",
+            "AWS_ROLE_NAME",
+            "AWS_AUTH_TYPE",
             // Declared, never returned by env.
             "AWS_PROFILE",
             "AWS_DEFAULT_PROFILE",
-            "AWS_SECURITY_TOKEN",
-            "AWS_ACCOUNT_ID"
+            "AWS_SECURITY_TOKEN"
         ])
     );
     let levels: Vec<&str> = result
@@ -1118,7 +1182,8 @@ async fn detect_finds_env_keys_and_checks_them_in_the_partition_of_their_region(
         values.get("AWS_DEFAULT_REGION"),
         Some(&("us-gov-east-1".to_owned(), false, vec!["env".to_owned()]))
     );
-    assert_eq!(values.len(), 5);
+    assert_identity_values(&env, [ACCOUNT, "sandbox", ROLE_ARN, "deploy", "env"])?;
+    assert_eq!(values.len(), 10);
     Ok(())
 }
 
@@ -1419,7 +1484,9 @@ async fn a_region_that_is_not_one_names_its_variable() -> TestResult {
 
 #[tokio::test]
 async fn static_keys_sign_in_and_a_run_gets_them_with_the_chosen_region() -> TestResult {
-    let aws = FakeAws::default().caller("AKIAKEYS", OTHER_ACCOUNT, USER_ARN)?;
+    let aws = FakeAws::default()
+        .caller("AKIAKEYS", OTHER_ACCOUNT, USER_ARN)?
+        .unaliased("AKIAKEYS");
     let mut app = App::start(aws.clone(), Environment::default()).await?;
     let identity = app
         .ok(
@@ -1466,6 +1533,22 @@ async fn static_keys_sign_in_and_a_run_gets_them_with_the_chosen_region() -> Tes
         None,
         "keys that never expire"
     );
+    // An IAM user with no alias: no role and no account name.
+    assert_identity_values(&env, [OTHER_ACCOUNT, "", USER_ARN, "", "credentials"])?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn root_keys_give_a_run_an_empty_role_name() -> TestResult {
+    let aws = FakeAws::default().caller("AKIAROOT", OTHER_ACCOUNT, ROOT_ARN)?;
+    let mut app = App::start(aws, Environment::default()).await?;
+    app.ok("signIn", keys_sign_in("AKIAROOT", &[])?, "signInResult")
+        .await?;
+    let env = app.ok("env", json!({}), "envResult").await?;
+    assert_identity_values(
+        &env,
+        [OTHER_ACCOUNT, "sandbox", ROOT_ARN, "", "credentials"],
+    )?;
     Ok(())
 }
 

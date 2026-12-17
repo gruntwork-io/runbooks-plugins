@@ -80,8 +80,9 @@ impl SsoLogin {
 
     pub(crate) fn remember(&mut self, accounts: &[SsoAccount]) {
         for account in accounts {
-            self.account_names
-                .insert(account.id.clone(), account.name.clone());
+            if let Some(name) = &account.name {
+                self.account_names.insert(account.id.clone(), name.clone());
+            }
         }
     }
 }

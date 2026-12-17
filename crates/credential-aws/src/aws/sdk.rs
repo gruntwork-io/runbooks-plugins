@@ -209,8 +209,8 @@ impl Aws for SdkAws {
             .credentials_provider(sdk_credentials(credentials));
         iam.set_endpoint_url(self.endpoint.clone());
         let iam = aws_sdk_iam::Client::from_conf(iam.build());
-        // The alias only names the account on the identity card. Keys that
-        // may not call iam:ListAccountAliases still sign in.
+        // The alias only names the account. Keys that may not call
+        // iam:ListAccountAliases still sign in.
         let alias = iam
             .list_account_aliases()
             .send()
@@ -387,7 +387,7 @@ impl Aws for SdkAws {
                 let name = account
                     .account_name()
                     .and_then(DisplayName::new)
-                    .map_or_else(|| id.to_string(), |name| name.to_string());
+                    .map(|name| name.to_string());
                 Some(SsoAccount { id, name })
             }));
             next_token = page.next_token().map(str::to_owned);
@@ -1041,7 +1041,7 @@ mod tests {
             "/assignment/accounts" if second_page => json(
                 200,
                 None,
-                r#"{"accountList":[{"accountId":"210987654321","accountName":""},{"accountId":"not-an-account","accountName":"Bad"}]}"#,
+                r#"{"accountList":[{"accountId":"210987654321","accountName":""},{"accountId":"345678901234","accountName":"\u0007\n"},{"accountId":"not-an-account","accountName":"Bad"}]}"#,
             ),
             "/assignment/accounts" => json(
                 200,
@@ -1096,10 +1096,11 @@ mod tests {
         Ok(AccountId::parse("123456789012")?)
     }
 
-    /// Every page is listed, with the token. An account with an empty name
-    /// goes by its id, and one whose id is not an account id is left out.
+    /// Every page is listed, with the token. An account whose name is empty
+    /// or only control characters has none, and one whose id is not an
+    /// account id is left out.
     #[tokio::test]
-    async fn the_accounts_are_every_pages_by_name_or_else_id() -> TestResult {
+    async fn the_accounts_are_every_pages_named_only_by_a_name_fit_to_show() -> TestResult {
         let sso = FakeSso::start(iam_identity_center)?;
         let accounts = sso
             .aws
@@ -1110,11 +1111,15 @@ mod tests {
             [
                 SsoAccount {
                     id: production()?,
-                    name: "Production".to_owned(),
+                    name: Some("Production".to_owned()),
                 },
                 SsoAccount {
                     id: AccountId::parse("210987654321")?,
-                    name: "210987654321".to_owned(),
+                    name: None,
+                },
+                SsoAccount {
+                    id: AccountId::parse("345678901234")?,
+                    name: None,
                 },
             ]
         );

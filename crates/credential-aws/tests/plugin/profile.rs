@@ -335,7 +335,8 @@ region = us-gov-east-1
     assert_eq!(at(&identity, "/kind"), "role");
     assert_eq!(at(&identity, "/targets/role/id"), "deploy");
     assert_eq!(at(&identity, "/expiresAt"), IN_AN_HOUR);
-    let values = values_of(&app.ok("env", json!({}), "envResult").await?)?;
+    let env = app.ok("env", json!({}), "envResult").await?;
+    let values = values_of(&env)?;
     assert_eq!(
         values.get("AWS_ACCESS_KEY_ID").ok_or("no key")?.0,
         "ASIADEPLOY"
@@ -348,6 +349,7 @@ region = us-gov-east-1
         values.get("AWS_REGION").ok_or("no region")?.0,
         "us-gov-east-1"
     );
+    assert_identity_values(&env, [ACCOUNT, "sandbox", DEPLOY_ARN, "deploy", "profile"])?;
     Ok(())
 }
 

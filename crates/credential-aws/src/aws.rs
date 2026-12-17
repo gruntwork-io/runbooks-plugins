@@ -126,8 +126,8 @@ pub struct SsoToken {
 pub struct SsoAccount {
     /// The account's id.
     pub id: AccountId,
-    /// The account's name in AWS Organizations, else its id.
-    pub name: String,
+    /// The account's name in AWS Organizations, if AWS gives one fit to show.
+    pub name: Option<String>,
 }
 
 /// The AWS calls the plugin makes.

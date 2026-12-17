@@ -16,12 +16,11 @@
 //!   In the environment, `AWS_DEFAULT_REGION` stands in for an unset
 //!   `AWS_REGION`.
 //! - **Names kept out**: `configure` also names `AWS_PROFILE`,
-//!   `AWS_DEFAULT_PROFILE`, `AWS_SECURITY_TOKEN` and `AWS_ACCOUNT_ID`, which
-//!   `env` never returns. Beside the run's keys, a profile name makes AWS
-//!   tools fail when the profile is missing and can change the region, and
-//!   the JavaScript SDK takes the credentials of `AWS_PROFILE`'s profile.
-//!   `AWS_SECURITY_TOKEN` overrides `AWS_SESSION_TOKEN` in boto3 and the CLI,
-//!   and `AWS_ACCOUNT_ID` changes account-based endpoints.
+//!   `AWS_DEFAULT_PROFILE` and `AWS_SECURITY_TOKEN`, which `env` never
+//!   returns. Beside the run's keys, a profile name makes AWS tools fail when
+//!   the profile is missing and can change the region, and the JavaScript
+//!   SDK takes the credentials of `AWS_PROFILE`'s profile.
+//!   `AWS_SECURITY_TOKEN` overrides `AWS_SESSION_TOKEN` in boto3 and the CLI.
 //! - **Sign-in methods**: `credentials`, an access key with its secret and an
 //!   optional session token; `sso`, IAM Identity Center's device
 //!   authorization, approved in the browser, then an account and a role;
@@ -49,6 +48,13 @@
 //!   `AWS_CREDENTIAL_EXPIRATION` when the keys expire. It also gets
 //!   `AWS_DEFAULT_REGION`, equal to `AWS_REGION`, as env only. Keys without
 //!   a session token give `AWS_SESSION_TOKEN` only as an empty output.
+//!   `AWS_ACCOUNT_ID`, the checked caller's account, comes as env and as an
+//!   output. As outputs only: `AWS_ACCOUNT_NAME`, the IAM Identity Center
+//!   account name, else the IAM alias, else empty; `AWS_PRINCIPAL_ARN`;
+//!   `AWS_ROLE_NAME`, empty for an IAM user or root; and `AWS_AUTH_TYPE`, the
+//!   identity's method. A session detected again from the block's own saved
+//!   values, as a resumed one is, answers `values` as `AWS_AUTH_TYPE` and the
+//!   IAM alias, else empty, as `AWS_ACCOUNT_NAME`.
 //!
 //! [`AwsPlugin`] answers the protocol; [`Aws`] is everything it asks AWS.
 

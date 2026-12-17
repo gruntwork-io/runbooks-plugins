@@ -15,23 +15,29 @@ use crate::detect::{
 use crate::identity::{ACCOUNT, ROLE};
 use crate::region::{InvalidRegion, Region};
 
+pub(crate) const AWS_ACCOUNT_ID: &str = "AWS_ACCOUNT_ID";
+pub(crate) const AWS_ACCOUNT_NAME: &str = "AWS_ACCOUNT_NAME";
+pub(crate) const AWS_PRINCIPAL_ARN: &str = "AWS_PRINCIPAL_ARN";
+pub(crate) const AWS_ROLE_NAME: &str = "AWS_ROLE_NAME";
+pub(crate) const AWS_AUTH_TYPE: &str = "AWS_AUTH_TYPE";
+
 /// Every name a run may get.
-pub(crate) const NAMES: [&str; 6] = [
+pub(crate) const NAMES: [&str; 11] = [
     AWS_ACCESS_KEY_ID,
     AWS_SECRET_ACCESS_KEY,
     AWS_SESSION_TOKEN,
     AWS_REGION,
     AWS_DEFAULT_REGION,
     AWS_CREDENTIAL_EXPIRATION,
+    AWS_ACCOUNT_ID,
+    AWS_ACCOUNT_NAME,
+    AWS_PRINCIPAL_ARN,
+    AWS_ROLE_NAME,
+    AWS_AUTH_TYPE,
 ];
 
 /// Names kept out: `configure` declares them and `env` never returns them.
-const KEPT_OUT_NAMES: [&str; 4] = [
-    "AWS_PROFILE",
-    "AWS_DEFAULT_PROFILE",
-    "AWS_SECURITY_TOKEN",
-    "AWS_ACCOUNT_ID",
-];
+const KEPT_OUT_NAMES: [&str; 3] = ["AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_SECURITY_TOKEN"];
 
 pub(crate) const ACCESS_KEY_ID: &str = "accessKeyId";
 pub(crate) const SECRET_ACCESS_KEY: &str = "secretAccessKey";

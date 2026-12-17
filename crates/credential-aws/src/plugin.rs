@@ -30,8 +30,9 @@ use crate::detect::{
 use crate::error::{self, invalid_params};
 use crate::identity::{ACCOUNT, AccountId, Pins, Principal, ROLE};
 use crate::methods::{
-    self, ACCESS_KEY_ID, DEFAULT_REGION, Fields, PROFILE, SECRET_ACCESS_KEY, SESSION_TOKEN,
-    SSO_REGION, SignInMethod,
+    self, ACCESS_KEY_ID, AWS_ACCOUNT_ID, AWS_ACCOUNT_NAME, AWS_AUTH_TYPE, AWS_PRINCIPAL_ARN,
+    AWS_ROLE_NAME, DEFAULT_REGION, Fields, PROFILE, SECRET_ACCESS_KEY, SESSION_TOKEN, SSO_REGION,
+    SignInMethod,
 };
 use crate::profile::{self, Base};
 use crate::region::Region;
@@ -267,7 +268,7 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
         }
     }
 
-    /// Keeps account names for the identity card, whichever login is held.
+    /// Keeps account names, whichever login is held.
     fn remember(&self, accounts: &[SsoAccount]) {
         let mut state = self.lock();
         match &mut state.session {
@@ -819,7 +820,7 @@ impl<A: Aws, C: Clock> CredentialPlugin for AwsPlugin<A, C> {
                 .into_iter()
                 .map(|account| Target {
                     id: account.id.to_string(),
-                    name: account.name,
+                    name: account.name.unwrap_or_else(|| account.id.to_string()),
                 })
                 .collect()
         } else {
@@ -913,7 +914,9 @@ impl<A: Aws, C: Clock> CredentialPlugin for AwsPlugin<A, C> {
 /// session does, keeps their expiry.
 fn env_values(ready: &Ready) -> Result<Vec<EnvValue>, PluginError> {
     let both = || vec![EnvValueToItem::Env, EnvValueToItem::Output];
+    let output = || vec![EnvValueToItem::Output];
     let credentials = &ready.credentials;
+    let principal = &ready.principal;
     let mut values = vec![
         EnvValue::new(AWS_ACCESS_KEY_ID, &credentials.access_key_id, Plain, both()),
         EnvValue::new(
@@ -940,6 +943,21 @@ fn env_values(ready: &Ready) -> Result<Vec<EnvValue>, PluginError> {
             Plain,
             vec![EnvValueToItem::Env],
         ),
+        EnvValue::new(AWS_ACCOUNT_ID, principal.account.as_str(), Plain, both()),
+        EnvValue::new(
+            AWS_ACCOUNT_NAME,
+            principal.account_name.as_deref().unwrap_or_default(),
+            Plain,
+            output(),
+        ),
+        EnvValue::new(AWS_PRINCIPAL_ARN, &principal.arn, Plain, output()),
+        EnvValue::new(
+            AWS_ROLE_NAME,
+            principal.role.as_deref().unwrap_or_default(),
+            Plain,
+            output(),
+        ),
+        EnvValue::new(AWS_AUTH_TYPE, &ready.method, Plain, output()),
     ];
     if let Some(expires_at) = credentials.expires_at {
         let at = expires_at.format(&Rfc3339).map_err(|error| {
