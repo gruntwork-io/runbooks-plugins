@@ -7,9 +7,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use runbooks_plugin_protocol::credential::EnvValueKind::{Plain, Sensitive};
 use runbooks_plugin_protocol::credential::{
-    ConfigureParams, ConfigureResult, DetectParams, DetectResult, EnvResult, EnvValue,
-    EnvValueToItem, ErrorKind, Identity, IdentityWarningsItem, Requirement, SelectParams,
-    SelectResult, SignInParams, SignInResult, SignOutResult, Target, TargetsParams, TargetsResult,
+    Choice, ChoicesParams, ChoicesResult, ConfigureParams, ConfigureResult, DetectParams,
+    DetectResult, EnvResult, EnvValue, EnvValueToItem, ErrorKind, Identity, IdentityWarningsItem,
+    Requirement, SelectParams, SelectResult, SignInParams, SignInResult, SignOutResult, Target,
+    TargetsParams, TargetsResult,
 };
 use runbooks_plugin_transport::{
     CredentialPlugin, DisplayName, MAX_QUOTED_CHARS, PluginError, Prompts, quoted, read_ca_bundle,
@@ -21,17 +22,21 @@ use time::format_description::well_known::Rfc3339;
 use tokio::fs;
 use tokio::io::AsyncReadExt;
 
-use crate::aws::{Aws, AwsCredentials, Network, NetworkError, Os, SsoAccount, read_profiles};
+use crate::aws::{
+    Aws, AwsCredentials, AwsError, AwsErrorKind, Network, NetworkError, Os, SsoAccount,
+    read_profiles,
+};
 use crate::credential::{Credential, WebIdentity};
 use crate::detect::{
     AWS_ACCESS_KEY_ID, AWS_CREDENTIAL_EXPIRATION, AWS_DEFAULT_REGION, AWS_REGION,
-    AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN, Environment, parse_sources,
+    AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN, Environment, Origin, parse_sources,
 };
 use crate::error::{self, invalid_params};
 use crate::identity::{ACCOUNT, AccountId, Pins, Principal, ROLE};
 use crate::methods::{
-    self, ACCESS_KEY_ID, DEFAULT_REGION, Fields, PROFILE, SECRET_ACCESS_KEY, SESSION_TOKEN,
-    SSO_REGION, SignInMethod,
+    self, ACCESS_KEY_ID, AWS_ACCOUNT_ID, AWS_ACCOUNT_NAME, AWS_AUTH_TYPE, AWS_PRINCIPAL_ARN,
+    AWS_ROLE_NAME, DEFAULT_REGION, Fields, PROFILE, SECRET_ACCESS_KEY, SESSION_TOKEN, SSO_REGION,
+    SignInMethod,
 };
 use crate::profile::{self, Base};
 use crate::region::Region;
@@ -134,9 +139,35 @@ struct Ready {
     /// failed: that says nothing about the region.
     region_not_enabled: bool,
     principal: Principal,
-    /// The sign-in method or detection source it came from.
-    method: String,
+    via: Via,
     renewal: Renewal,
+}
+
+/// The sign-in method, or the detected credential's kind and origin.
+#[derive(Clone, Debug)]
+enum Via {
+    SignIn(SignInMethod),
+    DetectedKeys(Origin),
+    DetectedWebIdentity(Origin),
+}
+
+impl Via {
+    /// The identity's method.
+    fn method(&self) -> String {
+        match self {
+            Self::SignIn(method) => method.name().to_owned(),
+            Self::DetectedKeys(origin) | Self::DetectedWebIdentity(origin) => origin.to_string(),
+        }
+    }
+
+    /// The run's [`AWS_AUTH_TYPE`].
+    const fn auth_type(&self) -> &'static str {
+        match self {
+            Self::SignIn(method) => method.name(),
+            Self::DetectedKeys(_) => SignInMethod::Credentials.name(),
+            Self::DetectedWebIdentity(_) => "web_identity",
+        }
+    }
 }
 
 /// How fresh keys are got.
@@ -150,7 +181,7 @@ enum Renewal {
     Profile(ProfileSignIn),
     /// By assuming a detected web identity's role again. Its ARN fixes the
     /// account and role the pins were checked against.
-    WebIdentity(WebIdentity),
+    WebIdentity { web: WebIdentity, origin: Origin },
 }
 
 /// A sign-in with a profile, as it was asked for.
@@ -174,7 +205,7 @@ impl Ready {
     fn identity(&self) -> Identity {
         let mut identity = self
             .principal
-            .identity(&self.method, self.credentials.expires_at);
+            .identity(&self.via.method(), self.credentials.expires_at);
         if self.region_not_enabled {
             identity.warnings.push(IdentityWarningsItem {
                 message: format!("Region {} is not enabled for this AWS account", self.region),
@@ -258,7 +289,7 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
             Session::Choosing(login) => Ok(*login),
             Session::Ready(ready) => match ready.renewal {
                 Renewal::Sso(sso) => Ok(sso.login),
-                Renewal::Fixed | Renewal::Profile(_) | Renewal::WebIdentity(_) => {
+                Renewal::Fixed | Renewal::Profile(_) | Renewal::WebIdentity { .. } => {
                     Err(invalid_params(&format!(
                         "AWS has no {level} to choose for these credentials: their account and role are fixed"
                     )))
@@ -267,7 +298,7 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
         }
     }
 
-    /// Keeps account names for the identity card, whichever login is held.
+    /// Keeps account names, whichever login is held.
     fn remember(&self, accounts: &[SsoAccount]) {
         let mut state = self.lock();
         match &mut state.session {
@@ -289,7 +320,7 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
         credentials: AwsCredentials,
         region: Region,
         sts_region: &Region,
-        method: String,
+        via: Via,
         pins: &Pins,
     ) -> Result<Ready, PluginError> {
         let configured = self.configured()?;
@@ -317,7 +348,7 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
             region,
             region_not_enabled,
             principal,
-            method,
+            via,
             renewal: Renewal::Fixed,
         })
     }
@@ -334,8 +365,8 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
             session_token: fields.get(SESSION_TOKEN).map(Secret::new),
             expires_at: None,
         };
-        let method = SignInMethod::Credentials.name().to_owned();
-        self.check(credentials, region.clone(), &region, method, pins)
+        let via = Via::SignIn(SignInMethod::Credentials);
+        self.check(credentials, region.clone(), &region, via, pins)
             .await
     }
 
@@ -391,15 +422,16 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
         web: WebIdentity,
         pins: Pins,
         region: Region,
-        method: String,
+        origin: Origin,
     ) -> Result<Ready, PluginError> {
         let credentials = self
             .assume_web_identity(&web, &region.partition_home())
             .await?;
+        let via = Via::DetectedWebIdentity(origin.clone());
         let mut ready = self
-            .check(credentials, region.clone(), &region, method, &pins)
+            .check(credentials, region.clone(), &region, via, &pins)
             .await?;
-        ready.renewal = Renewal::WebIdentity(web);
+        ready.renewal = Renewal::WebIdentity { web, origin };
         Ok(ready)
     }
 
@@ -436,7 +468,7 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
                 credentials,
                 region.clone(),
                 &region,
-                profile::METHOD.to_owned(),
+                Via::SignIn(SignInMethod::Profile),
                 &sign_in.pins,
             )
             .await?;
@@ -531,7 +563,7 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
                 credentials,
                 login.run_region.clone(),
                 &login.sso_region,
-                sso::METHOD.to_owned(),
+                Via::SignIn(SignInMethod::Sso),
                 &login.pins,
             )
             .await?;
@@ -578,12 +610,12 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
                 })
                 .map_err(|e| sso::sso_error(&e, "getting fresh keys for the role")),
             Renewal::Profile(sign_in) => self.profile_sign_in_again(sign_in).await,
-            Renewal::WebIdentity(web) => {
+            Renewal::WebIdentity { web, origin } => {
                 self.sign_in_with_web_identity(
                     web.clone(),
                     Pins::default(),
                     ready.region.clone(),
-                    ready.method.clone(),
+                    origin.clone(),
                 )
                 .await
             }
@@ -596,6 +628,35 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
             Err(_) if expires_at > now => Ok(ready),
             Err(e) => Err(e),
         }
+    }
+
+    /// The session's keys, fresh ones when due, unless they have expired.
+    async fn live(&self) -> Result<Ready, PluginError> {
+        let (generation, session) = self.current();
+        let ready = match session {
+            Session::Ready(ready) => self.refreshed(generation, *ready).await?,
+            Session::Choosing(_) => {
+                return Err(PluginError::new(
+                    ErrorKind::NotSignedIn,
+                    "signed in to IAM Identity Center, but no role is chosen yet: choose an account and role first",
+                ));
+            }
+            Session::SignedOut => return Err(not_signed_in()),
+        };
+        if let Some(expired) = ready
+            .credentials
+            .expires_at
+            .filter(|at| *at <= self.clock.now())
+        {
+            let at = expired
+                .format(&Rfc3339)
+                .unwrap_or_else(|_| expired.to_string());
+            return Err(PluginError::new(
+                ErrorKind::Expired,
+                format!("the AWS credentials expired at {at}: sign in again"),
+            ));
+        }
+        Ok(ready)
     }
 }
 
@@ -623,6 +684,20 @@ fn assuming(role_arn: &str, home: &Region) -> String {
         "assuming role {} in {home}",
         quoted(role_arn, MAX_QUOTED_CHARS)
     )
+}
+
+/// `ListRegions` failing. Keys it denies still work.
+fn region_list_error(error: &AwsError, home: &Region) -> PluginError {
+    if error.kind == AwsErrorKind::Denied {
+        return PluginError::new(
+            ErrorKind::AccessDenied,
+            format!(
+                "AWS denied account:ListRegions ({}): a region typed in still works",
+                error.detail
+            ),
+        );
+    }
+    error::aws(error, &format!("listing the account's regions in {home}"))
 }
 
 /// The OIDC token in a web identity's file, without the whitespace around
@@ -714,7 +789,12 @@ impl<A: Aws, C: Clock> CredentialPlugin for AwsPlugin<A, C> {
             default_region,
             profiles,
         }));
-        Ok(methods::describe(&choices))
+        methods::describe(&choices).map_err(|error| {
+            PluginError::new(
+                ErrorKind::Internal,
+                format!("a choices list's name is {error}"),
+            )
+        })
     }
 
     /// Tries each source in order and keeps the first credential AWS accepts
@@ -738,16 +818,15 @@ impl<A: Aws, C: Clock> CredentialPlugin for AwsPlugin<A, C> {
                 }
             };
             let region = found.region.unwrap_or_else(|| default_region.clone());
-            let origin = found.origin.to_string();
             let source = found.origin.source();
             let variables = found.origin.variables();
             let checked = match found.credential {
                 Credential::Keys(keys) => {
-                    self.check(keys, region.clone(), &region, origin, &pins)
-                        .await
+                    let via = Via::DetectedKeys(found.origin);
+                    self.check(keys, region.clone(), &region, via, &pins).await
                 }
                 Credential::WebIdentity(web) => {
-                    self.sign_in_with_web_identity(web, pins.clone(), region, origin)
+                    self.sign_in_with_web_identity(web, pins.clone(), region, found.origin)
                         .await
                 }
             };
@@ -819,7 +898,7 @@ impl<A: Aws, C: Clock> CredentialPlugin for AwsPlugin<A, C> {
                 .into_iter()
                 .map(|account| Target {
                     id: account.id.to_string(),
-                    name: account.name,
+                    name: account.name.unwrap_or_else(|| account.id.to_string()),
                 })
                 .collect()
         } else {
@@ -842,7 +921,10 @@ impl<A: Aws, C: Clock> CredentialPlugin for AwsPlugin<A, C> {
                 })
                 .collect()
         };
-        Ok(TargetsResult { targets })
+        Ok(TargetsResult {
+            more: None,
+            targets,
+        })
     }
 
     /// An account alone is kept for choosing its role; an account with a
@@ -870,30 +952,37 @@ impl<A: Aws, C: Clock> CredentialPlugin for AwsPlugin<A, C> {
         Ok(SelectResult(identity))
     }
 
-    async fn env(&self) -> Result<EnvResult, PluginError> {
-        let (generation, session) = self.current();
-        let ready = match session {
-            Session::Ready(ready) => self.refreshed(generation, *ready).await?,
-            Session::Choosing(_) => {
-                return Err(PluginError::new(
-                    ErrorKind::NotSignedIn,
-                    "signed in to IAM Identity Center, but no role is chosen yet: choose an account and role first",
-                ));
-            }
-            Session::SignedOut => return Err(not_signed_in()),
-        };
-        let expires_at = ready.credentials.expires_at;
-        if let Some(expired) = expires_at.filter(|at| *at <= self.clock.now()) {
-            let at = expired
-                .format(&Rfc3339)
-                .unwrap_or_else(|_| expired.to_string());
-            return Err(PluginError::new(
-                ErrorKind::Expired,
-                format!("the AWS credentials expired at {at}: sign in again"),
-            ));
+    /// The `region` list: the regions the account of the run's keys has
+    /// enabled, asked in the partition's home region.
+    async fn choices(&self, params: ChoicesParams) -> Result<ChoicesResult, PluginError> {
+        if params.parent.is_some() {
+            return Err(invalid_params(&"the region list takes no parent"));
         }
+        let ready = self.live().await?;
+        let home = ready.region.partition_home();
+        let regions = self
+            .configured()?
+            .aws
+            .enabled_regions(&ready.credentials, &home)
+            .await
+            .map_err(|e| region_list_error(&e, &home))?;
+        let mut choices: Vec<Choice> = regions
+            .iter()
+            .map(|region| Choice {
+                value: region.as_str().to_owned(),
+                label: region.as_str().to_owned(),
+                detail: None,
+                unavailable: None,
+            })
+            .collect();
+        choices.sort_by(|a, b| a.label.cmp(&b.label));
+        Ok(ChoicesResult { choices })
+    }
+
+    async fn env(&self) -> Result<EnvResult, PluginError> {
+        let ready = self.live().await?;
         Ok(EnvResult {
-            expires_at: expires_at.map(Into::into),
+            expires_at: ready.credentials.expires_at.map(Into::into),
             values: env_values(&ready)?,
         })
     }
@@ -910,7 +999,9 @@ impl<A: Aws, C: Clock> CredentialPlugin for AwsPlugin<A, C> {
 /// session does, keeps their expiry.
 fn env_values(ready: &Ready) -> Result<Vec<EnvValue>, PluginError> {
     let both = || vec![EnvValueToItem::Env, EnvValueToItem::Output];
+    let output = || vec![EnvValueToItem::Output];
     let credentials = &ready.credentials;
+    let principal = &ready.principal;
     let mut values = vec![
         EnvValue::new(AWS_ACCESS_KEY_ID, &credentials.access_key_id, Plain, both()),
         EnvValue::new(
@@ -931,12 +1022,22 @@ fn env_values(ready: &Ready) -> Result<Vec<EnvValue>, PluginError> {
             |token| EnvValue::new(AWS_SESSION_TOKEN, token.expose(), Sensitive, both()),
         ),
         EnvValue::new(AWS_REGION, ready.region.as_str(), Plain, both()),
+        EnvValue::new(AWS_DEFAULT_REGION, ready.region.as_str(), Plain, both()),
+        EnvValue::new(AWS_ACCOUNT_ID, principal.account.as_str(), Plain, both()),
         EnvValue::new(
-            AWS_DEFAULT_REGION,
-            ready.region.as_str(),
+            AWS_ACCOUNT_NAME,
+            principal.account_name.as_deref().unwrap_or_default(),
             Plain,
-            vec![EnvValueToItem::Env],
+            output(),
         ),
+        EnvValue::new(AWS_PRINCIPAL_ARN, &principal.arn, Plain, output()),
+        EnvValue::new(
+            AWS_ROLE_NAME,
+            principal.role.as_deref().unwrap_or_default(),
+            Plain,
+            output(),
+        ),
+        EnvValue::new(AWS_AUTH_TYPE, ready.via.auth_type(), Plain, output()),
     ];
     if let Some(expires_at) = credentials.expires_at {
         let at = expires_at.format(&Rfc3339).map_err(|error| {

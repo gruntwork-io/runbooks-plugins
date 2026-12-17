@@ -11,13 +11,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use jsonschema::{Draft, Registry, Validator};
-use runbooks_plugin_protocol::PROTOCOL_VERSION;
 use runbooks_plugin_protocol::credential::{
-    ConfigureParams, ConfigureResult, DetectParams, DetectResult, EnvResult, ErrorKind, Field,
-    Identity, IdentityKind, Level, LevelChosen, LevelTyped, Method, ReachParams, ReachResult,
-    Requirement, SelectParams, SelectResult, SignInParams, SignInResult, SignInToParams,
-    SignInToResult, SignOutResult, Target, TargetsParams, TargetsResult,
+    Choice, ChoicesParams, ChoicesResult, ConfigureParams, ConfigureResult, DetectParams,
+    DetectResult, EnvResult, ErrorKind, Field, Identity, IdentityKind, Level, LevelChosen,
+    LevelTyped, Method, ReachParams, ReachResult, Requirement, SelectParams, SelectResult,
+    SignInParams, SignInResult, SignInToParams, SignInToResult, SignOutResult, Target,
+    TargetsParams, TargetsResult,
 };
+use runbooks_plugin_protocol::{MaxChars, PROTOCOL_VERSION, TooLong};
 use runbooks_plugin_transport::{
     CredentialPlugin, MAX_LINE_BYTES, PluginError, Prompts, ServeError, read_ca_bundle, serve,
 };
@@ -99,16 +100,16 @@ impl App {
         })
     }
 
-    async fn send(&mut self, line: &str) -> TestResult {
+    async fn send(&mut self, line: &[u8]) -> TestResult {
         let stdin = self.stdin.as_mut().ok_or("the plugin's input is closed")?;
-        stdin.write_all(line.as_bytes()).await?;
+        stdin.write_all(line).await?;
         stdin.write_all(b"\n").await?;
         Ok(())
     }
 
     async fn request(&mut self, id: Value, method: &str, params: Value) -> TestResult {
         let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        self.send(&request.to_string()).await
+        self.send(request.to_string().as_bytes()).await
     }
 
     /// The plugin's next line: a response or a notification, valid for the schema.
@@ -193,6 +194,41 @@ struct Fake {
     padding: Arc<AtomicUsize>,
     /// The configures the fake was called for.
     configures: Arc<AtomicUsize>,
+    /// The choice lists its configure declares.
+    choice_lists: Vec<MaxChars<64>>,
+    /// How many choices each sign-in field offers.
+    field_choices: usize,
+}
+
+/// A fake whose configure declares `lists`.
+fn listing(lists: &[&str]) -> Result<Fake, TooLong> {
+    Ok(Fake {
+        choice_lists: lists
+            .iter()
+            .map(|list| MaxChars::try_from((*list).to_owned()))
+            .collect::<Result<_, _>>()?,
+        ..Fake::default()
+    })
+}
+
+/// A choice list the fake answers only once the test releases it.
+const SLOW_LIST: &str = "slow";
+
+/// A choice list of 1000 choices.
+const FULL_LIST: &str = "full";
+
+/// A choice list of 1001 choices.
+const OVERFULL_LIST: &str = "overfull";
+
+/// `count` choices, each the same region.
+fn regions(count: usize) -> Vec<Choice> {
+    let region = Choice {
+        detail: None,
+        label: "US East (N. Virginia)".to_owned(),
+        unavailable: None,
+        value: "us-east-1".to_owned(),
+    };
+    vec![region; count]
 }
 
 /// A level whose one target's name is as long as [`Fake::padding`] says.
@@ -258,7 +294,7 @@ impl CredentialPlugin for Fake {
             fields: fields
                 .iter()
                 .map(|field| Field {
-                    choices: Vec::new(),
+                    choices: regions(self.field_choices),
                     label: (*field).to_owned(),
                     name: (*field).to_owned(),
                     required: false,
@@ -271,6 +307,7 @@ impl CredentialPlugin for Fake {
             unavailable: None,
         };
         Ok(ConfigureResult {
+            choice_lists: self.choice_lists.clone(),
             cloud: None,
             driver_version: "0.0.0".to_owned(),
             levels: vec![
@@ -347,6 +384,7 @@ impl CredentialPlugin for Fake {
             params.level.clone()
         };
         future::ready(Ok(TargetsResult {
+            more: None,
             targets: vec![Target {
                 id: params.level,
                 name,
@@ -394,6 +432,20 @@ impl CredentialPlugin for Fake {
     ) -> impl Future<Output = Result<SignInToResult, PluginError>> + Send {
         future::ready(Ok(SignInToResult(Map::new())))
     }
+
+    async fn choices(&self, params: ChoicesParams) -> Result<ChoicesResult, PluginError> {
+        if params.list.as_str() == SLOW_LIST {
+            self.release.notified().await;
+        }
+        let count = match params.list.as_str() {
+            FULL_LIST => 1000,
+            OVERFULL_LIST => 1001,
+            _ => 1,
+        };
+        Ok(ChoicesResult {
+            choices: regions(count),
+        })
+    }
 }
 
 // The tests.
@@ -405,6 +457,7 @@ async fn calls_before_configure_get_not_configured() -> TestResult {
         (1, "detect", detect_params()),
         (3, "env", json!({})),
         (4, "signOut", json!({})),
+        (5, "choices", json!({"list": "region"})),
     ] {
         let response = app.call(json!(id), method, params).await?;
         assert_error(&response, &json!(id), -32000, "notConfigured");
@@ -460,7 +513,7 @@ async fn a_line_that_is_not_a_request_is_answered_and_the_next_is_read() -> Test
             -32600,
         ),
     ] {
-        app.send(line).await?;
+        app.send(line.as_bytes()).await?;
         assert_error(&app.receive().await?, &id, code, "invalidParams");
     }
 
@@ -473,7 +526,7 @@ async fn a_line_that_is_not_a_request_is_answered_and_the_next_is_read() -> Test
 async fn a_line_over_the_limit_is_refused_and_the_next_is_read() -> TestResult {
     let mut app = App::start(Fake::default())?;
     app.configure().await?;
-    app.send(&"x".repeat(MAX_LINE_BYTES + 1)).await?;
+    app.send("x".repeat(MAX_LINE_BYTES + 1).as_bytes()).await?;
     assert_error(&app.receive().await?, &json!(null), -32600, "invalidParams");
 
     let response = app.call(json!(1), "detect", detect_params()).await?;
@@ -520,7 +573,7 @@ async fn reach_and_sign_in_to_are_refused_at_a_level_without_reach() -> TestResu
 
 #[tokio::test]
 async fn a_call_naming_what_configure_did_not_declare_is_invalid_params() -> TestResult {
-    let mut app = App::start(Fake::default())?;
+    let mut app = App::start(listing(&["region"])?)?;
     app.configure().await?;
     let sign_in = |method: &str, fields: Value, pins: Value| json!({"method": method, "fields": fields, "pins": pins, "requirements": []});
     let undeclared = [
@@ -544,6 +597,9 @@ async fn a_call_naming_what_configure_did_not_declare_is_invalid_params() -> Tes
         ("select", json!({"targets": {"account": null}})),
         ("reach", json!({"level": "noSuchLevel", "ids": []})),
         ("signInTo", json!({"level": "noSuchLevel", "id": "x"})),
+        ("choices", json!({"list": "noSuchList"})),
+        ("choices", json!({"list": "account"})),
+        ("choices", json!({"list": ""})),
     ];
     for (id, (method, params)) in undeclared.into_iter().enumerate() {
         let response = app.call(json!(id), method, params).await?;
@@ -584,6 +640,136 @@ async fn a_call_naming_what_configure_did_not_declare_is_invalid_params() -> Tes
     let sign_in_to = json!({"level": REACH, "id": "x"});
     let signed_in = app.call(json!(24), "signInTo", sign_in_to).await?;
     assert_eq!(at(&signed_in, "/result"), json!({}), "{signed_in}");
+    let listed = app
+        .call(json!(25), "choices", json!({"list": "region"}))
+        .await?;
+    assert_valid(
+        "credential.schema.json#/$defs/choicesResult",
+        &at(&listed, "/result"),
+    )
+}
+
+#[tokio::test]
+async fn configure_is_internal_when_a_list_name_repeats_names_a_level_or_is_empty_or_a_field_has_over_1000_choices()
+-> TestResult {
+    let crowded = Fake {
+        field_choices: 1001,
+        ..Fake::default()
+    };
+    for fake in [
+        listing(&["region", "region"])?,
+        listing(&["region", "account"])?,
+        listing(&[""])?,
+        crowded,
+    ] {
+        let mut app = App::start(fake)?;
+        let params = configure_params(PROTOCOL_VERSION, CALLER, &runbooks_limits());
+        let response = app.call(json!(1), "configure", params).await?;
+        assert_error(&response, &json!(1), -32000, "internal");
+
+        let response = app
+            .call(json!(2), "choices", json!({"list": "region"}))
+            .await?;
+        assert_error(&response, &json!(2), -32000, "notConfigured");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn choices_answers_up_to_1000_choices_and_more_is_internal() -> TestResult {
+    let mut app = App::start(listing(&[FULL_LIST, OVERFULL_LIST])?)?;
+    app.configure().await?;
+    let full = app
+        .call(json!(1), "choices", json!({"list": FULL_LIST}))
+        .await?;
+    let choices = at(&full, "/result/choices");
+    assert_eq!(choices.as_array().map(Vec::len), Some(1000));
+    let overfull = app
+        .call(json!(2), "choices", json!({"list": OVERFULL_LIST}))
+        .await?;
+    assert_error(&overfull, &json!(2), -32000, "internal");
+    Ok(())
+}
+
+/// The caps count characters: an astral one is four bytes and two UTF-16
+/// units, and a decomposed é is two characters.
+#[tokio::test]
+async fn a_choices_list_or_parent_over_its_cap_is_invalid_params() -> TestResult {
+    let list = "\u{1F600}".repeat(64);
+    let parent = "e\u{301}".repeat(128);
+    let mut app = App::start(listing(&[&list])?)?;
+    app.configure().await?;
+    let fits = json!({"list": list, "parent": parent});
+    let listed = app.call(json!(1), "choices", fits).await?;
+    assert_valid(
+        "credential.schema.json#/$defs/choicesResult",
+        &at(&listed, "/result"),
+    )?;
+    for (id, params) in [
+        (2, json!({"list": format!("{list}\u{1F600}")})),
+        (3, json!({"list": list, "parent": format!("{parent}e")})),
+        (4, json!({"list": 5})),
+        (5, json!({"parent": "us-east-1"})),
+    ] {
+        let response = app.call(json!(id), "choices", params).await?;
+        assert_error(&response, &json!(id), -32602, "invalidParams");
+        let message = at(&response, "/error/message");
+        assert!(
+            message
+                .as_str()
+                .is_some_and(|message| message.contains("#/$defs/choicesParams")),
+            "{response}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_choices_line_that_is_not_unicode_is_a_parse_error_and_the_next_is_read() -> TestResult {
+    let mut app = App::start(listing(&["region"])?)?;
+    app.configure().await?;
+    let not_utf8: &[u8] =
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"choices\",\"params\":{\"list\":\"\xff\"}}";
+    let lone_surrogate: &[u8] =
+        br#"{"jsonrpc":"2.0","id":2,"method":"choices","params":{"list":"\ud800"}}"#;
+    for line in [not_utf8, lone_surrogate] {
+        app.send(line).await?;
+        assert_error(&app.receive().await?, &json!(null), -32700, "invalidParams");
+    }
+    let listed = app
+        .call(json!(3), "choices", json!({"list": "region"}))
+        .await?;
+    assert_eq!(at(&listed, "/result/choices/0/value"), "us-east-1");
+    Ok(())
+}
+
+#[tokio::test]
+async fn choices_calls_in_flight_together_are_each_answered_by_id() -> TestResult {
+    let fake = listing(&[SLOW_LIST, "region"])?;
+    let release = Arc::clone(&fake.release);
+    let mut app = App::start(fake)?;
+    app.configure().await?;
+    for id in 1..=3 {
+        app.request(json!(id), "choices", json!({"list": SLOW_LIST}))
+            .await?;
+    }
+    let listed = app
+        .call(json!(4), "choices", json!({"list": "region"}))
+        .await?;
+    assert_eq!(at(&listed, "/id"), 4, "{listed}");
+
+    let mut answered = Vec::new();
+    for _ in 1..=3 {
+        release.notify_one();
+        let response = app.receive().await?;
+        assert_valid(
+            "credential.schema.json#/$defs/choicesResult",
+            &at(&response, "/result"),
+        )?;
+        answered.push(at(&response, "/id").as_i64().ok_or("an integer id")?);
+    }
+    answered.sort_unstable();
+    assert_eq!(answered, [1, 2, 3]);
     Ok(())
 }
 
@@ -761,7 +947,7 @@ async fn a_configure_sent_while_another_runs_waits_for_it() -> TestResult {
 async fn unknown_fields_are_ignored() -> TestResult {
     let mut app = App::start(Fake::default())?;
     app.configure().await?;
-    app.send(r#"{"jsonrpc":"2.0","id":3,"method":"targets","params":{"level":"account","addedLater":1},"trace":"t"}"#)
+    app.send(br#"{"jsonrpc":"2.0","id":3,"method":"targets","params":{"level":"account","addedLater":1},"trace":"t"}"#)
         .await?;
     let response = app.receive().await?;
     assert_eq!(at(&response, "/id"), 3, "{response}");

@@ -1,4 +1,4 @@
-use runbooks_credential_google::MAX_PAGES;
+use runbooks_credential_google::{MAX_PAGES, MAX_PROJECTS};
 use runbooks_plugin_transport::{MAX_QUOTED_CHARS, quoted};
 use serde_json::{Value, json};
 
@@ -18,7 +18,9 @@ fn ids(result: &Value) -> Vec<&str> {
 async fn targets_lists_live_projects_across_pages_up_to_the_cap() -> TestResult {
     let dir = tempfile::tempdir()?;
     let google = google();
-    google.project("going-away", "Going", Some("DELETE_REQUESTED"));
+    for n in 0..600 {
+        google.project(&format!("going-{n}"), "Going", Some("DELETE_REQUESTED"));
+    }
     for n in 0..600 {
         google.project(
             &format!("p-{n:03}"),
@@ -39,20 +41,88 @@ async fn targets_lists_live_projects_across_pages_up_to_the_cap() -> TestResult 
         .ok("targets", "targetsResult", json!({"level": "project"}))
         .await?;
     let ids = ids(&listed);
-    assert_eq!(ids.len(), runbooks_credential_google::MAX_PROJECTS);
+    assert_eq!(ids.len(), MAX_PROJECTS);
     assert_eq!(
         ids.get(..3),
         Some(&["sandbox-1234", "quota-5678", "p-000"][..])
     );
     assert!(
-        !ids.contains(&"going-away"),
+        !ids.iter().any(|id| id.starts_with("going-")),
         "a project pending deletion was listed"
     );
-    assert_eq!(
-        google.page_sizes(),
-        [500, 1],
-        "asks for no more than the cap"
-    );
+    assert_eq!(google.page_sizes(), [500, 500, 500], "asks full pages");
+    Ok(())
+}
+
+#[tokio::test]
+async fn targets_says_more_only_when_a_live_project_is_left_out() -> TestResult {
+    for (late, more) in [(0, None), (1, Some(true))] {
+        let dir = tempfile::tempdir()?;
+        let google = google();
+        // google() holds two.
+        for n in 2..MAX_PROJECTS {
+            google.project(
+                &format!("p-{n:03}"),
+                &format!("Project {n}"),
+                Some("ACTIVE"),
+            );
+        }
+        // Past the cap, more than a page pending deletion.
+        for n in 0..1500 {
+            google.project(&format!("going-{n}"), "Going", Some("DELETE_REQUESTED"));
+        }
+        for n in 0..late {
+            google.project(&format!("late-{n}"), "Late", Some("ACTIVE"));
+        }
+        let mut app = App::start(&[("GOOGLE_CREDENTIALS", USER_ADC)], &google)?;
+        app.configure(dir.path()).await?;
+        app.ok(
+            "detect",
+            "detectResult",
+            json!({"sources": [{"kind": "env"}], "pins": {}, "requirements": []}),
+        )
+        .await?;
+
+        let listed = app
+            .ok("targets", "targetsResult", json!({"level": "project"}))
+            .await?;
+        assert_eq!(ids(&listed).len(), MAX_PROJECTS);
+        assert_eq!(
+            listed.get("more"),
+            more.map(Value::Bool).as_ref(),
+            "{late} late live projects"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn targets_stops_reading_once_a_live_project_is_past_the_cap() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let google = google();
+    // google() holds two.
+    for n in 2..1600 {
+        google.project(
+            &format!("p-{n:04}"),
+            &format!("Project {n}"),
+            Some("ACTIVE"),
+        );
+    }
+    let mut app = App::start(&[("GOOGLE_CREDENTIALS", USER_ADC)], &google)?;
+    app.configure(dir.path()).await?;
+    app.ok(
+        "detect",
+        "detectResult",
+        json!({"sources": [{"kind": "env"}], "pins": {}, "requirements": []}),
+    )
+    .await?;
+
+    let listed = app
+        .ok("targets", "targetsResult", json!({"level": "project"}))
+        .await?;
+    assert_eq!(ids(&listed).len(), MAX_PROJECTS);
+    assert_eq!(listed.get("more"), Some(&Value::Bool(true)));
+    assert_eq!(google.page_sizes().len(), 2);
     Ok(())
 }
 
@@ -229,6 +299,50 @@ async fn select_names_a_listed_project_and_env_follows_it() -> TestResult {
     Ok(())
 }
 
+/// A selected project is output by the raw name targets listed: empty, never
+/// its ID, when it listed none or never listed the project. It is shown
+/// without control characters, or by its ID when that leaves nothing.
+#[tokio::test]
+async fn a_project_is_shown_clean_and_output_raw() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let google = google();
+    google.project("nameless-1", "", None);
+    google.project("escape-1", "Red\u{1b}[31m", None);
+    google.project("control-1", "\u{1b}", None);
+    let mut app = App::start(&[("GOOGLE_OAUTH_ACCESS_TOKEN", BARE_TOKEN)], &google)?;
+    app.configure(dir.path()).await?;
+    app.ok("detect", "detectResult", detect(&json!([{"kind": "env"}])))
+        .await?;
+    let listed = app
+        .ok("targets", "targetsResult", json!({"level": "project"}))
+        .await?;
+    let escaped = json!({"id": "escape-1", "name": "Red[31m"});
+    assert!(
+        at(&listed, "/targets")
+            .as_array()
+            .is_some_and(|targets| targets.contains(&escaped)),
+        "{listed}"
+    );
+    for (project, shown, output) in [
+        ("quota-5678", "Quota", "Quota"),
+        ("nameless-1", "nameless-1", ""),
+        ("escape-1", "Red[31m", "Red\u{1b}[31m"),
+        ("control-1", "control-1", "\u{1b}"),
+        ("typed-0001", "typed-0001", ""),
+    ] {
+        let select = json!({"targets": {"project": project}});
+        let identity = app.ok("select", "selectResult", select).await?;
+        assert_eq!(at(&identity, "/targets/project/name"), shown, "{project}");
+        let env = app.ok("env", "envResult", json!({})).await?;
+        assert_eq!(
+            env_value(&env, "GOOGLE_CLOUD_PROJECT_NAME").map(|v| v.0),
+            Some(output),
+            "{project}"
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_pinned_project_cannot_be_changed_or_reached_without_access() -> TestResult {
     let dir = tempfile::tempdir()?;
@@ -271,12 +385,15 @@ async fn a_pinned_project_cannot_be_changed_or_reached_without_access() -> TestR
 }
 
 /// A pinned or selected project ID and the principal reach a message quoted
-/// and cut, whatever they hold.
+/// and cut, whatever the principal holds.
 #[tokio::test]
 async fn a_pin_and_the_principal_are_shown_escaped_and_cut() -> TestResult {
     let dir = tempfile::tempdir()?;
     let hostile = |tail: &str| format!("\u{1b}[2J\n\u{202e}{}", tail.repeat(5000));
-    let (pinned, selected) = (hostile("p"), hostile("s"));
+    // A project ID holds at most 256 visible ASCII characters; escaping
+    // `"\` takes these past the cut.
+    let long = |tail: &str| format!("\"\\{}", tail.repeat(254));
+    let (pinned, selected) = (long("p"), long("s"));
     let principal: &'static str = format!("{}@example.com", hostile("e")).leak();
     let google = google();
     google
@@ -300,6 +417,7 @@ async fn a_pin_and_the_principal_are_shown_escaped_and_cut() -> TestResult {
     app.configure(dir.path()).await?;
     let signed_in = |pins: Value| json!({"method": "service_account", "fields": {"key": key}, "pins": pins, "requirements": []});
     let shown = |text: &str| quoted(text, MAX_QUOTED_CHARS);
+    assert!(shown(&pinned).ends_with("…\""), "{}", shown(&pinned));
 
     let mut messages = Vec::new();
     let refused = app
@@ -323,18 +441,18 @@ async fn a_pin_and_the_principal_are_shown_escaped_and_cut() -> TestResult {
     app.ok(
         "signIn",
         "signInResult",
-        signed_in(json!({"project": hostile("k")})),
+        signed_in(json!({"project": long("k")})),
     )
     .await?;
     let other = json!({"targets": {"project": selected}});
     let mismatched = app.error("select", other, "pinMismatch").await?;
     messages.push((
         at(&mismatched, "/message"),
-        vec![shown(&hostile("k")), shown(&selected)],
+        vec![shown(&long("k")), shown(&selected)],
     ));
     let none = json!({"targets": {"project": null}});
     let unchosen = app.error("select", none, "pinMismatch").await?;
-    messages.push((at(&unchosen, "/message"), vec![shown(&hostile("k"))]));
+    messages.push((at(&unchosen, "/message"), vec![shown(&long("k"))]));
 
     let unshown: Vec<String> = messages
         .iter()
@@ -377,8 +495,8 @@ async fn targets_and_select_check_their_level_and_the_sign_in() -> TestResult {
 
 /// Someone with no Google Cloud project still runs the block: env answers
 /// the login without project variables, before a project is chosen and once
-/// none is. None is chosen with null, not an empty ID. A project chosen
-/// after none, or none after a project, wins.
+/// none is. None is chosen with null, not an empty ID, `.` or `..`. A
+/// project chosen after none, or none after a project, wins.
 #[tokio::test]
 async fn a_login_runs_with_no_project() -> TestResult {
     let dir = tempfile::tempdir()?;
@@ -404,8 +522,13 @@ async fn a_login_runs_with_no_project() -> TestResult {
     let env = app.ok("env", "envResult", json!({})).await?;
     assert_eq!(project(&env), [None, None, None]);
 
-    let empty = json!({"targets": {"project": ""}});
-    app.error("select", empty, "invalidParams").await?;
+    for refused in ["", ".", ".."] {
+        let select = json!({"targets": {"project": refused}});
+        app.error("select", select, "invalidParams").await?;
+    }
+    let scoped = json!({"targets": {"project": "example.com:proj"}});
+    let identity = app.ok("select", "selectResult", scoped).await?;
+    assert_eq!(at(&identity, "/targets/project/id"), "example.com:proj");
     let chosen = Some("sandbox-1234".to_owned());
     for (choice, expected) in [
         (None, [None, None, None]),

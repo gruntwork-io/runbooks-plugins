@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use runbooks_credential_azure::az::{
-    Account, Accounts, Az, AzDir, DeviceCode, Interactive, Listing, Refusal, Subscription, Tenant,
-    TenantList, Token, TokenError,
+    Account, Accounts, Az, AzDir, DeviceCode, Interactive, Listing, Location, Refusal,
+    Subscription, Tenant, TenantList, Token, TokenError,
 };
 use runbooks_credential_azure::claims::{Principal, PrincipalKind};
 use runbooks_credential_azure::cloud::Cloud;
@@ -139,6 +139,8 @@ pub(crate) struct World {
     pub default: Option<String>,
     /// When each token the login gives expires.
     pub expires_at: Option<OffsetDateTime>,
+    /// Each subscription's physical regions. Any other has none.
+    pub locations: HashMap<SubscriptionId, Vec<Location>>,
 }
 
 impl World {
@@ -183,6 +185,7 @@ impl World {
             calls: Vec::new(),
             default: None,
             expires_at: Some(now().saturating_add(Duration::HOUR)),
+            locations: HashMap::new(),
         })
     }
 
@@ -587,6 +590,21 @@ impl Az for FakeAz {
                 ));
             }
             Ok(world.roles.get(scope).cloned().unwrap_or_default())
+        }))
+    }
+
+    fn locations(
+        &self,
+        dir: &AzDir,
+        subscription: &SubscriptionId,
+    ) -> impl Future<Output = Result<Vec<Location>, PluginError>> + Send {
+        future::ready(signed_in(dir).map(|()| {
+            let world = self.world();
+            world
+                .locations
+                .get(subscription)
+                .cloned()
+                .unwrap_or_default()
         }))
     }
 }

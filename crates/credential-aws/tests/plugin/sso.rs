@@ -146,6 +146,7 @@ async fn sso_shows_the_url_and_code_polls_at_awss_pace_and_takes_the_only_role()
             vec!["env".to_owned(), "output".to_owned()]
         ))
     );
+    assert_identity_values(&env, [ACCOUNT, "Production", SSO_ARN, "deploy", "sso"])?;
     Ok(())
 }
 
@@ -274,6 +275,63 @@ async fn a_pinned_account_and_role_are_signed_in_to_directly() -> TestResult {
     Ok(())
 }
 
+/// There are no keys to list regions with until a role is chosen.
+#[tokio::test(start_paused = true)]
+async fn the_region_list_waits_for_a_role_to_be_chosen() -> TestResult {
+    let aws = FakeAws::default().polls(vec![Ok(approved())]).account(
+        ACCOUNT,
+        "Production",
+        &["deploy", "admin"],
+    )?;
+    let mut app = paused(aws.clone()).await?;
+    app.ok("signIn", sso_sign_in(&json!({})), "signInResult")
+        .await?;
+    let error = app
+        .fails("choices", json!({"list": "region"}), "notSignedIn")
+        .await?;
+    assert!(
+        message(&error)?.contains("choose an account and role"),
+        "{error}"
+    );
+    assert_eq!(aws.region_lists(), Vec::<String>::new());
+    Ok(())
+}
+
+/// Two lists asked together each get the region list, asked with the
+/// role's fresh keys once its keys are due.
+#[tokio::test(start_paused = true)]
+async fn region_lists_asked_together_each_use_a_roles_fresh_keys() -> TestResult {
+    let aws = FakeAws::default()
+        .polls(vec![Ok(approved())])
+        .account(ACCOUNT, "Production", &["deploy"])?
+        .role_keys(
+            ACCOUNT,
+            "deploy",
+            vec![
+                Ok(keys("ASIAOLD", IN_TWO_MINUTES)),
+                Ok(keys("ASIANEW", IN_AN_HOUR)),
+                Ok(keys("ASIANEW", IN_AN_HOUR)),
+            ],
+        )
+        .caller("ASIAOLD", ACCOUNT, SSO_ARN)?
+        .lists_regions(Ok(&["us-east-1"]))?;
+    let mut app = paused(aws.clone()).await?;
+    app.ok("signIn", sso_sign_in(&json!({})), "signInResult")
+        .await?;
+    let first = app.send("choices", json!({"list": "region"})).await?;
+    let second = app.send("choices", json!({"list": "region"})).await?;
+    for id in [first, second] {
+        let response = app.response(id).await?;
+        assert_eq!(
+            at(&response, "/result"),
+            json!({"choices": [{"value": "us-east-1", "label": "us-east-1"}]}),
+            "{response}"
+        );
+    }
+    assert_eq!(aws.region_lists(), ["ASIANEW in us-east-1"; 2]);
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn with_a_choice_the_person_picks_an_account_then_a_role() -> TestResult {
     let aws = FakeAws::default()
@@ -366,6 +424,46 @@ async fn with_a_choice_the_person_picks_an_account_then_a_role() -> TestResult {
     // Signed in to a role, the login still lists the others.
     app.ok("targets", json!({"level": "account"}), "targetsResult")
         .await?;
+    Ok(())
+}
+
+/// An account listed without a name is shown by its id, but
+/// `AWS_ACCOUNT_NAME` is never the id: it is the IAM alias, else empty.
+#[tokio::test(start_paused = true)]
+async fn an_unnamed_account_is_shown_by_its_id_but_never_named_by_it() -> TestResult {
+    let aws = || {
+        FakeAws::default()
+            .polls(vec![Ok(approved())])
+            .account(ACCOUNT, "Production", &["deploy", "admin"])?
+            .unnamed(ACCOUNT)
+            .role_keys(ACCOUNT, "deploy", vec![Ok(keys("ASIASSO", IN_AN_HOUR))])
+            .caller("ASIASSO", ACCOUNT, SSO_ARN)
+    };
+    for (aws, shown, name) in [
+        (aws()?, "sandbox", "sandbox"),
+        (aws()?.unaliased("ASIASSO"), ACCOUNT, ""),
+    ] {
+        let mut app = paused(aws).await?;
+        app.ok("signIn", sso_sign_in(&json!({})), "signInResult")
+            .await?;
+        let accounts = app
+            .ok("targets", json!({"level": "account"}), "targetsResult")
+            .await?;
+        assert_eq!(
+            at(&accounts, "/targets"),
+            json!([{"id": ACCOUNT, "name": ACCOUNT}])
+        );
+        let identity = app
+            .ok(
+                "select",
+                json!({"targets": {"account": ACCOUNT, "role": "deploy"}}),
+                "selectResult",
+            )
+            .await?;
+        assert_eq!(at(&identity, "/targets/account/name"), shown);
+        let env = app.ok("env", json!({}), "envResult").await?;
+        assert_identity_values(&env, [ACCOUNT, name, SSO_ARN, "deploy", "sso"])?;
+    }
     Ok(())
 }
 
@@ -786,6 +884,32 @@ async fn env_gets_a_role_fresh_keys_before_its_keys_expire() -> TestResult {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_roles_keys_refreshed_after_they_expired_keep_its_identity_values() -> TestResult {
+    let aws = FakeAws::default()
+        .polls(vec![Ok(approved())])
+        .account(ACCOUNT, "Production", &["deploy"])?
+        .role_keys(
+            ACCOUNT,
+            "deploy",
+            vec![
+                Ok(keys("ASIAOLD", A_MINUTE_AGO)),
+                Ok(keys("ASIANEW", IN_AN_HOUR)),
+            ],
+        )
+        .caller("ASIAOLD", ACCOUNT, SSO_ARN)?;
+    let mut app = paused(aws).await?;
+    app.ok("signIn", sso_sign_in(&json!({})), "signInResult")
+        .await?;
+    let env = app.ok("env", json!({}), "envResult").await?;
+    assert_eq!(
+        values_of(&env)?.get("AWS_ACCESS_KEY_ID").ok_or("no key")?.0,
+        "ASIANEW"
+    );
+    assert_identity_values(&env, [ACCOUNT, "Production", SSO_ARN, "deploy", "sso"])?;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn keys_due_at_the_edge_of_the_schemas_refresh_window_are_refreshed() -> TestResult {
     let due = (OffsetDateTime::parse(NOW, &Rfc3339)? + refresh_window()?).format(&Rfc3339)?;
     let aws = FakeAws::default()
@@ -1103,7 +1227,25 @@ async fn a_new_process_takes_back_the_role_keys_the_block_saved() -> TestResult 
             "{field}"
         );
     }
-    assert_eq!(resumed.ok("env", json!({}), "envResult").await?, given);
+    // Detected, not signed in: saved keys are `credentials`, and the
+    // account takes its IAM alias, as the SSO account name is not saved.
+    let mut expected = given.clone();
+    let listed = expected
+        .get_mut("values")
+        .and_then(Value::as_array_mut)
+        .ok_or("values")?;
+    for (name, was, now) in [
+        ("AWS_AUTH_TYPE", "sso", "credentials"),
+        ("AWS_ACCOUNT_NAME", "Production", "sandbox"),
+    ] {
+        assert_eq!(values.get(name), Some(&json!(was)), "{name}");
+        *listed
+            .iter_mut()
+            .find(|value| value["name"] == name)
+            .and_then(|value| value.get_mut("value"))
+            .ok_or(name)? = json!(now);
+    }
+    assert_eq!(resumed.ok("env", json!({}), "envResult").await?, expected);
     Ok(())
 }
 

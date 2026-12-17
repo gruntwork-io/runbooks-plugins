@@ -335,7 +335,8 @@ region = us-gov-east-1
     assert_eq!(at(&identity, "/kind"), "role");
     assert_eq!(at(&identity, "/targets/role/id"), "deploy");
     assert_eq!(at(&identity, "/expiresAt"), IN_AN_HOUR);
-    let values = values_of(&app.ok("env", json!({}), "envResult").await?)?;
+    let env = app.ok("env", json!({}), "envResult").await?;
+    let values = values_of(&env)?;
     assert_eq!(
         values.get("AWS_ACCESS_KEY_ID").ok_or("no key")?.0,
         "ASIADEPLOY"
@@ -348,6 +349,7 @@ region = us-gov-east-1
         values.get("AWS_REGION").ok_or("no region")?.0,
         "us-gov-east-1"
     );
+    assert_identity_values(&env, [ACCOUNT, "sandbox", DEPLOY_ARN, "deploy", "profile"])?;
     Ok(())
 }
 
@@ -494,9 +496,15 @@ region = us-gov-east-1
         .await?;
     fs::write(&token_file, "test-oidc-token-2")?;
     let env = app.ok("env", json!({}), "envResult").await?;
+    let values = values_of(&env)?;
     assert_eq!(
-        values_of(&env)?.get("AWS_ACCESS_KEY_ID").ok_or("no key")?.0,
+        values.get("AWS_ACCESS_KEY_ID").ok_or("no key")?.0,
         "ASIANEW"
+    );
+    // A profile sign-in, whatever its base.
+    assert_eq!(
+        values.get("AWS_AUTH_TYPE").ok_or("no auth type")?.0,
+        "profile"
     );
     let now = OffsetDateTime::parse(NOW, &Rfc3339)?.unix_timestamp();
     let deploy = format!("assume {DEPLOY_ROLE} as runbooks-{now} with ASIAOPS in us-gov-west-1");
@@ -905,9 +913,14 @@ region = us-gov-east-1
     app.ok("signIn", profile_sign_in("deploy", &[])?, "signInResult")
         .await?;
     let env = app.ok("env", json!({}), "envResult").await?;
+    let values = values_of(&env)?;
     assert_eq!(
-        values_of(&env)?.get("AWS_ACCESS_KEY_ID").ok_or("no key")?.0,
+        values.get("AWS_ACCESS_KEY_ID").ok_or("no key")?.0,
         "ASIANEW"
+    );
+    assert_eq!(
+        values.get("AWS_AUTH_TYPE").ok_or("no auth type")?.0,
+        "profile"
     );
     assert_eq!(at(&env, "/expiresAt"), IN_AN_HOUR);
     assert_eq!(aws.sso_log().len(), 2);

@@ -5,10 +5,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use runbooks_credential_azure::az::{Interactive, Refusal};
+use runbooks_credential_azure::az::{Interactive, Location, Refusal};
 use runbooks_credential_azure::cloud::Cloud;
+use runbooks_credential_azure::ids::LocationName;
 use runbooks_credential_azure::{AzurePlugin, REACH_WITHIN};
 use runbooks_plugin_protocol::credential::{ConfigureResult, ErrorKind};
+use runbooks_plugin_transport::DisplayName;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -151,6 +153,7 @@ async fn configure_offers_the_methods_levels_and_every_name() -> TestResult {
         "a tenant-level sign-in"
     );
     assert_eq!(at(&result, "/sources"), json!(["cli"]));
+    assert_eq!(at(&result, "/choiceLists"), json!(["location"]));
     assert_eq!(at(&result, "/requirements"), json!(["roles"]));
     assert_eq!(at(&result, "/cloud"), "azure");
     for name in [
@@ -911,6 +914,124 @@ async fn a_null_subscription_is_a_tenant_level_choice_that_can_be_changed() -> T
     Ok(())
 }
 
+fn location(name: &str, label: &str, detail: Option<&str>) -> Result<Location, Box<dyn Error>> {
+    Ok(Location {
+        name: LocationName::parse(name).ok_or(name)?,
+        display_name: DisplayName::new(label).ok_or(label)?,
+        regional_display_name: detail.and_then(DisplayName::new),
+    })
+}
+
+#[tokio::test]
+async fn choices_lists_the_chosen_subscriptions_regions_by_label() -> TestResult {
+    let mut world = World::two_tenants()?;
+    world.locations.insert(
+        subscription_id(DEV)?,
+        vec![
+            location("westeurope", "West Europe", None)?,
+            location("eastus2", "East US 2", Some("(US) East US 2"))?,
+            location("eastus", "East US", Some("(US) East US"))?,
+        ],
+    );
+    world.locations.insert(
+        subscription_id(PROD)?,
+        vec![location("westus", "West US", None)?],
+    );
+    let mut fixture = Fixture::new(world).await?;
+    sign_in(&mut fixture, &json!({})).await?;
+    let dev = json!({"targets": {"tenant": CONTOSO, "subscription": DEV}});
+    fixture.app.result("select", dev).await?;
+
+    let listed = fixture
+        .app
+        .result("choices", json!({"list": "location"}))
+        .await?;
+    assert_valid("choicesResult", &listed)?;
+    assert_eq!(
+        listed,
+        json!({"choices": [
+            {"value": "eastus", "label": "East US", "detail": "(US) East US"},
+            {"value": "eastus2", "label": "East US 2", "detail": "(US) East US 2"},
+            {"value": "westeurope", "label": "West Europe"},
+        ]})
+    );
+    Ok(())
+}
+
+/// A location list needs a sign-in ready with a subscription, and takes no
+/// parent.
+#[tokio::test]
+async fn choices_needs_a_chosen_subscription_and_no_parent() -> TestResult {
+    let mut fixture = Fixture::new(World::two_tenants()?).await?;
+    let list = json!({"list": "location"});
+    let signed_out = fixture.app.call("choices", list.clone()).await?;
+    assert_eq!(error_kind(&signed_out), Some("notSignedIn"), "{signed_out}");
+
+    sign_in(&mut fixture, &json!({})).await?;
+    let choosing = fixture.app.call("choices", list.clone()).await?;
+    assert_eq!(error_kind(&choosing), Some("notSignedIn"), "{choosing}");
+    assert_eq!(
+        error_message(&choosing),
+        Some("Choose a tenant and subscription first.")
+    );
+
+    let tenant_level = json!({"targets": {"tenant": CONTOSO, "subscription": null}});
+    fixture.app.result("select", tenant_level).await?;
+    let no_subscription = fixture.app.call("choices", list).await?;
+    assert_eq!(
+        error_kind(&no_subscription),
+        Some("invalidParams"),
+        "{no_subscription}"
+    );
+
+    let dev = json!({"targets": {"tenant": CONTOSO, "subscription": DEV}});
+    fixture.app.result("select", dev).await?;
+    let parent = json!({"list": "location", "parent": "eastus"});
+    let with_parent = fixture.app.call("choices", parent).await?;
+    assert_eq!(
+        error_kind(&with_parent),
+        Some("invalidParams"),
+        "{with_parent}"
+    );
+    Ok(())
+}
+
+/// Lists asked together, with an env between them, are each answered.
+#[tokio::test]
+async fn location_lists_asked_together_are_each_answered() -> TestResult {
+    let mut world = World::two_tenants()?;
+    world.locations.insert(
+        subscription_id(DEV)?,
+        vec![location("eastus", "East US", None)?],
+    );
+    let mut fixture = Fixture::new(world).await?;
+    sign_in(&mut fixture, &json!({})).await?;
+    let dev = json!({"targets": {"tenant": CONTOSO, "subscription": DEV}});
+    fixture.app.result("select", dev).await?;
+    let list = json!({"list": "location"});
+    let first = fixture.app.request("choices", list.clone()).await?;
+    let env = fixture.app.request("env", json!({})).await?;
+    let second = fixture.app.request("choices", list).await?;
+    let mut answers = Vec::new();
+    for _ in 0..3 {
+        answers.push(fixture.app.receive().await?);
+    }
+    let answer = |id: i64| {
+        answers
+            .iter()
+            .find(|answer| at(answer, "/id") == id)
+            .ok_or_else(|| format!("{id} unanswered"))
+    };
+    for id in [first, second] {
+        assert_eq!(
+            at(answer(id)?, "/result"),
+            json!({"choices": [{"value": "eastus", "label": "East US"}]})
+        );
+    }
+    assert!(answer(env)?.get("result").is_some(), "{answers:?}");
+    Ok(())
+}
+
 /// A pinned tenant the login holds no account in needs a sign-in to it:
 /// detect says so, and signIn signs in to it.
 #[tokio::test]
@@ -1331,7 +1452,96 @@ async fn sign_in_to_keeps_the_earlier_tenant_list_over_a_partial_one() -> TestRe
         at(&tenants, "/targets"),
         json!([{"id": CONTOSO, "name": "Contoso"}, {"id": FABRIKAM, "name": "Fabrikam"}])
     );
+    assert_eq!(tenants.get("more"), None, "the earlier list was whole");
     assert_eq!(fixture.az.world().listed_in, [Some(Cloud::Public); 2]);
+    Ok(())
+}
+
+/// targets says it cut the tenant list while Azure's stopped early, until a
+/// signInTo reads it whole: one that stops early or fails keeps saying so.
+/// It never cuts subscriptions.
+#[tokio::test]
+async fn targets_says_the_tenant_list_was_cut_until_one_is_read_whole() -> TestResult {
+    let mut fixture = Fixture::new(World::two_tenants()?).await?;
+    fixture.az.world().listing_stops_after = Some(1);
+    sign_in(&mut fixture, &json!({})).await?;
+    let tenants = fixture
+        .app
+        .result("targets", json!({"level": "tenant"}))
+        .await?;
+    assert_valid("targetsResult", &tenants)?;
+    assert_eq!(tenants.get("more"), Some(&json!(true)));
+    let subs = fixture
+        .app
+        .result(
+            "targets",
+            json!({"level": "subscription", "parent": FABRIKAM}),
+        )
+        .await?;
+    assert_eq!(subs.get("more"), None);
+
+    let failed = runbooks_plugin_transport::PluginError::new(
+        ErrorKind::Network,
+        "Azure could not be reached",
+    );
+    for (stops_after, error, more) in [
+        (Some(1), None, Some(json!(true))),
+        (None, Some(failed), Some(json!(true))),
+        (None, None, None),
+    ] {
+        {
+            let mut world = fixture.az.world();
+            world.listing_stops_after = stops_after;
+            world.listing_error = error;
+        }
+        fixture
+            .app
+            .request("signInTo", json!({"level": "tenant", "id": FABRIKAM}))
+            .await?;
+        fixture.app.receive().await?;
+        let signed_in = fixture.app.receive().await?;
+        assert_eq!(at(&signed_in, "/result"), json!({}), "{signed_in}");
+        let tenants = fixture
+            .app
+            .result("targets", json!({"level": "tenant"}))
+            .await?;
+        assert_eq!(tenants.get("more"), more.as_ref(), "{stops_after:?}");
+    }
+    Ok(())
+}
+
+/// A sign-in that could not read Azure's tenant list says nothing was cut.
+#[tokio::test]
+async fn targets_cuts_nothing_without_a_tenant_list() -> TestResult {
+    let mut fixture = Fixture::new(World::two_tenants()?).await?;
+    fixture.az.world().listing_error = Some(runbooks_plugin_transport::PluginError::new(
+        ErrorKind::Network,
+        "Azure could not be reached",
+    ));
+    sign_in(&mut fixture, &json!({})).await?;
+    let tenants = fixture
+        .app
+        .result("targets", json!({"level": "tenant"}))
+        .await?;
+    assert_eq!(tenants.get("more"), None, "{tenants}");
+    Ok(())
+}
+
+/// Under a tenant pin, targets cuts nothing: the sign-in sees the pinned
+/// tenant even past where Azure's list stopped.
+#[tokio::test]
+async fn targets_cuts_nothing_under_a_tenant_pin() -> TestResult {
+    for pinned in [CONTOSO, FABRIKAM] {
+        let mut fixture = Fixture::new(World::two_tenants()?).await?;
+        fixture.az.world().listing_stops_after = Some(1);
+        sign_in(&mut fixture, &json!({"tenant": pinned})).await?;
+        let tenants = fixture
+            .app
+            .result("targets", json!({"level": "tenant"}))
+            .await?;
+        assert_eq!(at(&tenants, "/targets/0/id"), pinned, "{tenants}");
+        assert_eq!(tenants.get("more"), None, "{tenants}");
+    }
     Ok(())
 }
 

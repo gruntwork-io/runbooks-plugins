@@ -2,13 +2,11 @@
 //! the JSON Schemas in `schema/`. [`base`] is the transport every plugin
 //! kind shares; [`credential`] is the credential kind.
 
-mod reach_id;
+mod max_chars;
 mod timestamp;
-mod typed_target;
 
-pub use reach_id::{ReachId, ReachIdTooLong};
+pub use max_chars::{MaxChars, TooLong};
 pub use timestamp::Timestamp;
-pub use typed_target::{TypedTarget, TypedTargetTooLong};
 
 /// The generated types' public fields hold `serde_json::Map` and `Value`.
 /// Re-exported so callers name them at the version these types use.

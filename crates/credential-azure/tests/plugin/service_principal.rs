@@ -681,6 +681,33 @@ async fn a_refused_renewal_is_envs_answer() -> TestResult {
     Ok(())
 }
 
+/// choices renews a federated sign-in as env does, and refuses one given as
+/// is once it lapses.
+#[tokio::test]
+async fn choices_renews_a_federated_sign_in_or_answers_expired() -> TestResult {
+    let file = [
+        ("ARM_USE_OIDC", "true"),
+        ("ARM_OIDC_TOKEN_FILE_PATH", OIDC_FILE),
+    ];
+    let token = [
+        ("ARM_USE_OIDC", "true"),
+        ("ARM_OIDC_TOKEN", FEDERATED_TOKEN),
+    ];
+    for (credential, logins, refused) in [(&file[..], 2, None), (&token[..], 1, Some("expired"))] {
+        let mut world = World::service_principal()?;
+        world.expires_at = Some(now());
+        let fixture = &mut detected_from_env(world, credential).await?.0;
+        fixture.az.world().expires_at = Some(now().saturating_add(Duration::HOUR));
+        let choices = fixture
+            .app
+            .call("choices", json!({"list": "location"}))
+            .await?;
+        assert_eq!(error_kind(&choices), refused, "{choices}");
+        assert_eq!(fixture.logins().len(), logins, "{credential:?}");
+    }
+    Ok(())
+}
+
 /// A service principal in Contoso with `credential`, detected from the
 /// environment and pinned to Prod.
 async fn detected_from_env(

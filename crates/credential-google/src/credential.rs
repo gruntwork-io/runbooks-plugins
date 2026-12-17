@@ -4,11 +4,13 @@
 use std::collections::HashSet;
 
 use runbooks_plugin_protocol::credential::{ErrorKind, IdentityKind};
-use runbooks_plugin_transport::PluginError;
+use runbooks_plugin_transport::{MAX_QUOTED_CHARS, PluginError, quoted};
 use serde_json::{Map, Value};
 
 use crate::Secret;
-use crate::api::{ApiError, GoogleApi, OAuthError, TOKEN_URL, TokenRequest, is_google_url};
+use crate::api::{
+    ApiError, GoogleApi, OAuthError, ProjectId, TOKEN_URL, TokenRequest, is_google_url,
+};
 use crate::crypto::{self, CryptoError, JwtClaims};
 use crate::external_account::{self, ExternalAccount};
 use crate::impersonated::{self, Impersonated};
@@ -53,7 +55,7 @@ pub(crate) enum DocumentKind {
 pub(crate) struct ServiceAccountKey {
     client_email: String,
     private_key: Secret,
-    project_id: Option<String>,
+    project_id: Option<ProjectId>,
 }
 
 impl ServiceAccountKey {
@@ -61,7 +63,7 @@ impl ServiceAccountKey {
         Ok(Self {
             client_email: required(fields, "client_email")?,
             private_key: Secret::new(required(fields, "private_key")?),
-            project_id: string(fields, "project_id"),
+            project_id: project_id(fields, "project_id")?,
         })
     }
 
@@ -86,7 +88,7 @@ pub(crate) struct UserLogin {
     client_id: String,
     client_secret: Secret,
     refresh_token: Secret,
-    quota_project_id: Option<String>,
+    quota_project_id: Option<ProjectId>,
 }
 
 impl UserLogin {
@@ -95,7 +97,7 @@ impl UserLogin {
             client_id: required(fields, "client_id")?,
             client_secret: Secret::new(required(fields, "client_secret")?),
             refresh_token: Secret::new(required(fields, "refresh_token")?),
-            quota_project_id: string(fields, "quota_project_id"),
+            quota_project_id: project_id(fields, "quota_project_id")?,
         })
     }
 
@@ -176,7 +178,7 @@ impl Credential {
     }
 
     /// The project the credential names itself, if any.
-    pub(crate) fn own_project(&self) -> Option<String> {
+    pub(crate) fn own_project(&self) -> Option<ProjectId> {
         match self {
             Self::AccessToken(_) => None,
             Self::Document(document) => match &document.kind {
@@ -222,6 +224,8 @@ pub(crate) enum DocumentError {
     NonAsciiKey,
     #[error("has a {0} that isn't a string with text in it")]
     NotAString(&'static str),
+    #[error("has a {0} that isn't a Google Cloud project ID")]
+    NotAProjectId(&'static str),
     #[error("has a {0} that isn't an https URL on googleapis.com or accounts.google.com")]
     NotGoogleHost(&'static str),
     #[error(
@@ -386,6 +390,16 @@ pub(crate) fn string(fields: &Map<String, Value>, name: &str) -> Option<String> 
         .map(str::to_owned)
 }
 
+/// A [`string`] field that, when present, is a project ID.
+pub(crate) fn project_id(
+    fields: &Map<String, Value>,
+    name: &'static str,
+) -> Result<Option<ProjectId>, DocumentError> {
+    string(fields, name)
+        .map(|id| ProjectId::new(id).ok_or(DocumentError::NotAProjectId(name)))
+        .transpose()
+}
+
 pub(crate) fn required(
     fields: &Map<String, Value>,
     name: &'static str,
@@ -494,8 +508,8 @@ pub(crate) fn crypto_error(error: &CryptoError) -> PluginError {
     }
 }
 
-/// The one place a failed Google call becomes an error kind and the copy a
-/// person acts on.
+/// How a failed Google call becomes an error kind and the copy a person acts
+/// on.
 pub(crate) fn api_error(error: &ApiError, origin: Origin) -> PluginError {
     const RELOGIN: &str = "Run `gcloud auth application-default login` to refresh them.";
     let (kind, message) = match (error, origin) {
@@ -593,6 +607,38 @@ pub(crate) fn api_error(error: &ApiError, origin: Origin) -> PluginError {
         (ApiError::TimedOut, _) => (ErrorKind::TimedOut, format!("{error}. Try again.")),
     };
     PluginError::new(kind, message)
+}
+
+/// A failed zones.list in `project`: a 403's `ErrorInfo` reason names what is
+/// missing, and without a known one it lists all three. Any other failure is
+/// [`api_error`]'s.
+pub(crate) fn zones_error(error: &ApiError, origin: Origin, project: &str) -> PluginError {
+    let ApiError::Status {
+        status: 403,
+        reasons,
+        ..
+    } = error
+    else {
+        return api_error(error, origin);
+    };
+    let project = quoted(project, MAX_QUOTED_CHARS);
+    let missing = reasons.iter().find_map(|reason| match reason.as_str() {
+        "SERVICE_DISABLED" => Some(format!(
+            "The Compute Engine API is disabled in project {project}. Enable compute.googleapis.com there."
+        )),
+        "ACCESS_TOKEN_SCOPE_INSUFFICIENT" => Some(
+            "This sign-in's token lacks a Compute Engine scope: compute.readonly, compute or cloud-platform."
+                .to_owned(),
+        ),
+        "IAM_PERMISSION_DENIED" => Some(format!(
+            "The signed-in identity lacks compute.zones.list in project {project}."
+        )),
+        _ => None,
+    });
+    let message = missing.unwrap_or_else(|| format!(
+        "Google refused to list Compute Engine zones in project {project}. That needs the Compute Engine API enabled there, a compute or cloud-platform scope, and compute.zones.list on the project."
+    ));
+    PluginError::new(ErrorKind::AccessDenied, message)
 }
 
 /// Whether a failed `projects.get` says the identity can't see the project,
@@ -703,7 +749,7 @@ mod tests {
         );
         assert!(matches!(
             key.map(|document| document.kind),
-            Ok(DocumentKind::ServiceAccount(ServiceAccountKey { project_id: Some(ref id), .. })) if id == "p"
+            Ok(DocumentKind::ServiceAccount(ServiceAccountKey { project_id: Some(ref id), .. })) if id.as_str() == "p"
         ));
     }
 
