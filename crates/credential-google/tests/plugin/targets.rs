@@ -1,4 +1,4 @@
-use runbooks_credential_google::MAX_PAGES;
+use runbooks_credential_google::{MAX_PAGES, MAX_PROJECTS};
 use runbooks_plugin_transport::{MAX_QUOTED_CHARS, quoted};
 use serde_json::{Value, json};
 
@@ -18,7 +18,9 @@ fn ids(result: &Value) -> Vec<&str> {
 async fn targets_lists_live_projects_across_pages_up_to_the_cap() -> TestResult {
     let dir = tempfile::tempdir()?;
     let google = google();
-    google.project("going-away", "Going", Some("DELETE_REQUESTED"));
+    for n in 0..600 {
+        google.project(&format!("going-{n}"), "Going", Some("DELETE_REQUESTED"));
+    }
     for n in 0..600 {
         google.project(
             &format!("p-{n:03}"),
@@ -39,20 +41,58 @@ async fn targets_lists_live_projects_across_pages_up_to_the_cap() -> TestResult 
         .ok("targets", "targetsResult", json!({"level": "project"}))
         .await?;
     let ids = ids(&listed);
-    assert_eq!(ids.len(), runbooks_credential_google::MAX_PROJECTS);
+    assert_eq!(ids.len(), MAX_PROJECTS);
     assert_eq!(
         ids.get(..3),
         Some(&["sandbox-1234", "quota-5678", "p-000"][..])
     );
     assert!(
-        !ids.contains(&"going-away"),
+        !ids.iter().any(|id| id.starts_with("going-")),
         "a project pending deletion was listed"
     );
-    assert_eq!(
-        google.page_sizes(),
-        [500, 1],
-        "asks for no more than the cap"
-    );
+    assert_eq!(google.page_sizes(), [500, 500, 500], "asks full pages");
+    Ok(())
+}
+
+#[tokio::test]
+async fn targets_says_more_only_when_a_live_project_is_left_out() -> TestResult {
+    for (late, more) in [(0, None), (1, Some(true))] {
+        let dir = tempfile::tempdir()?;
+        let google = google();
+        // google() holds two.
+        for n in 2..MAX_PROJECTS {
+            google.project(
+                &format!("p-{n:03}"),
+                &format!("Project {n}"),
+                Some("ACTIVE"),
+            );
+        }
+        // Past the cap, more than a page pending deletion.
+        for n in 0..1500 {
+            google.project(&format!("going-{n}"), "Going", Some("DELETE_REQUESTED"));
+        }
+        for n in 0..late {
+            google.project(&format!("late-{n}"), "Late", Some("ACTIVE"));
+        }
+        let mut app = App::start(&[("GOOGLE_CREDENTIALS", USER_ADC)], &google)?;
+        app.configure(dir.path()).await?;
+        app.ok(
+            "detect",
+            "detectResult",
+            json!({"sources": [{"kind": "env"}], "pins": {}, "requirements": []}),
+        )
+        .await?;
+
+        let listed = app
+            .ok("targets", "targetsResult", json!({"level": "project"}))
+            .await?;
+        assert_eq!(ids(&listed).len(), MAX_PROJECTS);
+        assert_eq!(
+            listed.get("more"),
+            more.map(Value::Bool).as_ref(),
+            "{late} late live projects"
+        );
+    }
     Ok(())
 }
 

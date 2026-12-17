@@ -50,7 +50,7 @@ use crate::log;
 use crate::params::{self, Constraints};
 use crate::roles::{self, MissingRole, RoleRequirement};
 use crate::service_principal::{self, Credential, Found, ServicePrincipal};
-use crate::session::{AzDefault, Chosen, Session, SignInMethod, Stage};
+use crate::session::{AzDefault, Chosen, Session, SignInMethod, Stage, Tenants};
 use crate::shown::QUOTED_CHARS;
 use crate::state_dir::StateDir;
 
@@ -523,8 +523,12 @@ async fn establish<A: Az>(
     };
     let cloud = az.cloud(&dir).await?;
     let listed = listed_tenants(az, &dir, cloud).await;
-    let tenants = choose::visible_tenants(listed, &accounts, &home.tenant_id);
-    let home_warning = (from == TokenFrom::Another).then(|| read_elsewhere(&mut home, &tenants));
+    let tenants = Tenants {
+        list: choose::visible_tenants(listed.list, &accounts, &home.tenant_id),
+        ..listed
+    };
+    let home_warning =
+        (from == TokenFrom::Another).then(|| read_elsewhere(&mut home, &tenants.list));
     let pins = Pins {
         tenant,
         subscription: constraints.subscription.clone(),
@@ -549,7 +553,7 @@ async fn establish<A: Az>(
             tenant,
             subscription,
         }) if choose::check_choice(
-            &session.tenants,
+            &session.tenants.list,
             &session.subscriptions,
             &session.pins,
             tenant,
@@ -565,8 +569,10 @@ async fn establish<A: Az>(
                 subscription: subscription.clone(),
             }
         }
-        Some(_) | None => choose::resolve(&session.tenants, &session.subscriptions, &session.pins)
-            .map_err(|error| error.context(&session.home.name))?,
+        Some(_) | None => {
+            choose::resolve(&session.tenants.list, &session.subscriptions, &session.pins)
+                .map_err(|error| error.context(&session.home.name))?
+        }
     };
     session.stage = match resolution {
         Resolution::Chosen {
@@ -631,20 +637,23 @@ async fn first_token<A: Az>(az: &A, dir: &AzDir) -> Result<(Token, TokenFrom), P
 /// Azure's tenant list in `cloud`, as far as it was read, or none. It adds
 /// only names and tenants with no subscription, so a sign-in works without
 /// it, and logs why.
-async fn listed_tenants<A: Az>(az: &A, dir: &AzDir, cloud: Option<Cloud>) -> Vec<Tenant> {
+async fn listed_tenants<A: Az>(az: &A, dir: &AzDir, cloud: Option<Cloud>) -> Tenants {
     match az.tenants(dir, cloud).await {
-        Ok(TenantList::Complete(tenants)) => tenants,
-        Ok(TenantList::Partial { tenants, why }) => {
+        Ok(TenantList::Complete(list)) => Tenants { list, cut: false },
+        Ok(TenantList::Partial { tenants: list, why }) => {
             log(format_args!(
                 "using the start of Azure's tenant list: {why}"
             ));
-            tenants
+            Tenants { list, cut: true }
         }
         Err(error) => {
             log(format_args!(
                 "signing in without Azure's tenant list: {error}"
             ));
-            Vec::new()
+            Tenants {
+                list: Vec::new(),
+                cut: false,
+            }
         }
     }
 }
@@ -1152,8 +1161,12 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
     async fn targets(&self, params: TargetsParams) -> Result<TargetsResult, PluginError> {
         let held = self.session.lock().await;
         let session = held.as_ref().ok_or_else(not_signed_in)?;
-        let targets = match params.level.as_str() {
-            TENANT_LEVEL => choose::tenant_targets(&session.tenants, &session.pins),
+        let (targets, more) = match params.level.as_str() {
+            TENANT_LEVEL => (
+                choose::tenant_targets(&session.tenants.list, &session.pins),
+                // A sign-in sees its pinned tenant, the only one listed.
+                (session.tenants.cut && session.pins.tenant.is_none()).then_some(true),
+            ),
             SUBSCRIPTION_LEVEL => {
                 let parent = params.parent.as_deref().unwrap_or_default();
                 let tenant = TenantId::parse(parent).ok_or_else(|| {
@@ -1167,7 +1180,10 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
                 })?;
                 // A tenant with no account in the login lists nothing until a sign-in to it.
                 session.default_account(&tenant, None)?;
-                choose::subscription_targets(&session.subscriptions, &tenant, &session.pins)
+                (
+                    choose::subscription_targets(&session.subscriptions, &tenant, &session.pins),
+                    None,
+                )
             }
             other => {
                 return Err(PluginError::new(
@@ -1179,10 +1195,7 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
             }
         };
         drop(held);
-        Ok(TargetsResult {
-            more: None,
-            targets,
-        })
+        Ok(TargetsResult { more, targets })
     }
 
     async fn select(&self, params: SelectParams) -> Result<SelectResult, PluginError> {
@@ -1191,7 +1204,7 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
         let session = held.as_mut().ok_or_else(not_signed_in)?;
         let (tenant, subscription) = params::choice(&params.targets)?;
         choose::check_choice(
-            &session.tenants,
+            &session.tenants.list,
             &session.subscriptions,
             &session.pins,
             &tenant,
@@ -1334,7 +1347,7 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
         signed_in?;
         let accounts = az.accounts(&session.dir, Listing::Saved).await?;
         let listed = match az.tenants(&session.dir, session.cloud).await {
-            Ok(TenantList::Complete(tenants)) => tenants,
+            Ok(TenantList::Complete(list)) => Tenants { list, cut: false },
             Ok(TenantList::Partial { why, .. }) => {
                 log(format_args!(
                     "keeping the tenant list from before signInTo: {why}"
@@ -1348,7 +1361,10 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
                 session.tenants.clone()
             }
         };
-        session.tenants = choose::visible_tenants(listed, &accounts, &session.home.tenant_id);
+        session.tenants = Tenants {
+            list: choose::visible_tenants(listed.list, &accounts, &session.home.tenant_id),
+            ..listed
+        };
         session.subscriptions = accounts.subscriptions;
         session.defaults = accounts.defaults;
         drop(held);

@@ -46,8 +46,8 @@ use crate::sources::{self, FoundVars, Prefix, VarCredential};
 pub const MAX_PROJECTS: usize = 500;
 /// A project ID, shown as an example of what to type.
 const EXAMPLE_PROJECT: &str = "my-project-123456";
-/// The largest page asked for.
-const PAGE_SIZE: usize = 1000;
+/// The page size asked for: gcloud's own.
+const PAGE_SIZE: u32 = 500;
 /// The most pages `targets` reads: a guard against a listing that never
 /// ends, since a page can hold no live project and still name another.
 pub const MAX_PAGES: usize = 1000;
@@ -975,29 +975,25 @@ fn rejects_argument(error: &ApiError) -> bool {
 }
 
 /// Up to [`MAX_PROJECTS`] live projects the token can see, from at most
-/// [`MAX_PAGES`] pages.
+/// [`MAX_PAGES`] pages, and `Some(true)` when it left a live project out.
 async fn live_projects<A: GoogleApi>(
     api: &A,
     token: &Secret,
     origin: Origin,
-) -> Result<Vec<Project>, PluginError> {
+) -> Result<(Vec<Project>, Option<bool>), PluginError> {
     let mut projects = Vec::new();
     let mut page_token = None;
     for _page in 0..MAX_PAGES {
-        let size = (MAX_PROJECTS - projects.len()).min(PAGE_SIZE);
         let page = api
-            .search_projects(
-                token,
-                page_token.as_deref(),
-                u32::try_from(size).unwrap_or(1),
-            )
+            .search_projects(token, page_token.as_deref(), PAGE_SIZE)
             .await
             .map_err(|error| api_error(&error, origin))?;
         projects.extend(page.projects.into_iter().filter(live));
         page_token = page.next_page_token;
-        if page_token.is_none() || projects.len() >= MAX_PROJECTS {
+        if page_token.is_none() || projects.len() > MAX_PROJECTS {
+            let more = (projects.len() > MAX_PROJECTS).then_some(true);
             projects.truncate(MAX_PROJECTS);
-            return Ok(projects);
+            return Ok((projects, more));
         }
     }
     Err(PluginError::new(
@@ -1257,12 +1253,15 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
         let session = self.session()?;
         let origin = Origin::of(&session.credential);
         let token = self.prover(&api).token(&session.credential).await?;
-        let projects = if let Some(typed) = params.typed {
-            vec![typed_project(&*api, &token, &String::from(typed), &session.principal).await?]
+        let (projects, more) = if let Some(typed) = params.typed {
+            (
+                vec![typed_project(&*api, &token, &String::from(typed), &session.principal).await?],
+                None,
+            )
         } else {
-            let projects = live_projects(&*api, &token, origin).await?;
+            let (projects, more) = live_projects(&*api, &token, origin).await?;
             self.state().project_names.clear();
-            projects
+            (projects, more)
         };
         self.state().project_names.extend(
             projects
@@ -1270,7 +1269,7 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
                 .filter_map(|project| Some((project.id.clone(), project.display_name.clone()?))),
         );
         Ok(TargetsResult {
-            more: None,
+            more,
             targets: projects
                 .into_iter()
                 .map(|project| session::target(&project.id, project.display_name.as_deref()))

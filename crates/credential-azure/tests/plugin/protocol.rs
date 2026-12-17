@@ -1452,7 +1452,96 @@ async fn sign_in_to_keeps_the_earlier_tenant_list_over_a_partial_one() -> TestRe
         at(&tenants, "/targets"),
         json!([{"id": CONTOSO, "name": "Contoso"}, {"id": FABRIKAM, "name": "Fabrikam"}])
     );
+    assert_eq!(tenants.get("more"), None, "the earlier list was whole");
     assert_eq!(fixture.az.world().listed_in, [Some(Cloud::Public); 2]);
+    Ok(())
+}
+
+/// targets says it cut the tenant list while Azure's stopped early, until a
+/// signInTo reads it whole: one that stops early or fails keeps saying so.
+/// It never cuts subscriptions.
+#[tokio::test]
+async fn targets_says_the_tenant_list_was_cut_until_one_is_read_whole() -> TestResult {
+    let mut fixture = Fixture::new(World::two_tenants()?).await?;
+    fixture.az.world().listing_stops_after = Some(1);
+    sign_in(&mut fixture, &json!({})).await?;
+    let tenants = fixture
+        .app
+        .result("targets", json!({"level": "tenant"}))
+        .await?;
+    assert_valid("targetsResult", &tenants)?;
+    assert_eq!(tenants.get("more"), Some(&json!(true)));
+    let subs = fixture
+        .app
+        .result(
+            "targets",
+            json!({"level": "subscription", "parent": FABRIKAM}),
+        )
+        .await?;
+    assert_eq!(subs.get("more"), None);
+
+    let failed = runbooks_plugin_transport::PluginError::new(
+        ErrorKind::Network,
+        "Azure could not be reached",
+    );
+    for (stops_after, error, more) in [
+        (Some(1), None, Some(json!(true))),
+        (None, Some(failed), Some(json!(true))),
+        (None, None, None),
+    ] {
+        {
+            let mut world = fixture.az.world();
+            world.listing_stops_after = stops_after;
+            world.listing_error = error;
+        }
+        fixture
+            .app
+            .request("signInTo", json!({"level": "tenant", "id": FABRIKAM}))
+            .await?;
+        fixture.app.receive().await?;
+        let signed_in = fixture.app.receive().await?;
+        assert_eq!(at(&signed_in, "/result"), json!({}), "{signed_in}");
+        let tenants = fixture
+            .app
+            .result("targets", json!({"level": "tenant"}))
+            .await?;
+        assert_eq!(tenants.get("more"), more.as_ref(), "{stops_after:?}");
+    }
+    Ok(())
+}
+
+/// A sign-in that could not read Azure's tenant list says nothing was cut.
+#[tokio::test]
+async fn targets_cuts_nothing_without_a_tenant_list() -> TestResult {
+    let mut fixture = Fixture::new(World::two_tenants()?).await?;
+    fixture.az.world().listing_error = Some(runbooks_plugin_transport::PluginError::new(
+        ErrorKind::Network,
+        "Azure could not be reached",
+    ));
+    sign_in(&mut fixture, &json!({})).await?;
+    let tenants = fixture
+        .app
+        .result("targets", json!({"level": "tenant"}))
+        .await?;
+    assert_eq!(tenants.get("more"), None, "{tenants}");
+    Ok(())
+}
+
+/// Under a tenant pin, targets cuts nothing: the sign-in sees the pinned
+/// tenant even past where Azure's list stopped.
+#[tokio::test]
+async fn targets_cuts_nothing_under_a_tenant_pin() -> TestResult {
+    for pinned in [CONTOSO, FABRIKAM] {
+        let mut fixture = Fixture::new(World::two_tenants()?).await?;
+        fixture.az.world().listing_stops_after = Some(1);
+        sign_in(&mut fixture, &json!({"tenant": pinned})).await?;
+        let tenants = fixture
+            .app
+            .result("targets", json!({"level": "tenant"}))
+            .await?;
+        assert_eq!(at(&tenants, "/targets/0/id"), pinned, "{tenants}");
+        assert_eq!(tenants.get("more"), None, "{tenants}");
+    }
     Ok(())
 }
 
