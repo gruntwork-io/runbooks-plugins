@@ -754,10 +754,10 @@ async fn save_choice(
 
 /// The `configuration` field's choices: the configuration an absent field
 /// uses, then [`NO_CONFIGURATION`], then the rest of gcloud's
-/// configurations, each with its [`Configuration::detail`]. One set up for
-/// another account than the Application Default Credentials sign in as is
-/// unavailable. With more than it can list, none, so the field takes any name
-/// instead of hiding some.
+/// configurations, each with its [`Configuration::detail`]. One whose file
+/// can't be used, or set up for another account than the Application Default
+/// Credentials sign in as, is unavailable. With more than it can list, none,
+/// so the field takes any name instead of hiding some.
 async fn configuration_choices<A: GoogleApi>(
     env: &HashMap<String, String>,
     prover: &Prover<'_, A>,
@@ -788,13 +788,12 @@ async fn configuration_choices<A: GoogleApi>(
         .filter(|name| Some(name) != untouched.as_ref());
     let mut listed = Vec::new();
     for name in untouched.iter().cloned().chain(rest) {
-        let configuration = configuration_of(&root, &name).await;
+        let configuration = root.configuration(&name).await;
         listed.push((name, configuration));
     }
     let user = if listed
         .iter()
-        .flat_map(|(_, c)| c)
-        .any(|c| c.account.is_some())
+        .any(|(_, c)| matches!(c, Ok(Some(c)) if c.account.is_some()))
     {
         adc_user(&root, prover).await
     } else {
@@ -809,11 +808,15 @@ async fn configuration_choices<A: GoogleApi>(
             } else {
                 value.clone()
             };
-            let configuration = configuration.as_ref();
+            let (detail, unavailable) = match configuration {
+                Ok(Some(c)) => (c.detail(), unavailable(&c, user.as_deref())),
+                Ok(None) => (None, None),
+                Err(error) => (None, Some(format!("Its file {error}"))),
+            };
             Choice {
-                detail: configuration.and_then(Configuration::detail),
+                detail,
                 label,
-                unavailable: configuration.and_then(|c| unavailable(c, user.as_deref())),
+                unavailable,
                 value,
             }
         })
@@ -857,17 +860,6 @@ async fn adc_user<A: GoogleApi>(root: &Root, prover: &Prover<'_, A>) -> Option<S
     };
     log(format_args!("{unmarked}: {kind}"));
     None
-}
-
-/// gcloud's configuration `name`, when it can be read.
-async fn configuration_of(root: &Root, name: &ConfigurationName) -> Option<Configuration> {
-    match read_configuration(root, name).await {
-        Ok(configuration) => configuration,
-        Err(error) => {
-            log(format_args!("{}", error.message()));
-            None
-        }
-    }
 }
 
 /// Writes `message` to standard error, the protocol's log.

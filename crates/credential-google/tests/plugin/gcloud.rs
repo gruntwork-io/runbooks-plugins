@@ -334,6 +334,36 @@ async fn a_configuration_set_up_for_another_account_is_unavailable() -> TestResu
     Ok(())
 }
 
+/// A configuration whose file can't be used is unavailable, saying why
+/// without showing what the file holds.
+#[tokio::test]
+async fn a_configuration_whose_file_cant_be_used_is_unavailable_saying_why() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("gcloud");
+    let configurations = root.join("configurations");
+    std::fs::create_dir_all(&configurations)?;
+    std::fs::write(
+        configurations.join("config_refused"),
+        "[core]\nproject = SENTINEL 1\n[compute]\nregion = europe-west1\n",
+    )?;
+    std::fs::write(
+        configurations.join("config_binary"),
+        b"[core]\nproject = \xff\n",
+    )?;
+    let mut app = App::start(&[("CLOUDSDK_CONFIG", path_str(&root)?)], &google())?;
+    let offered = app.configure(&dir.path().join("state")).await?;
+    assert_eq!(
+        at(&offered, "/methods/2/fields/0/choices"),
+        json!([
+            {"value": "", "label": "No configuration"},
+            {"value": "binary", "label": "binary", "unavailable": "Its file is not UTF-8 text"},
+            {"value": "refused", "label": "refused", "unavailable": "Its file has a core/project that isn't a Google Cloud project ID"},
+        ])
+    );
+    assert!(!offered.to_string().contains("SENTINEL"), "{offered}");
+    Ok(())
+}
+
 /// A detail holds no control characters, and every other character as the
 /// configuration file holds it.
 #[tokio::test]
