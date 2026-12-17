@@ -155,6 +155,9 @@ fn answer(
         {
             Err(ErrorKind::InvalidParams)
         }
+        Some("choices") if keeps(fault, Case::UndeclaredChoiceList) => {
+            Err(ErrorKind::InvalidParams)
+        }
         Some("env") if !keeps(fault, Case::EnvBeforeSignIn) => Ok(json!({})),
         Some("signOut") if keeps(fault, Case::SignOutBeforeSignIn) => Ok(json!({})),
         _ => Err(ErrorKind::NotSignedIn),

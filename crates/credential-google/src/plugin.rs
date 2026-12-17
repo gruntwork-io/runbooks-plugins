@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use runbooks_plugin_protocol::PROTOCOL_VERSION;
 use runbooks_plugin_protocol::credential::{
-    ConfigureParams, ConfigureResult, ConfigureResultCloud, DetectParams, DetectResult, EnvResult,
-    ErrorKind, Field, FieldChoicesItem, Level, LevelChosen, LevelTyped, Method, MethodUnavailable,
+    Choice, ConfigureParams, ConfigureResult, ConfigureResultCloud, DetectParams, DetectResult,
+    EnvResult, ErrorKind, Field, Level, LevelChosen, LevelTyped, Method, MethodUnavailable,
     RequirementKind, SelectParams, SelectResult, SignInParams, SignInResult, SignOutResult, Source,
     Target, TargetsParams, TargetsResult,
 };
@@ -758,8 +758,8 @@ async fn save_choice(
 async fn configuration_choices<A: GoogleApi>(
     env: &HashMap<String, String>,
     prover: &Prover<'_, A>,
-) -> Vec<FieldChoicesItem> {
-    let no_configuration = FieldChoicesItem {
+) -> Vec<Choice> {
+    let no_configuration = Choice {
         detail: None,
         label: "No configuration".to_owned(),
         unavailable: None,
@@ -797,7 +797,7 @@ async fn configuration_choices<A: GoogleApi>(
     } else {
         None
     };
-    let mut choices: Vec<FieldChoicesItem> = listed
+    let mut choices: Vec<Choice> = listed
         .into_iter()
         .map(|(name, configuration)| {
             let value = name.as_str().to_owned();
@@ -807,7 +807,7 @@ async fn configuration_choices<A: GoogleApi>(
                 value.clone()
             };
             let configuration = configuration.as_ref();
-            FieldChoicesItem {
+            Choice {
                 detail: configuration.and_then(Configuration::detail),
                 label,
                 unavailable: configuration.and_then(|c| unavailable(c, user.as_deref())),
@@ -876,7 +876,7 @@ fn log(message: fmt::Arguments<'_>) {
 }
 
 fn methods(
-    configurations: Vec<FieldChoicesItem>,
+    configurations: Vec<Choice>,
     oauth_unavailable: Option<MethodUnavailable>,
 ) -> Vec<Method> {
     let field = |name: &str, label: &str, secret: bool| Field {
@@ -1067,6 +1067,7 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
             state.region = region;
         }
         Ok(ConfigureResult {
+            choice_lists: Vec::new(),
             cloud: Some(ConfigureResultCloud::Gcp),
             driver_version: env!("CARGO_PKG_VERSION").to_owned(),
             levels: vec![Level {
@@ -1194,7 +1195,10 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
                 .iter()
                 .map(|target| (target.id.clone(), target.name.clone())),
         );
-        Ok(TargetsResult { targets })
+        Ok(TargetsResult {
+            more: None,
+            targets,
+        })
     }
 
     fn select(

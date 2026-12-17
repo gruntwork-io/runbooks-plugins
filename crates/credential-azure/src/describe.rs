@@ -127,6 +127,7 @@ pub(crate) fn configure_result(az: &impl Az) -> ConfigureResult {
         message: missing.message().to_owned(),
     });
     ConfigureResult {
+        choice_lists: Vec::new(),
         cloud: Some(ConfigureResultCloud::Azure),
         driver_version: env!("CARGO_PKG_VERSION").to_owned(),
         levels: vec![

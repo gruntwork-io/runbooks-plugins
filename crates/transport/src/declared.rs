@@ -1,27 +1,87 @@
+use std::collections::HashSet;
+
+use runbooks_plugin_protocol::MaxChars;
 use runbooks_plugin_protocol::credential::{
-    ConfigureResult, DetectParams, ErrorKind, Level, Method, Pins, ReachParams, SelectParams,
-    SignInParams, SignInToParams, TargetsParams,
+    Choice, ChoicesParams, ConfigureResult, DetectParams, ErrorKind, Level, Method, Pins,
+    ReachParams, SelectParams, SignInParams, SignInToParams, TargetsParams,
 };
 
-use crate::plugin::no_reach;
+use crate::plugin::{no_list, no_reach};
 use crate::wire::RpcMethod;
 use crate::{PluginError, listed, shown_name};
 
 /// The most unknown sign-in fields an error names.
 const MAX_SHOWN_FIELDS: usize = 8;
 
-/// The levels and sign-in methods a `configure` answered with.
+/// The most choices a list may hold: the schema's `maxItems`.
+const MAX_CHOICES: usize = 1000;
+
+/// # Errors
+///
+/// Kind `internal`, naming `what`, if `choices` holds more than
+/// [`MAX_CHOICES`].
+pub(crate) fn few_enough(choices: &[Choice], what: &str) -> Result<(), PluginError> {
+    if choices.len() <= MAX_CHOICES {
+        Ok(())
+    } else {
+        Err(PluginError::new(
+            ErrorKind::Internal,
+            format!(
+                "{what} holds {} choices, over the {MAX_CHOICES} a list may hold",
+                choices.len()
+            ),
+        ))
+    }
+}
+
+/// The levels, sign-in methods and choice lists a `configure` answered with.
 pub(crate) struct Declared {
     levels: Vec<Level>,
     methods: Vec<Method>,
+    lists: Vec<MaxChars<64>>,
 }
 
 impl Declared {
-    pub(crate) fn new(result: &ConfigureResult) -> Self {
-        Self {
+    /// # Errors
+    ///
+    /// `internal` if `result` names a choice list twice, names a level or ""
+    /// as a list, or gives a field more choices than a list may hold.
+    pub(crate) fn new(result: &ConfigureResult) -> Result<Self, PluginError> {
+        let declared = Self {
             levels: result.levels.clone(),
             methods: result.methods.clone(),
+            lists: result.choice_lists.clone(),
+        };
+        let refused = |problem: String| {
+            PluginError::new(
+                ErrorKind::Internal,
+                format!("{}: choiceLists {problem}", RpcMethod::Configure),
+            )
+        };
+        let mut seen = HashSet::new();
+        for list in declared.lists.iter().map(MaxChars::as_str) {
+            if list.is_empty() {
+                return Err(refused("names a list \"\"".to_owned()));
+            }
+            if !seen.insert(list) {
+                return Err(refused(format!("names {} twice", shown_name(list))));
+            }
+            if declared.find(list).is_some() {
+                return Err(refused(format!("names level {}", shown_name(list))));
+            }
         }
+        for method in &declared.methods {
+            for field in &method.fields {
+                let what = format!(
+                    "{}: field {} of method {}",
+                    RpcMethod::Configure,
+                    shown_name(&field.name),
+                    shown_name(&method.name)
+                );
+                few_enough(&field.choices, &what)?;
+            }
+        }
+        Ok(declared)
     }
 
     fn find(&self, name: &str) -> Option<&Level> {
@@ -167,5 +227,15 @@ impl Named for ReachParams {
 impl Named for SignInToParams {
     fn check(&self, method: RpcMethod, declared: &Declared) -> Result<(), PluginError> {
         declared.reach(method, &self.level)
+    }
+}
+
+impl Named for ChoicesParams {
+    fn check(&self, method: RpcMethod, declared: &Declared) -> Result<(), PluginError> {
+        if declared.lists.contains(&self.list) {
+            Ok(())
+        } else {
+            Err(no_list(method, self.list.as_str()))
+        }
     }
 }

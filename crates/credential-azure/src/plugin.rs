@@ -1116,7 +1116,10 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
             }
         };
         drop(held);
-        Ok(TargetsResult { targets })
+        Ok(TargetsResult {
+            more: None,
+            targets,
+        })
     }
 
     async fn select(&self, params: SelectParams) -> Result<SelectResult, PluginError> {

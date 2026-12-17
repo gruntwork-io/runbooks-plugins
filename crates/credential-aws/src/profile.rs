@@ -9,7 +9,7 @@ use std::num::ParseIntError;
 use std::path::Path;
 use std::time::Duration;
 
-use runbooks_plugin_protocol::credential::FieldChoicesItem;
+use runbooks_plugin_protocol::credential::Choice;
 use runbooks_plugin_transport::{listed, quoted, shown_path};
 use time::OffsetDateTime;
 
@@ -145,12 +145,12 @@ const MAX_CHOICES: usize = 1000;
 /// The `profile` field's choices: the profiles the block's Local Profile tab
 /// lists, by name. With more than [`MAX_CHOICES`] it lists none, so the
 /// field takes any name instead of hiding some.
-pub(crate) fn choices(profiles: &Profiles) -> Vec<FieldChoicesItem> {
-    let listed: Vec<FieldChoicesItem> = profiles
+pub(crate) fn choices(profiles: &Profiles) -> Vec<Choice> {
+    let listed: Vec<Choice> = profiles
         .names()
         .filter(|name| profiles.get(name).is_some_and(usable))
         .take(MAX_CHOICES + 1)
-        .map(|name| FieldChoicesItem {
+        .map(|name| Choice {
             detail: None,
             label: name.to_owned(),
             unavailable: None,

@@ -2,10 +2,10 @@ use std::future::{self, Future};
 
 use runbooks_plugin_protocol::base::Id;
 use runbooks_plugin_protocol::credential::{
-    ConfigureParams, ConfigureResult, DetectParams, DetectResult, EnvResult, ErrorKind,
-    ReachParams, ReachResult, SelectParams, SelectResult, SignInParams, SignInPrompt,
-    SignInPromptKind, SignInResult, SignInToParams, SignInToResult, SignOutResult, TargetsParams,
-    TargetsResult,
+    ChoicesParams, ChoicesResult, ConfigureParams, ConfigureResult, DetectParams, DetectResult,
+    EnvResult, ErrorKind, ReachParams, ReachResult, SelectParams, SelectResult, SignInParams,
+    SignInPrompt, SignInPromptKind, SignInResult, SignInToParams, SignInToResult, SignOutResult,
+    TargetsParams, TargetsResult,
 };
 use tokio::sync::mpsc;
 
@@ -75,6 +75,15 @@ pub trait CredentialPlugin: Send + Sync + 'static {
         future::ready(Err(no_reach(RpcMethod::SignInTo, &params.level)))
     }
 
+    /// The choices in a list `configure` named in `choiceLists`. A plugin
+    /// that names none refuses with `invalidParams`.
+    fn choices(
+        &self,
+        params: ChoicesParams,
+    ) -> impl Future<Output = Result<ChoicesResult, PluginError>> + Send {
+        future::ready(Err(no_list(RpcMethod::Choices, params.list.as_str())))
+    }
+
     /// The only method that returns secret values.
     fn env(&self) -> impl Future<Output = Result<EnvResult, PluginError>> + Send;
 
@@ -86,6 +95,13 @@ pub(crate) fn no_reach(method: RpcMethod, level: &str) -> PluginError {
     PluginError::new(
         ErrorKind::InvalidParams,
         format!("{method}: level {} does not offer reach", shown_name(level)),
+    )
+}
+
+pub(crate) fn no_list(method: RpcMethod, list: &str) -> PluginError {
+    PluginError::new(
+        ErrorKind::InvalidParams,
+        format!("{method}: this plugin has no list {}", shown_name(list)),
     )
 }
 

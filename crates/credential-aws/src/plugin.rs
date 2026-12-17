@@ -842,7 +842,10 @@ impl<A: Aws, C: Clock> CredentialPlugin for AwsPlugin<A, C> {
                 })
                 .collect()
         };
-        Ok(TargetsResult { targets })
+        Ok(TargetsResult {
+            more: None,
+            targets,
+        })
     }
 
     /// An account alone is kept for choosing its role; an account with a

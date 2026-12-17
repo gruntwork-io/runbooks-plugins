@@ -17,7 +17,7 @@ use tokio::sync::{Mutex, mpsc};
 use tokio::task::{self, JoinError, JoinSet};
 use tokio::time;
 
-use crate::declared::{Declared, Named};
+use crate::declared::{Declared, Named, few_enough};
 use crate::line::{Line, LineReader};
 use crate::wire::{self, Rejection, Request, RpcMethod};
 use crate::{CredentialPlugin, PluginError, Prompts, ServeError, configure};
@@ -284,6 +284,11 @@ async fn call<P: CredentialPlugin>(
                     .sign_in_to(named(method, params, first)?, prompts)
                     .await?,
             ),
+            RpcMethod::Choices => {
+                let answer = plugin.choices(named(method, params, first)?).await?;
+                few_enough(&answer.choices, "the choices result")?;
+                result(method, answer)
+            }
             RpcMethod::Env => result(method, plugin.env().await?),
             RpcMethod::SignOut => result(method, plugin.sign_out().await?),
         }
@@ -324,7 +329,7 @@ async fn answer_configure<P: CredentialPlugin>(
         Box::pin(plugin.configure(params)),
     )
     .await?;
-    let declared = Declared::new(&answer);
+    let declared = Declared::new(&answer)?;
     let result = result(method, answer)?;
     configured.first.get_or_init(|| First {
         params: asked,

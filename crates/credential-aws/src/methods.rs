@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use runbooks_plugin_protocol::PROTOCOL_VERSION;
 use runbooks_plugin_protocol::credential::{
-    ConfigureResult, ConfigureResultCloud, Field, FieldChoicesItem, Level, LevelChosen, Method,
+    Choice, ConfigureResult, ConfigureResultCloud, Field, Level, LevelChosen, Method,
 };
 
 use crate::detect::{
@@ -146,7 +146,7 @@ impl SignInMethod {
 }
 
 /// The answer to `configure`. `profiles` are the [`PROFILE`] field's choices.
-pub(crate) fn describe(profiles: &[FieldChoicesItem]) -> ConfigureResult {
+pub(crate) fn describe(profiles: &[Choice]) -> ConfigureResult {
     let level = |name: &str, label: &str| Level {
         chosen: LevelChosen::AfterSignIn,
         label: label.to_owned(),
@@ -156,6 +156,7 @@ pub(crate) fn describe(profiles: &[FieldChoicesItem]) -> ConfigureResult {
         typed: None,
     };
     ConfigureResult {
+        choice_lists: Vec::new(),
         cloud: Some(ConfigureResultCloud::Aws),
         driver_version: env!("CARGO_PKG_VERSION").to_owned(),
         levels: vec![level(ACCOUNT, "AWS account"), level(ROLE, "Role")],
