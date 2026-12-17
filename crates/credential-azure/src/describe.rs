@@ -1,16 +1,20 @@
 //! What the plugin offers, as `configure` answers it.
 
-use runbooks_plugin_protocol::PROTOCOL_VERSION;
 use runbooks_plugin_protocol::credential::{
-    ConfigureResult, ConfigureResultCloud, Field, Level, LevelChosen, Method, MethodUnavailable,
-    RequirementKind,
+    ConfigureResult, ConfigureResultCloud, ErrorKind, Field, Level, LevelChosen, Method,
+    MethodUnavailable, RequirementKind,
 };
+use runbooks_plugin_protocol::{MaxChars, PROTOCOL_VERSION};
+use runbooks_plugin_transport::PluginError;
 
 use crate::az::Az;
 use crate::session::SignInMethod;
 
 pub(crate) const TENANT_LEVEL: &str = "tenant";
 pub(crate) const SUBSCRIPTION_LEVEL: &str = "subscription";
+
+/// The choice list of the chosen subscription's regions.
+pub(crate) const LOCATION_LIST: &str = "location";
 
 /// The one detection source the plugin names itself: the person's own `az` login.
 pub(crate) const CLI_SOURCE: &str = "cli";
@@ -121,13 +125,23 @@ fn level(name: &str, label: &str) -> Level {
 }
 
 /// Every method signs in through `az`, so without it none is available.
-pub(crate) fn configure_result(az: &impl Az) -> ConfigureResult {
+///
+/// # Errors
+///
+/// `internal` if [`LOCATION_LIST`] is too long a list name.
+pub(crate) fn configure_result(az: &impl Az) -> Result<ConfigureResult, PluginError> {
     let unavailable = az.installed().err().map(|missing| MethodUnavailable {
         kind: missing.kind(),
         message: missing.message().to_owned(),
     });
-    ConfigureResult {
-        choice_lists: Vec::new(),
+    let location = MaxChars::try_from(LOCATION_LIST.to_owned()).map_err(|too_long| {
+        PluginError::new(
+            ErrorKind::Internal,
+            format!("list {LOCATION_LIST}: {too_long}"),
+        )
+    })?;
+    Ok(ConfigureResult {
+        choice_lists: vec![location],
         cloud: Some(ConfigureResultCloud::Azure),
         driver_version: env!("CARGO_PKG_VERSION").to_owned(),
         levels: vec![
@@ -149,5 +163,5 @@ pub(crate) fn configure_result(az: &impl Az) -> ConfigureResult {
         protocol_version: PROTOCOL_VERSION.to_owned(),
         requirements: vec![RequirementKind::Roles],
         sources: vec![CLI_SOURCE.to_owned()],
-    }
+    })
 }

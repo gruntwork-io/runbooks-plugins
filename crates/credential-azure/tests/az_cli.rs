@@ -126,6 +126,7 @@ async fn without_az_every_call_is_tool_missing() -> TestResult {
             az.tenants(&dir, None).await.err(),
             az.set_subscription(&dir, &subscription).await.err(),
             az.role_names(&dir, "/", &object_id, None).await.err(),
+            az.locations(&dir, &subscription).await.err(),
         ];
         for error in kinds {
             let error = error.ok_or("a call without az succeeded")?;
@@ -390,6 +391,232 @@ async fn az_reads_the_tenant_lists_next_page_at_its_link() -> TestResult {
             rest("/tenants?api-version=2022-12-01")
         ]
     );
+    Ok(())
+}
+
+/// "Subscriptions - List Locations" with extended locations, as
+/// <https://learn.microsoft.com/en-us/rest/api/resources/subscriptions/list-locations?view=rest-resources-2022-12-01>
+/// answers it, then in its schema a logical region, a location of a type
+/// and region type it does not document, and physical regions missing
+/// metadata, with no fit name or display name, and with no fit regional
+/// display name.
+fn documented_locations() -> Value {
+    json!({"value": [
+        {
+            "name": "eastus",
+            "type": "Region",
+            "availabilityZoneMappings": [{"logicalZone": "1", "physicalZone": "eastus-az1"}, {"logicalZone": "2", "physicalZone": "eastus-az3"}, {"logicalZone": "3", "physicalZone": "eastus-az2"}],
+            "displayName": "East US",
+            "id": "/subscriptions/a1ffc958-d2c7-493e-9f1e-125a0477f536/locations/eastus",
+            "metadata": {
+                "geography": "United States",
+                "geographyGroup": "US",
+                "latitude": "37.3719",
+                "longitude": "-79.8164",
+                "pairedRegion": [{"name": "westus", "id": "/subscriptions/a1ffc958-d2c7-493e-9f1e-125a0477f536/locations/westus"}],
+                "physicalLocation": "Virginia",
+                "regionCategory": "Recommended",
+                "regionType": "Physical"
+            },
+            "regionalDisplayName": "(US) East US"
+        },
+        {
+            "name": "eastus2",
+            "type": "Region",
+            "availabilityZoneMappings": [{"logicalZone": "1", "physicalZone": "eastus2-az1"}, {"logicalZone": "2", "physicalZone": "eastus2-az3"}, {"logicalZone": "3", "physicalZone": "eastus2-az2"}],
+            "displayName": "East US 2",
+            "id": "/subscriptions/a1ffc958-d2c7-493e-9f1e-125a0477f536/locations/eastus2",
+            "metadata": {
+                "geography": "United States",
+                "geographyGroup": "US",
+                "latitude": "36.6681",
+                "longitude": "-78.3889",
+                "pairedRegion": [{"name": "centralus", "id": "/subscriptions/a1ffc958-d2c7-493e-9f1e-125a0477f536/locations/centralus"}],
+                "physicalLocation": "Virginia",
+                "regionCategory": "Recommended",
+                "regionType": "Physical"
+            },
+            "regionalDisplayName": "(US) East US 2"
+        },
+        {
+            "name": "ezecustomerlabboston1",
+            "type": "EdgeZone",
+            "displayName": "EZE Customer Lab Boston 1",
+            "id": "/subscriptions/a1ffc958-d2c7-493e-9f1e-125a0477f536/locations/eastus/edgeZones/ezecustomerlabboston1",
+            "metadata": {
+                "geography": "United States",
+                "geographyGroup": "US",
+                "latitude": "42.301218",
+                "longitude": "-71.219038",
+                "regionCategory": "Extended",
+                "regionType": "Physical"
+            },
+            "regionalDisplayName": "(US) EZE Customer Lab Boston 1"
+        },
+        {
+            "name": "ezecustomerlabhouston1",
+            "type": "EdgeZone",
+            "displayName": "EZE Customer Lab Houston 1",
+            "id": "/subscriptions/a1ffc958-d2c7-493e-9f1e-125a0477f536/locations/southcentralus/edgeZones/ezecustomerlabhouston1",
+            "metadata": {
+                "geography": "United States",
+                "geographyGroup": "US",
+                "latitude": "29.9411",
+                "longitude": "-95.41452",
+                "regionCategory": "Extended",
+                "regionType": "Physical"
+            },
+            "regionalDisplayName": "(US) EZE Customer Lab Houston 1"
+        },
+        {
+            "name": "asia",
+            "type": "Region",
+            "displayName": "Asia",
+            "metadata": {"regionCategory": "Other", "regionType": "Logical"},
+            "regionalDisplayName": "Asia"
+        },
+        {"name": "orbit1", "type": "Orbit", "displayName": "Orbit 1", "metadata": {"regionType": "Orbital"}},
+        {"name": "nometadata", "type": "Region", "displayName": "No Metadata"},
+        {"name": "north\u{1b}europe", "type": "Region", "displayName": "Escape", "metadata": {"regionType": "Physical"}},
+        {"name": "EastUS", "type": "Region", "displayName": "Upper Case", "metadata": {"regionType": "Physical"}},
+        {"name": "bell", "type": "Region", "displayName": "\u{7}", "metadata": {"regionType": "Physical"}},
+        {
+            "name": "westeurope",
+            "type": "Region",
+            "displayName": "West Europe",
+            "metadata": {"regionType": "Physical"},
+            "regionalDisplayName": "\u{1b}\n"
+        }
+    ]})
+}
+
+/// az reads the subscription's location list, named in its URL, and keeps
+/// each physical region with a fit name and display name.
+#[tokio::test]
+async fn az_lists_a_subscriptions_physical_regions() -> TestResult {
+    let scripted = ScriptedAz::new()?;
+    scripted.respond("rest.out", &documented_locations().to_string())?;
+    let config = tempfile::tempdir()?;
+    let az = AzCli::new(
+        Some(scripted.program()),
+        scripted.env(),
+        scripted_az::killer(),
+        IdTokens::new(None, None),
+        None,
+    );
+    let (_, subscription, _) = ids()?;
+    let locations = bounded(Box::pin(
+        az.locations(&az_dir(config.path(), None), &subscription),
+    ))
+    .await??;
+    let shown = |text: &str| Some(text.to_owned());
+    let listed: Vec<_> = locations
+        .iter()
+        .map(|location| {
+            (
+                location.name.to_string(),
+                location.display_name.to_string(),
+                location
+                    .regional_display_name
+                    .as_ref()
+                    .map(ToString::to_string),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            (
+                "eastus".to_owned(),
+                "East US".to_owned(),
+                shown("(US) East US")
+            ),
+            (
+                "eastus2".to_owned(),
+                "East US 2".to_owned(),
+                shown("(US) East US 2")
+            ),
+            ("westeurope".to_owned(), "West Europe".to_owned(), None),
+        ]
+    );
+    let args: Vec<String> = scripted
+        .calls()?
+        .into_iter()
+        .map(|call| call.args)
+        .collect();
+    assert_eq!(
+        args,
+        [format!(
+            "rest --method get --url /subscriptions/{PROD}/locations?api-version=2022-12-01 -o json --only-show-errors"
+        )]
+    );
+    Ok(())
+}
+
+/// A location list Azure forbids, as az 2.93.0 prints the 403, is
+/// accessDenied. One without `value` is not the JSON az documents.
+#[tokio::test]
+async fn a_location_list_az_does_not_give_is_an_error_of_its_kind() -> TestResult {
+    let forbidden = format!(
+        "ERROR: Forbidden({{\"error\":{{\"code\":\"AuthorizationFailed\",\"message\":\"The client '{OBJECT_ID}' with object id '{OBJECT_ID}' does not have authorization to perform action 'Microsoft.Resources/subscriptions/locations/read' over scope '/subscriptions/{PROD}' or the scope is invalid. If access was recently granted, please refresh your credentials.\"}}}})\n"
+    );
+    for (responses, kind) in [
+        (vec![("rest.out", "{}")], ErrorKind::Internal),
+        (
+            vec![("rest.err", forbidden.as_str()), ("rest.fail", "")],
+            ErrorKind::AccessDenied,
+        ),
+    ] {
+        let scripted = ScriptedAz::new()?;
+        for (file, contents) in responses {
+            scripted.respond(file, contents)?;
+        }
+        let config = tempfile::tempdir()?;
+        let az = AzCli::new(
+            Some(scripted.program()),
+            scripted.env(),
+            scripted_az::killer(),
+            IdTokens::new(None, None),
+            None,
+        );
+        let (_, subscription, _) = ids()?;
+        let error = bounded(Box::pin(
+            az.locations(&az_dir(config.path(), None), &subscription),
+        ))
+        .await?
+        .err()
+        .ok_or("listed")?;
+        assert_eq!(error.kind(), kind, "{error}");
+    }
+    Ok(())
+}
+
+/// JSON is UTF-8: a location list that is not is internal, and its bytes
+/// are never quoted.
+#[tokio::test]
+async fn a_location_list_that_is_not_utf8_is_internal() -> TestResult {
+    let scripted = ScriptedAz::new()?;
+    fs::write(
+        scripted.program().with_file_name("rest.out"),
+        b"{\"value\": [{\"name\": \"eastus\", \"type\": \"Region\", \"displayName\": \"East\xff US\", \"metadata\": {\"regionType\": \"Physical\"}}]}",
+    )?;
+    let config = tempfile::tempdir()?;
+    let az = AzCli::new(
+        Some(scripted.program()),
+        scripted.env(),
+        scripted_az::killer(),
+        IdTokens::new(None, None),
+        None,
+    );
+    let (_, subscription, _) = ids()?;
+    let error = bounded(Box::pin(
+        az.locations(&az_dir(config.path(), None), &subscription),
+    ))
+    .await?
+    .err()
+    .ok_or("listed")?;
+    assert_eq!(error.kind(), ErrorKind::Internal);
+    assert!(!error.message().contains("East"), "{error}");
     Ok(())
 }
 

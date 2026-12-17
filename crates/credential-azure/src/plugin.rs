@@ -25,10 +25,10 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use runbooks_plugin_protocol::credential::{
-    ConfigureParams, ConfigureResult, DetectParams, DetectResult, EnvResult, ErrorKind,
-    ReachParams, ReachResult, ReachStatus, ReachTarget, SelectParams, SelectResult, SignInParams,
-    SignInResult, SignInToParams, SignInToResult, SignOutResult, Source, TargetsParams,
-    TargetsResult,
+    self, ChoicesParams, ChoicesResult, ConfigureParams, ConfigureResult, DetectParams,
+    DetectResult, EnvResult, ErrorKind, ReachParams, ReachResult, ReachStatus, ReachTarget,
+    SelectParams, SelectResult, SignInParams, SignInResult, SignInToParams, SignInToResult,
+    SignOutResult, Source, TargetsParams, TargetsResult,
 };
 use runbooks_plugin_transport::{CredentialPlugin, PluginError, Prompts, quoted};
 use serde_json::Map;
@@ -37,11 +37,13 @@ use time::format_description::well_known::Rfc3339;
 use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinSet;
 
-use crate::az::{Az, AzDir, Interactive, Listing, Refusal, Tenant, TenantList, Token, TokenError};
+use crate::az::{
+    Az, AzDir, Interactive, Listing, Location, Refusal, Tenant, TenantList, Token, TokenError,
+};
 use crate::choose::{self, Choice, Pins, Resolution, TenantPin};
 use crate::claims::{Principal, PrincipalKind};
 use crate::cloud::Cloud;
-use crate::describe::{self, CLI_SOURCE, SUBSCRIPTION_LEVEL, TENANT_LEVEL};
+use crate::describe::{self, CLI_SOURCE, LOCATION_LIST, SUBSCRIPTION_LEVEL, TENANT_LEVEL};
 use crate::host::Host;
 use crate::ids::{SubscriptionId, TenantId, TenantRef};
 use crate::log;
@@ -674,6 +676,60 @@ async fn renew<A: Az>(
     Ok(az.token(dir, None).await?.expires_at)
 }
 
+/// `session`'s access token expiry, once its federated sign-in is renewed
+/// if [`Session::renewal`] says so at `now`.
+async fn renewed<A: Az>(
+    az: &A,
+    session: &Session,
+    now: OffsetDateTime,
+) -> Result<Option<OffsetDateTime>, PluginError> {
+    match session.renewal(now) {
+        Some(principal) => renew(az, &session.dir, principal)
+            .await
+            .map_err(|error| error.context("renewing the federated sign-in")),
+        None => Ok(session.token_expires_at),
+    }
+}
+
+/// When `session`'s sign-in expires.
+///
+/// # Errors
+///
+/// `expired` once it has at `now`.
+fn unexpired(
+    session: &Session,
+    now: OffsetDateTime,
+) -> Result<Option<OffsetDateTime>, PluginError> {
+    let expires_at = session.expires_at();
+    if let Some(expired) = expires_at.filter(|at| *at <= now) {
+        let at = expired
+            .format(&Rfc3339)
+            .unwrap_or_else(|_| expired.to_string());
+        return Err(PluginError::new(
+            ErrorKind::Expired,
+            format!(
+                "The federated sign-in expired at {at}. Sign in again with a new federated token."
+            ),
+        ));
+    }
+    Ok(expires_at)
+}
+
+/// `locations` as choices, by label.
+fn location_choices(locations: Vec<Location>) -> Vec<credential::Choice> {
+    let mut choices: Vec<credential::Choice> = locations
+        .into_iter()
+        .map(|location| credential::Choice {
+            detail: location.regional_display_name.map(|name| name.to_string()),
+            label: location.display_name.to_string(),
+            unavailable: None,
+            value: location.name.to_string(),
+        })
+        .collect();
+    choices.sort_by(|a, b| a.label.cmp(&b.label));
+    choices
+}
+
 /// Most token requests one `reach` runs at once.
 pub const REACH_AT_ONCE: usize = 4;
 
@@ -959,6 +1015,13 @@ fn not_signed_in() -> PluginError {
     )
 }
 
+fn still_choosing() -> PluginError {
+    PluginError::new(
+        ErrorKind::NotSignedIn,
+        "Choose a tenant and subscription first.",
+    )
+}
+
 impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
     async fn configure(&self, params: ConfigureParams) -> Result<ConfigureResult, PluginError> {
         let cloud = Cloud::of_settings(&params.settings)?;
@@ -976,7 +1039,7 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
                 cloud,
             })
         };
-        Ok(describe::configure_result(&configured.az))
+        describe::configure_result(&configured.az)
     }
 
     async fn detect(&self, params: DetectParams) -> Result<DetectResult, PluginError> {
@@ -1146,34 +1209,48 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
         let session = held.as_mut().ok_or_else(not_signed_in)?;
         put_back_default(&self.configured()?.az, session).await?;
         let Stage::Ready(chosen) = &session.stage else {
-            return Err(PluginError::new(
-                ErrorKind::NotSignedIn,
-                "Choose a tenant and subscription first.",
-            ));
+            return Err(still_choosing());
         };
         let now = (self.now)();
-        if let Some(principal) = session.renewal(now) {
-            session.token_expires_at = renew(&self.configured()?.az, &session.dir, principal)
-                .await
-                .map_err(|error| error.context("renewing the federated sign-in"))?;
-        }
-        let expires_at = session.expires_at();
-        if let Some(expired) = expires_at.filter(|at| *at <= now) {
-            let at = expired
-                .format(&Rfc3339)
-                .unwrap_or_else(|_| expired.to_string());
-            return Err(PluginError::new(
-                ErrorKind::Expired,
-                format!(
-                    "The federated sign-in expired at {at}. Sign in again with a new federated token."
-                ),
-            ));
-        }
+        session.token_expires_at = renewed(&self.configured()?.az, session, now).await?;
+        let expires_at = unexpired(session, now)?;
         let values = session.env(chosen);
         drop(held);
         Ok(EnvResult {
             expires_at: expires_at.map(Into::into),
             values,
+        })
+    }
+
+    /// `location`, the one list `configure` names.
+    async fn choices(&self, params: ChoicesParams) -> Result<ChoicesResult, PluginError> {
+        let az = &self.configured()?.az;
+        if params.parent.is_some() {
+            return Err(PluginError::new(
+                ErrorKind::InvalidParams,
+                format!("choices: list {LOCATION_LIST} takes no parent"),
+            ));
+        }
+        let mut held = self.session.lock().await;
+        let session = held.as_mut().ok_or_else(not_signed_in)?;
+        let Stage::Ready(chosen) = &session.stage else {
+            return Err(still_choosing());
+        };
+        let Some(subscription) = &chosen.subscription else {
+            return Err(PluginError::new(
+                ErrorKind::InvalidParams,
+                format!(
+                    "choices: list {LOCATION_LIST} needs a subscription, and this sign-in has none"
+                ),
+            ));
+        };
+        let now = (self.now)();
+        session.token_expires_at = renewed(az, session, now).await?;
+        unexpired(session, now)?;
+        let locations = az.locations(&session.dir, &subscription.id).await?;
+        drop(held);
+        Ok(ChoicesResult {
+            choices: location_choices(locations),
         })
     }
 
