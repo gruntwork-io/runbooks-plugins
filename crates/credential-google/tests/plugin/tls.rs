@@ -257,7 +257,8 @@ fn tunnel(
 }
 
 /// What Google answers `request`: STS's token exchange, IAM Credentials'
-/// `generateAccessToken` for the federated token, or tokeninfo. Or, for the
+/// `generateAccessToken` for the federated token, Resource Manager's
+/// `searchProjects`, its first project's ID `..`, or tokeninfo. Or, for the
 /// token request URL, GitHub's answer to its request token, and for
 /// `GET /bytes/N`, N bytes.
 fn answer(request: &Head) -> (&'static str, String) {
@@ -311,6 +312,25 @@ fn answer(request: &Head) -> (&'static str, String) {
         let token =
             json!({"accessToken": IMPERSONATED_TOKEN, "expireTime": "2027-01-15T09:00:00Z"});
         return ("200 OK", token.to_string());
+    }
+    if request.line.starts_with("GET /v3/projects:search?") {
+        let project = |number: u64, id: &str, name: &str| {
+            json!({
+                "name": format!("projects/{number}"),
+                "parent": "organizations/123456789012",
+                "projectId": id,
+                "state": "ACTIVE",
+                "displayName": name,
+                "createTime": "2026-01-15T09:00:00.000Z",
+                "updateTime": "2026-01-15T09:00:00.000Z",
+                "etag": "W/\"9c3e7f12a4d8\"",
+            })
+        };
+        let page = json!({"projects": [
+            project(415_104_041_261, "..", "Dot segment"),
+            project(415_104_041_262, "sandbox-1234", "Sandbox"),
+        ]});
+        return ("200 OK", page.to_string());
     }
     let mut info = json!({
         "email": USER_EMAIL,
@@ -509,6 +529,27 @@ async fn with_its_ca_in_ca_bundle_file_the_plugin_reaches_google_through_it() ->
             "CONNECT oauth2.googleapis.com:443 HTTP/1.1",
             "POST /tokeninfo HTTP/1.1"
         ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_project_google_lists_with_an_id_a_url_path_drops_is_left_out() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    make_certificates(dir.path())?;
+    let (proxy, _seen) = inspecting_proxy(dir.path())?;
+    let bundle = dir.path().join("ca.pem");
+    let bundle = bundle.to_str().ok_or("a temp dir is UTF-8")?;
+    let mut app = start(dir.path(), &[("proxy", &proxy), ("caBundleFile", bundle)]).await?;
+    app.ok("detect", "detectResult", detect(&json!([{"kind": "env"}])))
+        .await?;
+
+    let listed = app
+        .ok("targets", "targetsResult", json!({"level": "project"}))
+        .await?;
+    assert_eq!(
+        listed,
+        json!({"targets": [{"id": "sandbox-1234", "name": "Sandbox"}]})
     );
     Ok(())
 }

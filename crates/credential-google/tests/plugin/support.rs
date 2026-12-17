@@ -15,8 +15,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jsonschema::{Draft, Registry, Validator};
 use reqwest::Url;
 use runbooks_credential_google::{
-    ApiError, FetchError, GoogleApi, GooglePlugin, Host, OAuthError, Project, ProjectPage, Secret,
-    StsHost, SubjectRequest, Token, TokenExchange, TokenInfo, TokenRequest,
+    ApiError, FetchError, GoogleApi, GooglePlugin, Host, OAuthError, Project, ProjectId,
+    ProjectPage, Secret, StsHost, SubjectRequest, Token, TokenExchange, TokenInfo, TokenRequest,
 };
 use runbooks_plugin_protocol::PROTOCOL_VERSION;
 use runbooks_plugin_transport::{OwnerOnly, ServeError, serve};
@@ -99,6 +99,8 @@ struct GoogleState {
     denied: Vec<(String, String)>,
     /// Each name `projects.get` answers 400 `INVALID_ARGUMENT` for.
     invalid: Vec<String>,
+    /// Each name `projects.get` was asked for.
+    project_gets: Vec<String>,
     token_requests: Vec<TokenRequest>,
     /// What a subject token URL answers: its body, or an HTTP status.
     urls: HashMap<String, Result<String, u16>>,
@@ -142,11 +144,15 @@ impl Google {
         self
     }
 
-    /// An empty `name` is none.
+    /// An empty `name` is none. An `id` that isn't a [`ProjectId`] is
+    /// dropped, as the client drops it.
     pub(crate) fn project(&self, id: &str, name: &str, state: Option<&str>) -> &Self {
+        let Some(id) = ProjectId::new(id.to_owned()) else {
+            return self;
+        };
         self.with(|google| {
             google.projects.push(Project {
-                id: id.to_owned(),
+                id,
                 display_name: Some(name.to_owned()).filter(|name| !name.is_empty()),
                 state: state.map(str::to_owned),
             });
@@ -198,6 +204,10 @@ impl Google {
 
     pub(crate) fn page_sizes(&self) -> Vec<u32> {
         self.with(|state| state.page_sizes.clone())
+    }
+
+    pub(crate) fn project_gets(&self) -> Vec<String> {
+        self.with(|state| state.project_gets.clone())
     }
 
     fn answer_token(&self, request: TokenRequest) -> Result<Token, ApiError> {
@@ -285,15 +295,24 @@ impl Google {
         })
     }
 
-    fn find_project(&self, access_token: &Secret, project_id: &str) -> Result<Project, ApiError> {
+    fn find_project(
+        &self,
+        access_token: &Secret,
+        project_id: &ProjectId,
+    ) -> Result<Project, ApiError> {
         self.grant_for(access_token)
             .ok_or(ApiError::Refused(OAuthError::InvalidToken))?;
+        let project_id = project_id.as_str();
         self.with(|state| {
             let id = state
                 .numbers
                 .get(project_id)
                 .map_or(project_id, String::as_str);
-            if let Some(project) = state.projects.iter().find(|project| project.id == id) {
+            if let Some(project) = state
+                .projects
+                .iter()
+                .find(|project| project.id.as_str() == id)
+            {
                 return Ok(project.clone());
             }
             let denied = state
@@ -472,8 +491,9 @@ impl GoogleApi for Google {
     fn get_project(
         &self,
         access_token: &Secret,
-        project_id: &str,
+        project_id: &ProjectId,
     ) -> impl Future<Output = Result<Project, ApiError>> + Send {
+        self.with(|state| state.project_gets.push(project_id.as_str().to_owned()));
         future::ready(self.find_project(access_token, project_id))
     }
 }
@@ -721,6 +741,25 @@ pub(crate) fn configure_params(state_dir: &Path, settings: &Value) -> TestResult
         "callTimeoutsMillis": runbooks_limits(),
         "settings": settings,
     }))
+}
+
+/// Whether `response` holds project `id` at `pointer` when `accepted` holds
+/// it, and otherwise refuses it as invalidParams in a message that names
+/// `source` and shows no `SENTINEL`.
+pub(crate) fn takes_project(
+    response: &Value,
+    pointer: &str,
+    id: &str,
+    accepted: &[&str],
+    source: &str,
+) -> bool {
+    if accepted.contains(&id) {
+        return at(response, pointer) == id;
+    }
+    at(response, "/error/data/kind") == "invalidParams"
+        && at(response, "/error/message")
+            .as_str()
+            .is_some_and(|message| message.contains(source) && !message.contains("SENTINEL"))
 }
 
 /// The value of `name` in an env result, and whether it is sensitive.

@@ -315,12 +315,15 @@ async fn a_pinned_project_cannot_be_changed_or_reached_without_access() -> TestR
 }
 
 /// A pinned or selected project ID and the principal reach a message quoted
-/// and cut, whatever they hold.
+/// and cut, whatever the principal holds.
 #[tokio::test]
 async fn a_pin_and_the_principal_are_shown_escaped_and_cut() -> TestResult {
     let dir = tempfile::tempdir()?;
     let hostile = |tail: &str| format!("\u{1b}[2J\n\u{202e}{}", tail.repeat(5000));
-    let (pinned, selected) = (hostile("p"), hostile("s"));
+    // A project ID holds at most 256 visible ASCII characters; escaping
+    // `"\` takes these past the cut.
+    let long = |tail: &str| format!("\"\\{}", tail.repeat(254));
+    let (pinned, selected) = (long("p"), long("s"));
     let principal: &'static str = format!("{}@example.com", hostile("e")).leak();
     let google = google();
     google
@@ -344,6 +347,7 @@ async fn a_pin_and_the_principal_are_shown_escaped_and_cut() -> TestResult {
     app.configure(dir.path()).await?;
     let signed_in = |pins: Value| json!({"method": "service_account", "fields": {"key": key}, "pins": pins, "requirements": []});
     let shown = |text: &str| quoted(text, MAX_QUOTED_CHARS);
+    assert!(shown(&pinned).ends_with("…\""), "{}", shown(&pinned));
 
     let mut messages = Vec::new();
     let refused = app
@@ -367,18 +371,18 @@ async fn a_pin_and_the_principal_are_shown_escaped_and_cut() -> TestResult {
     app.ok(
         "signIn",
         "signInResult",
-        signed_in(json!({"project": hostile("k")})),
+        signed_in(json!({"project": long("k")})),
     )
     .await?;
     let other = json!({"targets": {"project": selected}});
     let mismatched = app.error("select", other, "pinMismatch").await?;
     messages.push((
         at(&mismatched, "/message"),
-        vec![shown(&hostile("k")), shown(&selected)],
+        vec![shown(&long("k")), shown(&selected)],
     ));
     let none = json!({"targets": {"project": null}});
     let unchosen = app.error("select", none, "pinMismatch").await?;
-    messages.push((at(&unchosen, "/message"), vec![shown(&hostile("k"))]));
+    messages.push((at(&unchosen, "/message"), vec![shown(&long("k"))]));
 
     let unshown: Vec<String> = messages
         .iter()
@@ -421,8 +425,8 @@ async fn targets_and_select_check_their_level_and_the_sign_in() -> TestResult {
 
 /// Someone with no Google Cloud project still runs the block: env answers
 /// the login without project variables, before a project is chosen and once
-/// none is. None is chosen with null, not an empty ID. A project chosen
-/// after none, or none after a project, wins.
+/// none is. None is chosen with null, not an empty ID, `.` or `..`. A
+/// project chosen after none, or none after a project, wins.
 #[tokio::test]
 async fn a_login_runs_with_no_project() -> TestResult {
     let dir = tempfile::tempdir()?;
@@ -448,8 +452,13 @@ async fn a_login_runs_with_no_project() -> TestResult {
     let env = app.ok("env", "envResult", json!({})).await?;
     assert_eq!(project(&env), [None, None, None]);
 
-    let empty = json!({"targets": {"project": ""}});
-    app.error("select", empty, "invalidParams").await?;
+    for refused in ["", ".", ".."] {
+        let select = json!({"targets": {"project": refused}});
+        app.error("select", select, "invalidParams").await?;
+    }
+    let scoped = json!({"targets": {"project": "example.com:proj"}});
+    let identity = app.ok("select", "selectResult", scoped).await?;
+    assert_eq!(at(&identity, "/targets/project/id"), "example.com:proj");
     let chosen = Some("sandbox-1234".to_owned());
     for (choice, expected) in [
         (None, [None, None, None]),

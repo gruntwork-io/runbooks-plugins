@@ -12,7 +12,7 @@ use runbooks_plugin_protocol::credential::{
 use runbooks_plugin_transport::{DisplayName, MAX_QUOTED_CHARS, PluginError, listed, quoted};
 use time::OffsetDateTime;
 
-use crate::api::{GoogleApi, TokenInfo};
+use crate::api::{GoogleApi, ProjectId, TokenInfo};
 use crate::credential::{
     Credential, CredentialType, Origin, access_token, api_error, denies_project,
 };
@@ -20,6 +20,8 @@ use crate::gcloud::{CONFIGURATION_VAR, ConfigurationName};
 
 /// The one target level: the project commands operate on.
 pub(crate) const PROJECT: &str = "project";
+/// What a [`ProjectId`] must be, for a person.
+pub(crate) const PROJECT_ID: &str = "a Google Cloud project ID, such as my-project-123456";
 
 const CREDENTIAL_FILE_VARS: [&str; 2] = [
     "GOOGLE_APPLICATION_CREDENTIALS",
@@ -64,16 +66,25 @@ pub(crate) fn names() -> Vec<String> {
 /// What a credential must satisfy: the block's pin and required scopes.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Constraints {
-    pub(crate) pinned_project: Option<String>,
+    pub(crate) pinned_project: Option<ProjectId>,
     pub(crate) scopes: Vec<String>,
 }
 
 impl Constraints {
     /// # Errors
     ///
-    /// Kind `invalidParams` for a requirement other than `scopes`.
+    /// Kind `invalidParams` for a requirement other than `scopes`, or a
+    /// pinned project that isn't a [`ProjectId`]. It never shows the pin.
     pub(crate) fn parse(pins: &Pins, requirements: &[Requirement]) -> Result<Self, PluginError> {
         let mut problems = Vec::new();
+        let pinned = pins
+            .get(PROJECT)
+            .map(|project| project.trim())
+            .filter(|project| !project.is_empty());
+        let pinned_project = pinned.and_then(|project| ProjectId::new(project.to_owned()));
+        if pinned.is_some() && pinned_project.is_none() {
+            problems.push(format!("pins.{PROJECT} must be {PROJECT_ID}"));
+        }
         let mut scopes = Vec::new();
         for requirement in requirements {
             match requirement {
@@ -93,10 +104,7 @@ impl Constraints {
             return Err(invalid_params(problems.join("; ")));
         }
         Ok(Self {
-            pinned_project: pins
-                .get(PROJECT)
-                .map(|project| project.trim().to_owned())
-                .filter(|project| !project.is_empty()),
+            pinned_project,
             scopes,
         })
     }
@@ -114,7 +122,7 @@ pub(crate) struct Candidate {
     pub(crate) method: String,
     /// A project named by a field, a variable or a gcloud configuration. The
     /// pin wins over it, and it wins over the credential's own.
-    pub(crate) project: Option<String>,
+    pub(crate) project: Option<ProjectId>,
     pub(crate) region: Option<String>,
     pub(crate) zone: Option<String>,
     pub(crate) configuration: Option<ChosenConfiguration>,
@@ -138,7 +146,7 @@ pub(crate) struct Session {
     pub(crate) principal: String,
     pub(crate) kind: IdentityKind,
     pub(crate) project: ProjectChoice,
-    pub(crate) pinned_project: Option<String>,
+    pub(crate) pinned_project: Option<ProjectId>,
     /// Only a bare access token expires: every document refreshes itself.
     pub(crate) expires_at: Option<OffsetDateTime>,
     pub(crate) region: Option<String>,
@@ -160,7 +168,7 @@ pub(crate) enum ProjectChoice {
 /// The project runs use.
 #[derive(Clone, Debug)]
 pub(crate) struct ChosenProject {
-    pub(crate) id: String,
+    pub(crate) id: ProjectId,
     /// Absent when Google gave none.
     pub(crate) display_name: Option<String>,
     /// Set when Google refused the principal the project.
@@ -168,12 +176,12 @@ pub(crate) struct ChosenProject {
 }
 
 /// A project as a target, named by its ID when it has no display name to show.
-pub(crate) fn target(id: String, display_name: Option<&str>) -> Target {
+pub(crate) fn target(id: &ProjectId, display_name: Option<&str>) -> Target {
     Target {
         name: display_name
             .and_then(DisplayName::new)
-            .map_or_else(|| id.clone(), |name| name.to_string()),
-        id,
+            .map_or_else(|| id.as_str().to_owned(), |name| name.to_string()),
+        id: id.as_str().to_owned(),
     }
 }
 
@@ -304,7 +312,7 @@ impl<A: GoogleApi> Prover<'_, A> {
     async fn project(
         &self,
         token: &crate::Secret,
-        id: String,
+        id: ProjectId,
         constraints: &Constraints,
         principal: &str,
     ) -> Result<ChosenProject, PluginError> {
@@ -321,7 +329,7 @@ impl<A: GoogleApi> Prover<'_, A> {
                     ErrorKind::PinMismatch,
                     format!(
                         "The block uses project {}, which {} can't read. Sign in as an identity with access to it.",
-                        quoted(&id, MAX_QUOTED_CHARS),
+                        quoted(id.as_str(), MAX_QUOTED_CHARS),
                         quoted(principal, MAX_QUOTED_CHARS)
                     ),
                 ))
@@ -331,7 +339,7 @@ impl<A: GoogleApi> Prover<'_, A> {
                     format!(
                         "{} can't read project {}: commands that use it may be refused.",
                         quoted(principal, MAX_QUOTED_CHARS),
-                        quoted(&id, MAX_QUOTED_CHARS)
+                        quoted(id.as_str(), MAX_QUOTED_CHARS)
                     )
                 });
                 Ok(ChosenProject {
@@ -438,7 +446,7 @@ impl Session {
             ProjectChoice::Chosen(project) => {
                 targets.insert(
                     PROJECT.to_owned(),
-                    Some(target(project.id.clone(), project.display_name.as_deref())),
+                    Some(target(&project.id, project.display_name.as_deref())),
                 );
                 project_warning = project.warning.as_ref();
             }
@@ -479,7 +487,7 @@ impl Session {
             (Credential::Document(_), None) => {}
         }
         let project_name = if let ProjectChoice::Chosen(project) = &self.project {
-            set(&PROJECT_VARS, &project.id, Plain, BOTH);
+            set(&PROJECT_VARS, project.id.as_str(), Plain, BOTH);
             project.display_name.as_deref().unwrap_or_default()
         } else {
             ""

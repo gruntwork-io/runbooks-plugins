@@ -343,13 +343,13 @@ async fn a_detail_drops_control_characters_and_keeps_the_rest() -> TestResult {
     let kept = "\"\\é\u{1d11e}\u{202e}\u{2066}\u{200b}\u{feff}\u{2028}";
     std::fs::write(
         std::path::Path::new(&root).join("configurations/config_dev"),
-        format!("[core]\nproject = a\u{1b}[31m\t\r\u{7f}\u{85}{kept}b\n"),
+        format!("[compute]\nregion = a\u{1b}[31m\t\r\u{7f}\u{85}{kept}b\n"),
     )?;
     let mut app = App::start(&[("CLOUDSDK_CONFIG", &root)], &google())?;
     let offered = app.configure(&dir.path().join("state")).await?;
     assert_eq!(
         at(&offered, "/methods/2/fields/0/choices/0/detail"),
-        json!(format!("Project a[31m{kept}b"))
+        json!(format!("a[31m{kept}b"))
     );
     Ok(())
 }

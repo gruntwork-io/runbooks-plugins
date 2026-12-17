@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use runbooks_plugin_transport::{DisplayName, PluginError, shown_path};
 
+use crate::api::ProjectId;
 use crate::credential::{Document, MAX_DOCUMENT_BYTES, parse_document};
 use crate::files::{self, AbsolutePath, ReadError};
 use crate::session::invalid_params;
@@ -119,12 +120,12 @@ impl Root {
     pub(crate) async fn configuration(
         &self,
         name: &ConfigurationName,
-    ) -> Result<Option<Configuration>, ReadError> {
+    ) -> Result<Option<Configuration>, ConfigurationError> {
         let path = self.configurations().join(format!("config_{}", name.0));
         match files::read_text(&path, MAX_CONFIGURATION_BYTES).await {
-            Ok(text) => Ok(Some(Configuration::parse(name.clone(), &text))),
+            Ok(text) => Configuration::parse(name.clone(), &text).map(Some),
             Err(ReadError::NotFound) => Ok(None),
-            Err(error) => Err(error),
+            Err(error) => Err(ConfigurationError::Read(error)),
         }
     }
 
@@ -218,13 +219,22 @@ impl ConfigurationName {
     }
 }
 
+/// Why a configuration file can't be used.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ConfigurationError {
+    #[error(transparent)]
+    Read(ReadError),
+    #[error("has a core/project that isn't a Google Cloud project ID")]
+    Project,
+}
+
 /// The settings of a `config_<name>` file that the block uses.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Configuration {
     pub(crate) name: ConfigurationName,
     /// The account it was set up for.
     pub(crate) account: Option<String>,
-    pub(crate) project: Option<String>,
+    pub(crate) project: Option<ProjectId>,
     pub(crate) region: Option<String>,
     pub(crate) zone: Option<String>,
 }
@@ -234,7 +244,12 @@ impl Configuration {
     /// `compute/zone` from the INI text. A line that isn't a section or a
     /// `key = value` is skipped, so a damaged file reads as one with fewer
     /// settings.
-    fn parse(name: ConfigurationName, text: &str) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigurationError::Project`] for a `core/project` that isn't a
+    /// [`ProjectId`].
+    fn parse(name: ConfigurationName, text: &str) -> Result<Self, ConfigurationError> {
         let mut section = "";
         let mut configuration = Self {
             name,
@@ -260,23 +275,28 @@ impl Configuration {
             let value = Some(value.trim().to_owned()).filter(|value| !value.is_empty());
             match (section, key.trim()) {
                 ("core", "account") => configuration.account = value,
-                ("core", "project") => configuration.project = value,
+                ("core", "project") => {
+                    configuration.project = value
+                        .map(|id| ProjectId::new(id).ok_or(ConfigurationError::Project))
+                        .transpose()?;
+                }
                 ("compute", "region") => configuration.region = value,
                 ("compute", "zone") => configuration.zone = value,
                 _ => {}
             }
         }
-        configuration
+        Ok(configuration)
     }
 
     /// Its project, region and zone, each fit to show, cut to
     /// [`MAX_DETAIL_BYTES`]. `None` when it sets none.
     pub(crate) fn detail(&self) -> Option<String> {
-        let shown = |setting: &Option<String>| setting.as_deref().and_then(DisplayName::new);
+        let shown = |setting: Option<&str>| setting.and_then(DisplayName::new);
         let parts: Vec<String> = [
-            shown(&self.project).map(|project| format!("Project {project}")),
-            shown(&self.region).map(|region| region.to_string()),
-            shown(&self.zone).map(|zone| zone.to_string()),
+            shown(self.project.as_ref().map(ProjectId::as_str))
+                .map(|project| format!("Project {project}")),
+            shown(self.region.as_deref()).map(|region| region.to_string()),
+            shown(self.zone.as_deref()).map(|zone| zone.to_string()),
         ]
         .into_iter()
         .flatten()
@@ -300,6 +320,7 @@ mod tests {
     use std::path::Path;
 
     use super::{Configuration, ConfigurationName, Root};
+    use crate::api::ProjectId;
 
     fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs
@@ -345,16 +366,16 @@ mod tests {
     }
 
     #[test]
-    fn a_configuration_reads_its_account_project_region_and_zone() -> Result<(), String> {
+    fn a_configuration_reads_its_account_project_region_and_zone() -> Result<(), Box<dyn Error>> {
         let text = "[core]\naccount = a@example.com\nproject = sandbox-1234\n\n# note\n[compute]\nregion=europe-west1\nzone =\nnot a setting\n";
         let name = ConfigurationName::parse("dev".to_owned())?;
-        let configuration = Configuration::parse(name.clone(), text);
+        let configuration = Configuration::parse(name.clone(), text)?;
         assert_eq!(
             configuration,
             Configuration {
                 name,
                 account: Some("a@example.com".to_owned()),
-                project: Some("sandbox-1234".to_owned()),
+                project: ProjectId::new("sandbox-1234".to_owned()),
                 region: Some("europe-west1".to_owned()),
                 zone: None,
             }
@@ -364,7 +385,8 @@ mod tests {
 
     fn detail_of(text: &str) -> Result<Option<String>, String> {
         let name = ConfigurationName::parse("dev".to_owned())?;
-        Ok(Configuration::parse(name, text).detail())
+        let configuration = Configuration::parse(name, text).map_err(|error| error.to_string())?;
+        Ok(configuration.detail())
     }
 
     /// The longest detail Google's names make, 94 bytes, is whole, as is one
@@ -388,8 +410,8 @@ mod tests {
 
     #[test]
     fn a_detail_is_cut_at_the_last_character_that_fits() -> Result<(), String> {
-        let text = format!("[core]\nproject = {}\n", "\u{1d11e}".repeat(300));
-        let cut = format!("Project {}…", "\u{1d11e}".repeat(21));
+        let text = format!("[compute]\nregion = {}\n", "\u{1d11e}".repeat(300));
+        let cut = format!("{}…", "\u{1d11e}".repeat(23));
         assert_eq!(detail_of(&text)?, Some(cut));
         Ok(())
     }

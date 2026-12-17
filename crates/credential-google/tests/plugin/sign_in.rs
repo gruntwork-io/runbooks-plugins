@@ -1,11 +1,12 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use runbooks_credential_google::{TOKEN_URL, TokenRequest};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::support::{
     App, BARE_TOKEN, CLOUD_PLATFORM, NOW, SA_EMAIL, TestResult, USER_ADC, at, detect, ec_key,
-    env_value, gcloud_root, google, rsa_key, runbooks_limits, sa_key, sign_in, verifies,
+    env_value, gcloud_root, google, rsa_key, runbooks_limits, sa_key, sign_in, takes_project,
+    verifies,
 };
 
 #[tokio::test]
@@ -414,6 +415,52 @@ async fn service_account_fields_are_checked_before_anything_is_read() -> TestRes
     }
     app.error("signIn", sign_in("sso", &json!({})), "invalidParams")
         .await?;
+    Ok(())
+}
+
+/// A project ID a URL path drops is refused from the pin, the project field
+/// and the key, named by its source and unshown, before Google is asked.
+/// Any other, domain-scoped too, signs in.
+#[tokio::test]
+async fn sign_in_refuses_a_project_id_a_url_path_drops() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let google = google();
+    let mut app = App::start(&[], &google)?;
+    app.configure(dir.path()).await?;
+    let private_key = rsa_key()?;
+    let key = sa_key(&private_key);
+    let accepted = ["sandbox-1234", "example.com:proj"];
+    for id in [".", "..", "SENTINEL 1"].into_iter().chain(accepted) {
+        let mut own: Map<String, Value> = serde_json::from_str(&key)?;
+        own.insert("project_id".to_owned(), json!(id));
+        let own = Value::Object(own).to_string();
+        for (source, params) in [
+            (
+                "pins.project",
+                json!({"method": "service_account", "fields": {"key": key}, "pins": {"project": id}, "requirements": []}),
+            ),
+            (
+                "project field",
+                sign_in("service_account", &json!({"key": key, "project": id})),
+            ),
+            (
+                "project_id",
+                sign_in("service_account", &json!({"key": own})),
+            ),
+        ] {
+            let response = app.call("signIn", params).await?;
+            let project = "/result/targets/project/id";
+            assert!(
+                takes_project(&response, project, id, &accepted, source),
+                "{id} {source}: {response}"
+            );
+        }
+    }
+    let gets = google.project_gets();
+    assert!(
+        gets.iter().all(|id| accepted.contains(&id.as_str())),
+        "{gets:?}"
+    );
     Ok(())
 }
 

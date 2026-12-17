@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, Response, StatusCode, Url, header};
+use runbooks_plugin_protocol::MaxChars;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
@@ -317,11 +318,37 @@ pub struct TokenInfo {
     pub expires_at: Option<i64>,
 }
 
+/// A project ID or number, checked before a URL path names it: not empty,
+/// not `.` or `..`, which a URL path segment drops, and only visible ASCII,
+/// which every project ID is.
+///
+/// It is also no longer than a [`MaxChars<256>`], the schema's bound on a
+/// target id the app sends back.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ProjectId(String);
+
+impl ProjectId {
+    /// `id`, if it is a project ID.
+    #[must_use]
+    pub fn new(id: String) -> Option<Self> {
+        let id = String::from(MaxChars::<256>::try_from(id).ok()?);
+        let valid =
+            !matches!(id.as_str(), "" | "." | "..") && id.chars().all(|c| c.is_ascii_graphic());
+        valid.then_some(Self(id))
+    }
+
+    /// The ID, as given.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// A Cloud Resource Manager project.
 #[derive(Clone, Debug)]
 pub struct Project {
     /// The project ID.
-    pub id: String,
+    pub id: ProjectId,
     /// Absent when empty.
     pub display_name: Option<String>,
     /// `ACTIVE`, `DELETE_REQUESTED`, or absent.
@@ -468,7 +495,7 @@ pub trait GoogleApi: Send + Sync + 'static {
     fn get_project(
         &self,
         access_token: &Secret,
-        project_id: &str,
+        project_id: &ProjectId,
     ) -> impl Future<Output = Result<Project, ApiError>> + Send;
 }
 
@@ -750,13 +777,13 @@ impl GoogleApi for HttpApi {
     async fn get_project(
         &self,
         access_token: &Secret,
-        project_id: &str,
+        project_id: &ProjectId,
     ) -> Result<Project, ApiError> {
         let mut url = projects_url("")?;
         url.path_segments_mut()
             .map_err(|()| ApiError::Malformed)?
             .pop_if_empty()
-            .push(project_id);
+            .push(project_id.as_str());
         let response = self
             .client
             .get(url)
@@ -948,7 +975,7 @@ struct ProjectBody {
 impl ProjectBody {
     fn into_project(self) -> Option<Project> {
         Some(Project {
-            id: self.project_id.filter(|id| !id.is_empty())?,
+            id: ProjectId::new(self.project_id?)?,
             display_name: self.display_name.filter(|name| !name.is_empty()),
             state: self.state,
         })

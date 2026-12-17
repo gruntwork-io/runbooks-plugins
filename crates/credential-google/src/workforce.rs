@@ -4,8 +4,10 @@
 use serde_json::{Map, Value};
 
 use crate::Secret;
-use crate::api::{INTROSPECT_PATH, StsHost, TokenRequest};
-use crate::credential::{DocumentError, UNIVERSE_DOMAIN, absent_or, optional, required, string};
+use crate::api::{INTROSPECT_PATH, ProjectId, StsHost, TokenRequest};
+use crate::credential::{
+    DocumentError, UNIVERSE_DOMAIN, absent_or, optional, project_id, required,
+};
 
 const TOKEN_URLS: &str = "https://sts.googleapis.com/v1/oauthtoken or https://sts.REGION.rep.googleapis.com/v1/oauthtoken";
 /// What gcloud runs to write this document.
@@ -19,7 +21,7 @@ pub(crate) struct WorkforceLogin {
     pub(crate) client_id: String,
     pub(crate) client_secret: Secret,
     refresh_token: Secret,
-    pub(crate) quota_project_id: Option<String>,
+    pub(crate) quota_project_id: Option<ProjectId>,
 }
 
 impl WorkforceLogin {
@@ -43,7 +45,7 @@ impl WorkforceLogin {
             client_id: required(fields, "client_id")?,
             client_secret: Secret::new(required(fields, "client_secret")?),
             refresh_token: Secret::new(required(fields, "refresh_token")?),
-            quota_project_id: string(fields, "quota_project_id"),
+            quota_project_id: project_id(fields, "quota_project_id")?,
         })
     }
 

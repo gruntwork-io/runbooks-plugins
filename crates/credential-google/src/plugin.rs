@@ -24,7 +24,7 @@ use time::format_description::well_known::Rfc3339;
 use tokio::time::timeout;
 
 use crate::Secret;
-use crate::api::{ApiError, GoogleApi, Network, NetworkError, Project};
+use crate::api::{ApiError, GoogleApi, Network, NetworkError, Project, ProjectId};
 use crate::credential::{
     Credential, Document, DocumentError, MAX_DOCUMENT_BYTES, Origin, api_error, denies_project,
     parse_document, parse_service_account_key,
@@ -33,8 +33,8 @@ use crate::files::{self, AbsolutePath, CREDENTIALS_FILE, REGION_FILE, ReadError}
 use crate::gcloud::{ADC_LOGIN, Configuration, ConfigurationName, Root};
 use crate::oauth::{self, ClientFields, DEFAULT_SCOPES, given_file};
 use crate::session::{
-    self, Candidate, ChosenConfiguration, ChosenProject, Constraints, PROJECT, ProjectChoice,
-    Prover, Session, invalid_params,
+    self, Candidate, ChosenConfiguration, ChosenProject, Constraints, PROJECT, PROJECT_ID,
+    ProjectChoice, Prover, Session, invalid_params,
 };
 use crate::settings::{
     DEFAULT_REGION, MAX_LISTED_ITEMS, MAX_NAME_BYTES, NotARegion, RegionChoice, Settings,
@@ -112,20 +112,20 @@ struct State<A> {
     /// The region choice of the block's sign-in, as saved under `stateDir`.
     region: RegionChoice,
     /// Display names from the last `targets`, so `select` can name a project.
-    project_names: HashMap<String, String>,
+    project_names: HashMap<ProjectId, String>,
 }
 
 impl<A> State<A> {
     fn select(&mut self, params: SelectParams) -> Result<SelectResult, PluginError> {
         let mut targets = params.targets;
-        let chosen = match targets.remove(PROJECT) {
-            Some(Some(id)) if !id.is_empty() => Some(ChosenProject {
+        let chosen = match targets.remove(PROJECT).map(|id| id.map(ProjectId::new)) {
+            Some(Some(Some(id))) => Some(ChosenProject {
                 display_name: self.project_names.get(&id).cloned(),
                 id,
                 warning: None,
             }),
             Some(None) => None,
-            Some(Some(_)) | None => {
+            Some(Some(None)) | None => {
                 return Err(invalid_params(
                     "select needs targets.project: a project ID, or null for none",
                 ));
@@ -135,7 +135,7 @@ impl<A> State<A> {
             .session
             .as_mut()
             .ok_or_else(|| PluginError::new(ErrorKind::NotSignedIn, "Sign in first."))?;
-        let shown = |id: &str| quoted(id, MAX_QUOTED_CHARS);
+        let shown = |id: &ProjectId| quoted(id.as_str(), MAX_QUOTED_CHARS);
         let refused = match (&session.pinned_project, &chosen) {
             (Some(pinned), Some(project)) if project.id != *pinned => Some(format!(
                 "The block pins project {}, so {} can't be selected.",
@@ -259,7 +259,14 @@ impl<A: GoogleApi> GooglePlugin<A> {
         let choice = region_field(fields.take_given(DEFAULT_REGION))?;
         let key = fields.take("key").map(Secret::new);
         let key_file = fields.take("keyFile");
-        let project = fields.take("project");
+        let project = fields
+            .take("project")
+            .map(|id| {
+                ProjectId::new(id).ok_or_else(|| {
+                    invalid_params(format!("The project field must be {PROJECT_ID}."))
+                })
+            })
+            .transpose()?;
         let document = match (key, key_file) {
             (Some(key), None) => parse_service_account_key(key.expose().to_owned())
                 .map_err(|error| invalid_params(format!("The key field {error}")))?,
@@ -402,10 +409,7 @@ impl<A: GoogleApi> GooglePlugin<A> {
                     }
                     candidates
                 }
-                Err(var) => vec![Err(invalid_params(format!(
-                    "{var} must be {}.",
-                    ConfigurationName::rule()
-                )))],
+                Err(unusable) => vec![Err(invalid_params(unusable.to_string()))],
             },
             Lookup::Adc => unnamed(self.find_adc().await),
             Lookup::Gcloud => unnamed(self.find_gcloud().await),
@@ -932,10 +936,8 @@ fn live(project: &Project) -> bool {
 
 /// The project whose ID or number was typed, checked as a pinned one is:
 /// refused when Google says `principal` can't read it or rejects it, taken as
-/// typed when Google can't say. Text that is `.` or `..`, which a URL path
-/// segment drops, or holds anything but visible ASCII, which no project ID
-/// holds, is refused before any call. The refusal doesn't repeat what was
-/// typed.
+/// typed when Google can't say. Text that isn't a [`ProjectId`] is refused
+/// before any call. The refusal doesn't repeat what was typed.
 async fn typed_project<A: GoogleApi>(
     api: &A,
     token: &Secret,
@@ -948,15 +950,12 @@ async fn typed_project<A: GoogleApi>(
             quoted(principal, MAX_QUOTED_CHARS)
         ))
     };
-    let id = typed.trim();
-    if matches!(id, "" | "." | "..") || !id.chars().all(|c| c.is_ascii_graphic()) {
-        return Err(refused());
-    }
-    match api.get_project(token, id).await {
+    let id = ProjectId::new(typed.trim().to_owned()).ok_or_else(refused)?;
+    match api.get_project(token, &id).await {
         Ok(project) => Ok(project),
         Err(error) if denies_project(&error) || rejects_argument(&error) => Err(refused()),
         Err(_unanswered) => Ok(Project {
-            id: id.to_owned(),
+            id,
             display_name: None,
             state: None,
         }),
@@ -1187,7 +1186,7 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
             more: None,
             targets: projects
                 .into_iter()
-                .map(|project| session::target(project.id, project.display_name.as_deref()))
+                .map(|project| session::target(&project.id, project.display_name.as_deref()))
                 .collect(),
         })
     }
