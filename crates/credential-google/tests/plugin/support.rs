@@ -17,6 +17,7 @@ use reqwest::Url;
 use runbooks_credential_google::{
     ApiError, FetchError, GoogleApi, GooglePlugin, Host, OAuthError, Project, ProjectId,
     ProjectPage, Secret, StsHost, SubjectRequest, Token, TokenExchange, TokenInfo, TokenRequest,
+    Zone, ZonePage,
 };
 use runbooks_plugin_protocol::PROTOCOL_VERSION;
 use runbooks_plugin_transport::{OwnerOnly, ServeError, serve};
@@ -107,7 +108,11 @@ struct GoogleState {
     /// Each subject token fetch, STS exchange and impersonation, as a line.
     federation: Vec<String>,
     page_sizes: Vec<u32>,
-    /// Every search page is empty and names another.
+    zones: Vec<Zone>,
+    /// The `ErrorInfo` reason of the 403 that refuses zones.list.
+    zones_refused: Option<&'static str>,
+    zone_pages: usize,
+    /// Every search or zones page is empty and names another.
     endless: bool,
     /// The call that never answers.
     stalled: Option<Call>,
@@ -168,6 +173,21 @@ impl Google {
     pub(crate) fn invalid(&self, name: &str) -> &Self {
         self.with(|state| state.invalid.push(name.to_owned()));
         self
+    }
+
+    pub(crate) fn zone(&self, name: &str, region: &str) -> Result<&Self, &'static str> {
+        let zone = Zone::new(name, region).ok_or("not a Compute Engine zone")?;
+        self.with(|state| state.zones.push(zone));
+        Ok(self)
+    }
+
+    pub(crate) fn refuse_zones(&self, reason: &'static str) -> &Self {
+        self.with(|state| state.zones_refused = Some(reason));
+        self
+    }
+
+    pub(crate) fn zone_pages(&self) -> usize {
+        self.with(|state| state.zone_pages)
     }
 
     pub(crate) fn url(&self, url: &str, answer: Result<String, u16>) -> &Self {
@@ -291,6 +311,30 @@ impl Google {
             Ok(ProjectPage {
                 projects: state.projects.get(start..end).unwrap_or_default().to_vec(),
                 next_page_token: (end < state.projects.len()).then(|| end.to_string()),
+            })
+        })
+    }
+
+    /// Every zone in one page, whatever the project.
+    fn zone_page(&self, access_token: &Secret) -> Result<ZonePage, ApiError> {
+        self.grant_for(access_token)
+            .ok_or(ApiError::Refused(OAuthError::InvalidToken))?;
+        self.with(|state| {
+            state.zone_pages += 1;
+            if let Some(reason) = state.zones_refused {
+                return Err(ApiError::Status {
+                    status: 403,
+                    rpc_status: Some("PERMISSION_DENIED".to_owned()),
+                    reasons: vec![reason.to_owned()],
+                });
+            }
+            Ok(ZonePage {
+                zones: if state.endless {
+                    Vec::new()
+                } else {
+                    state.zones.clone()
+                },
+                next_page_token: state.endless.then(|| "next".to_owned()),
             })
         })
     }
@@ -495,6 +539,15 @@ impl GoogleApi for Google {
     ) -> impl Future<Output = Result<Project, ApiError>> + Send {
         self.with(|state| state.project_gets.push(project_id.as_str().to_owned()));
         future::ready(self.find_project(access_token, project_id))
+    }
+
+    fn list_zones(
+        &self,
+        access_token: &Secret,
+        _project: &ProjectId,
+        _page_token: Option<&str>,
+    ) -> impl Future<Output = Result<ZonePage, ApiError>> + Send {
+        future::ready(self.zone_page(access_token))
     }
 }
 

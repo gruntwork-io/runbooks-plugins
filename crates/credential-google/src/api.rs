@@ -16,6 +16,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::Secret;
+use crate::settings::ComputeName;
 
 /// Where a key's assertion and a user login's refresh token go. A
 /// credentials document's own `token_uri` is never used, so a pasted
@@ -114,6 +115,10 @@ pub(crate) fn is_google_url(url: &str) -> bool {
     })
 }
 const PROJECTS_URL: &str = "https://cloudresourcemanager.googleapis.com/v3/projects";
+/// Compute Engine's projects, each with its `zones`.
+const COMPUTE_PROJECTS_URL: &str = "https://compute.googleapis.com/compute/v1/projects";
+/// zones.list's largest page.
+const MAX_ZONES_PER_PAGE: u32 = 500;
 
 /// Each call's whole deadline, from connecting to the end of the body.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
@@ -364,6 +369,35 @@ pub struct ProjectPage {
     pub next_page_token: Option<String>,
 }
 
+/// A Compute Engine zone that is up and not deprecated.
+#[derive(Clone, Debug)]
+pub struct Zone {
+    /// Its name, such as `us-central1-a`.
+    pub(crate) name: ComputeName,
+    /// Its region's name, such as `us-central1`.
+    pub(crate) region: ComputeName,
+}
+
+impl Zone {
+    /// Zone `name` in region `region`, if both are Compute Engine names.
+    #[must_use]
+    pub fn new(name: &str, region: &str) -> Option<Self> {
+        Some(Self {
+            name: ComputeName::parse(name)?,
+            region: ComputeName::parse(region)?,
+        })
+    }
+}
+
+/// One page of [`GoogleApi::list_zones`].
+#[derive(Clone, Debug)]
+pub struct ZonePage {
+    /// The page's zones.
+    pub zones: Vec<Zone>,
+    /// The next page's token, absent on the last page.
+    pub next_page_token: Option<String>,
+}
+
 /// Why a call failed. Carries nothing the remote wrote beyond codes, so it
 /// can never repeat a secret.
 #[derive(Debug, thiserror::Error)]
@@ -497,6 +531,15 @@ pub trait GoogleApi: Send + Sync + 'static {
         access_token: &Secret,
         project_id: &ProjectId,
     ) -> impl Future<Output = Result<Project, ApiError>> + Send;
+
+    /// One page of the zones in project `project_id` that are up and not
+    /// deprecated.
+    fn list_zones(
+        &self,
+        access_token: &Secret,
+        project_id: &ProjectId,
+        page_token: Option<&str>,
+    ) -> impl Future<Output = Result<ZonePage, ApiError>> + Send;
 }
 
 /// How the plugin reaches Google, from `configure`.
@@ -794,6 +837,38 @@ impl GoogleApi for HttpApi {
         let project: ProjectBody = parse(response).await?;
         project.into_project().ok_or(ApiError::Malformed)
     }
+
+    async fn list_zones(
+        &self,
+        access_token: &Secret,
+        project_id: &ProjectId,
+        page_token: Option<&str>,
+    ) -> Result<ZonePage, ApiError> {
+        let mut url = Url::parse(COMPUTE_PROJECTS_URL).map_err(|_bad| ApiError::Malformed)?;
+        url.path_segments_mut()
+            .map_err(|()| ApiError::Malformed)?
+            .push(project_id.as_str())
+            .push("zones");
+        url.query_pairs_mut()
+            .append_pair("maxResults", &MAX_ZONES_PER_PAGE.to_string())
+            .extend_pairs(page_token.map(|token| ("pageToken", token)));
+        let response = self
+            .client
+            .get(url)
+            .bearer_auth(access_token.expose())
+            .send()
+            .await
+            .map_err(|error| classify(&error))?;
+        let page: ZonesBody = parse(response).await?;
+        Ok(ZonePage {
+            zones: page
+                .items
+                .into_iter()
+                .filter_map(ZoneBody::into_zone)
+                .collect(),
+            next_page_token: page.next_page_token.filter(|token| !token.is_empty()),
+        })
+    }
 }
 
 fn projects_url(suffix: &str) -> Result<Url, ApiError> {
@@ -979,6 +1054,71 @@ impl ProjectBody {
             display_name: self.display_name.filter(|name| !name.is_empty()),
             state: self.state,
         })
+    }
+}
+
+#[derive(Deserialize)]
+struct ZonesBody {
+    #[serde(default)]
+    items: Vec<ZoneBody>,
+    #[serde(default, rename = "nextPageToken")]
+    next_page_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ZoneBody {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    status: Option<ZoneStatus>,
+    /// Its region's URL.
+    #[serde(default)]
+    region: Option<String>,
+    #[serde(default)]
+    deprecated: Option<DeprecationBody>,
+}
+
+/// Per <https://docs.cloud.google.com/compute/docs/reference/rest/v1/zones>.
+#[derive(Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum ZoneStatus {
+    Up,
+    Down,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+struct DeprecationBody {
+    #[serde(default)]
+    state: Option<DeprecationState>,
+}
+
+/// Per <https://docs.cloud.google.com/compute/docs/reference/rest/v1/zones>.
+#[derive(Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum DeprecationState {
+    Active,
+    Deprecated,
+    Obsolete,
+    Deleted,
+    #[serde(other)]
+    Other,
+}
+
+impl ZoneBody {
+    /// The zone, if it is `UP`, not deprecated, and [`Zone::new`] takes its
+    /// name and its region URL's last segment.
+    fn into_zone(self) -> Option<Zone> {
+        let deprecated = !matches!(
+            self.deprecated.and_then(|deprecated| deprecated.state),
+            None | Some(DeprecationState::Active)
+        );
+        if !matches!(self.status, Some(ZoneStatus::Up)) || deprecated {
+            return None;
+        }
+        let region = self.region?;
+        Zone::new(&self.name?, region.rsplit('/').next()?)
     }
 }
 

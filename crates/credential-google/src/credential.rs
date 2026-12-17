@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 
 use runbooks_plugin_protocol::credential::{ErrorKind, IdentityKind};
-use runbooks_plugin_transport::PluginError;
+use runbooks_plugin_transport::{MAX_QUOTED_CHARS, PluginError, quoted};
 use serde_json::{Map, Value};
 
 use crate::Secret;
@@ -508,8 +508,8 @@ pub(crate) fn crypto_error(error: &CryptoError) -> PluginError {
     }
 }
 
-/// The one place a failed Google call becomes an error kind and the copy a
-/// person acts on.
+/// How a failed Google call becomes an error kind and the copy a person acts
+/// on.
 pub(crate) fn api_error(error: &ApiError, origin: Origin) -> PluginError {
     const RELOGIN: &str = "Run `gcloud auth application-default login` to refresh them.";
     let (kind, message) = match (error, origin) {
@@ -607,6 +607,38 @@ pub(crate) fn api_error(error: &ApiError, origin: Origin) -> PluginError {
         (ApiError::TimedOut, _) => (ErrorKind::TimedOut, format!("{error}. Try again.")),
     };
     PluginError::new(kind, message)
+}
+
+/// A failed zones.list in `project`: a 403's `ErrorInfo` reason names what is
+/// missing, and without a known one it lists all three. Any other failure is
+/// [`api_error`]'s.
+pub(crate) fn zones_error(error: &ApiError, origin: Origin, project: &str) -> PluginError {
+    let ApiError::Status {
+        status: 403,
+        reasons,
+        ..
+    } = error
+    else {
+        return api_error(error, origin);
+    };
+    let project = quoted(project, MAX_QUOTED_CHARS);
+    let missing = reasons.iter().find_map(|reason| match reason.as_str() {
+        "SERVICE_DISABLED" => Some(format!(
+            "The Compute Engine API is disabled in project {project}. Enable compute.googleapis.com there."
+        )),
+        "ACCESS_TOKEN_SCOPE_INSUFFICIENT" => Some(
+            "This sign-in's token lacks a Compute Engine scope: compute.readonly, compute or cloud-platform."
+                .to_owned(),
+        ),
+        "IAM_PERMISSION_DENIED" => Some(format!(
+            "The signed-in identity lacks compute.zones.list in project {project}."
+        )),
+        _ => None,
+    });
+    let message = missing.unwrap_or_else(|| format!(
+        "Google refused to list Compute Engine zones in project {project}. That needs the Compute Engine API enabled there, a compute or cloud-platform scope, and compute.zones.list on the project."
+    ));
+    PluginError::new(ErrorKind::AccessDenied, message)
 }
 
 /// Whether a failed `projects.get` says the identity can't see the project,

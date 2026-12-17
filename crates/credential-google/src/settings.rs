@@ -168,6 +168,26 @@ fn take(
     }
 }
 
+/// A name that follows Compute Engine's rule, as a region's or zone's does.
+#[derive(Clone, Debug)]
+pub(crate) struct ComputeName(String);
+
+impl ComputeName {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        is_name(text).then(|| Self(text.to_owned()))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<ComputeName> for String {
+    fn from(name: ComputeName) -> Self {
+        name.0
+    }
+}
+
 fn is_name(value: &str) -> bool {
     let bytes = value.as_bytes();
     bytes.len() <= MAX_NAME_BYTES

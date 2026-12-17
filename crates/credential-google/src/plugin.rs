@@ -7,13 +7,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use runbooks_plugin_protocol::PROTOCOL_VERSION;
 use runbooks_plugin_protocol::credential::{
-    Choice, ConfigureParams, ConfigureResult, ConfigureResultCloud, DetectParams, DetectResult,
-    EnvResult, ErrorKind, Field, Level, LevelChosen, LevelTyped, Method, MethodUnavailable,
-    RequirementKind, SelectParams, SelectResult, SignInParams, SignInResult, SignOutResult, Source,
-    TargetsParams, TargetsResult,
+    Choice, ChoicesParams, ChoicesResult, ConfigureParams, ConfigureResult, ConfigureResultCloud,
+    DetectParams, DetectResult, EnvResult, ErrorKind, Field, Level, LevelChosen, LevelTyped,
+    Method, MethodUnavailable, RequirementKind, SelectParams, SelectResult, SignInParams,
+    SignInResult, SignOutResult, Source, TargetsParams, TargetsResult,
 };
+use runbooks_plugin_protocol::{MaxChars, PROTOCOL_VERSION};
 use runbooks_plugin_transport::{
     CredentialPlugin, MAX_QUOTED_CHARS, OwnerOnly, PluginError, Prompts, listed, quoted,
     read_ca_bundle, refused_proxy, shown_name, shown_path, unusable_ca_bundle,
@@ -24,10 +24,10 @@ use time::format_description::well_known::Rfc3339;
 use tokio::time::timeout;
 
 use crate::Secret;
-use crate::api::{ApiError, GoogleApi, Network, NetworkError, Project, ProjectId};
+use crate::api::{ApiError, GoogleApi, Network, NetworkError, Project, ProjectId, Zone};
 use crate::credential::{
     Credential, Document, DocumentError, MAX_DOCUMENT_BYTES, Origin, api_error, denies_project,
-    parse_document, parse_service_account_key,
+    parse_document, parse_service_account_key, zones_error,
 };
 use crate::files::{self, AbsolutePath, CREDENTIALS_FILE, REGION_FILE, ReadError};
 use crate::gcloud::{ADC_LOGIN, Configuration, ConfigurationName, Root};
@@ -51,6 +51,11 @@ const PAGE_SIZE: usize = 1000;
 /// The most pages `targets` reads: a guard against a listing that never
 /// ends, since a page can hold no live project and still name another.
 pub const MAX_PAGES: usize = 1000;
+/// The most zones.list pages `choices` reads.
+pub const MAX_ZONE_PAGES: usize = 10;
+
+const REGION_LIST: &str = "region";
+const ZONE_LIST: &str = "zone";
 
 const SERVICE_ACCOUNT: &str = "service_account";
 const GCLOUD: &str = "gcloud";
@@ -1001,6 +1006,79 @@ async fn live_projects<A: GoogleApi>(
     ))
 }
 
+/// The zones of `project` that are up and not deprecated, from at most
+/// [`MAX_ZONE_PAGES`] pages.
+async fn open_zones<A: GoogleApi>(
+    api: &A,
+    token: &Secret,
+    project: &ProjectId,
+    origin: Origin,
+) -> Result<Vec<Zone>, PluginError> {
+    let mut zones = Vec::new();
+    let mut page_token = None;
+    for _page in 0..MAX_ZONE_PAGES {
+        let page = api
+            .list_zones(token, project, page_token.as_deref())
+            .await
+            .map_err(|error| zones_error(&error, origin, project.as_str()))?;
+        zones.extend(page.zones);
+        page_token = page.next_page_token;
+        if page_token.is_none() {
+            return Ok(zones);
+        }
+    }
+    Err(PluginError::new(
+        ErrorKind::Internal,
+        format!("zones.list kept paging past {MAX_ZONE_PAGES} pages"),
+    ))
+}
+
+/// A list `choices` reads from the selected project's zones.
+enum ZoneList {
+    /// Their regions.
+    Regions,
+    /// The zones, only the named region's if given one.
+    Zones(Option<String>),
+}
+
+impl ZoneList {
+    fn parse(params: ChoicesParams) -> Result<Self, PluginError> {
+        match (params.list.as_str(), params.parent) {
+            (REGION_LIST, None) => Ok(Self::Regions),
+            (REGION_LIST, Some(_)) => Err(invalid_params("The region list takes no parent.")),
+            (ZONE_LIST, region) => Ok(Self::Zones(region.map(String::from))),
+            (other, _) => Err(invalid_params(format!(
+                "this plugin has no choice list {}",
+                quoted(other, MAX_QUOTED_CHARS)
+            ))),
+        }
+    }
+
+    /// The names it lists from `zones`, each once, in order.
+    fn choices(&self, zones: Vec<Zone>) -> Vec<Choice> {
+        let names: BTreeSet<String> = zones
+            .into_iter()
+            .filter_map(|zone| match self {
+                Self::Regions => Some(zone.region),
+                Self::Zones(region) => region
+                    .as_ref()
+                    .is_none_or(|region| *region == zone.region.as_str())
+                    .then_some(zone.name),
+            })
+            .map(String::from)
+            .collect();
+        names
+            .into_iter()
+            .map(|name| Choice {
+                detail: None,
+                label: name.clone(),
+                unavailable: None,
+                value: name,
+            })
+            .collect()
+    }
+}
+
 /// A detection source, checked before any is read.
 enum Lookup {
     Vars {
@@ -1054,7 +1132,16 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
             state.region = region;
         }
         Ok(ConfigureResult {
-            choice_lists: Vec::new(),
+            choice_lists: [REGION_LIST, ZONE_LIST]
+                .into_iter()
+                .map(|list| MaxChars::try_from(list.to_owned()))
+                .collect::<Result<_, _>>()
+                .map_err(|error| {
+                    PluginError::new(
+                        ErrorKind::Internal,
+                        format!("a choice list's name is {error}"),
+                    )
+                })?,
             cloud: Some(ConfigureResultCloud::Gcp),
             driver_version: env!("CARGO_PKG_VERSION").to_owned(),
             levels: vec![Level {
@@ -1196,6 +1283,24 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
         params: SelectParams,
     ) -> impl Future<Output = Result<SelectResult, PluginError>> + Send {
         future::ready(self.state().select(params))
+    }
+
+    async fn choices(&self, params: ChoicesParams) -> Result<ChoicesResult, PluginError> {
+        let list = ZoneList::parse(params)?;
+        let api = self.configured()?.api;
+        let session = self.session()?;
+        let ProjectChoice::Chosen(project) = session.project else {
+            return Err(PluginError::new(
+                ErrorKind::NotSignedIn,
+                "Choose a project first.",
+            ));
+        };
+        let token = self.prover(&api).token(&session.credential).await?;
+        let origin = Origin::of(&session.credential);
+        let zones = open_zones(&*api, &token, &project.id, origin).await?;
+        Ok(ChoicesResult {
+            choices: list.choices(zones),
+        })
     }
 
     async fn env(&self) -> Result<EnvResult, PluginError> {
