@@ -9,7 +9,7 @@ use runbooks_plugin_protocol::credential::{
     EnvValue, EnvValueToItem, ErrorKind, Identity, IdentityKind, IdentityWarningsItem, Pins,
     Requirement, Target,
 };
-use runbooks_plugin_transport::{MAX_QUOTED_CHARS, PluginError, quoted};
+use runbooks_plugin_transport::{MAX_QUOTED_CHARS, PluginError, listed, quoted};
 use time::OffsetDateTime;
 
 use crate::api::{GoogleApi, TokenInfo};
@@ -398,43 +398,23 @@ impl UserClaim {
     }
 }
 
+/// The most scopes a message names.
+const MAX_LISTED_SCOPES: usize = 20;
+
 fn scopes_not_met(missing: &[String]) -> PluginError {
+    let shown: Vec<String> = missing
+        .iter()
+        .map(|scope| quoted(scope, MAX_QUOTED_CHARS))
+        .collect();
     PluginError::requirement_not_met(
         vec![Requirement::Scopes {
             scopes: missing.to_vec(),
         }],
         format!(
             "These credentials are missing required OAuth scopes: {}.",
-            listed(missing)
+            listed(&shown, ", ", MAX_LISTED_SCOPES)
         ),
     )
-}
-
-/// The most scopes a message names.
-const MAX_LISTED_SCOPES: usize = 20;
-/// The most characters a message shows of one scope.
-const MAX_SCOPE_CHARS: usize = 256;
-
-/// The first [`MAX_LISTED_SCOPES`] of `scopes`, each escaped to printable
-/// ASCII and cut to [`MAX_SCOPE_CHARS`], with a count of the rest.
-fn listed(scopes: &[String]) -> String {
-    let named: Vec<String> = scopes
-        .iter()
-        .take(MAX_LISTED_SCOPES)
-        .map(|scope| {
-            let mut chars = scope.escape_default();
-            let head: String = chars.by_ref().take(MAX_SCOPE_CHARS).collect();
-            if chars.next().is_some() {
-                format!("{head}…")
-            } else {
-                head
-            }
-        })
-        .collect();
-    match scopes.len().saturating_sub(MAX_LISTED_SCOPES) {
-        0 => named.join(", "),
-        rest => format!("{}, and {rest} more", named.join(", ")),
-    }
 }
 
 impl Session {
