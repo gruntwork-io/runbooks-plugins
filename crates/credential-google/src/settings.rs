@@ -2,10 +2,12 @@
 
 use std::collections::HashMap;
 
-use runbooks_plugin_transport::{PluginError, shown_name};
+use runbooks_plugin_transport::{PluginError, listed, shown_name};
 
 use crate::session::{Candidate, invalid_params};
 
+/// The most items an error lists before it counts the rest.
+pub(crate) const MAX_LISTED_ITEMS: usize = 8;
 pub(crate) const DEFAULT_REGION: &str = "defaultRegion";
 const DEFAULT_ZONE: &str = "defaultZone";
 const REGION: &str = "region, such as us-central1";
@@ -43,7 +45,7 @@ impl Settings {
                 let unknown = (!unknown.is_empty()).then(|| {
                     format!(
                         "settings has no {}; this plugin's settings are {DEFAULT_REGION} and {DEFAULT_ZONE}",
-                        unknown.join(", ")
+                        listed(&unknown, ", ", MAX_LISTED_ITEMS)
                     )
                 });
                 let problems: Vec<String> = [unknown, region.err(), zone.err()]

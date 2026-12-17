@@ -297,14 +297,17 @@ impl<A: GoogleApi> Prover<'_, A> {
                 Err(PluginError::new(
                     ErrorKind::PinMismatch,
                     format!(
-                        "The block uses project {id}, which {principal} can't read. Sign in as an identity with access to it."
+                        "The block uses project {}, which {} can't read. Sign in as an identity with access to it.",
+                        quoted(&id, MAX_QUOTED_CHARS),
+                        quoted(principal, MAX_QUOTED_CHARS)
                     ),
                 ))
             }
             Err(error) => {
                 let warning = denies_project(&error).then(|| {
                     format!(
-                        "{principal} can't read project {}: commands that use it may be refused.",
+                        "{} can't read project {}: commands that use it may be refused.",
+                        quoted(principal, MAX_QUOTED_CHARS),
                         quoted(&id, MAX_QUOTED_CHARS)
                     )
                 });

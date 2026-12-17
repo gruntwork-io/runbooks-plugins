@@ -117,39 +117,36 @@ async fn configure_offers_the_gcloud_method_and_named_sources() -> TestResult {
 
 /// The first choice is what an untouched field signs in with: the active
 /// configuration, else `default`, when it exists, else none. With none
-/// because gcloud's active configuration doesn't exist, the identity warns.
+/// because gcloud's active configuration doesn't exist or isn't a name
+/// gcloud accepts, the identity warns.
 #[tokio::test]
 async fn the_first_configuration_choice_is_what_an_untouched_field_uses() -> TestResult {
     let active = |name: &str| json!({"value": name, "label": format!("{name} (active)")});
     let none = json!({"value": "", "label": "No configuration"});
-    let missing = |quoted: &str| json!([{"message": format!("gcloud's active configuration {quoted} doesn't exist, so this sign-in uses the Application Default Credentials with no configuration.")}]);
+    let missing = Some(
+        "gcloud's active configuration \"gone\" doesn't exist, so this sign-in uses the Application Default Credentials with no configuration.",
+    );
+    let invalid = Some("gcloud's active configuration, from CLOUDSDK_ACTIVE_CONFIG_NAME or ");
     let long = format!("{}\n", "a".repeat(300));
-    for (variable, active_config, removed, first, warnings) in [
-        (
-            Some("default"),
-            "dev\n",
-            None,
-            active("default"),
-            Value::Null,
-        ),
-        (None, "", None, active("default"), Value::Null),
-        (None, "", Some("config_default"), none.clone(), Value::Null),
-        (None, "gone\n", None, none.clone(), missing(r#""gone""#)),
-        (
-            None,
-            "dev\nfoo\n",
-            None,
-            none.clone(),
-            missing(r#""dev\nfoo""#),
-        ),
-        (
-            None,
-            long.as_str(),
-            None,
-            none.clone(),
-            missing(&format!("\"{}…\"", "a".repeat(256))),
-        ),
+    // One warning holding `part`, or none.
+    let warns_with = |response: &Value, part: Option<&str>| {
+        let shown = at(response, "/result/warnings");
+        let message = at(&shown, "/0/message");
+        let holds = |part: &str| message.as_str().is_some_and(|text| text.contains(part));
+        part.map_or_else(
+            || shown.is_null(),
+            |part| at(&shown, "/1").is_null() && holds(part),
+        )
+    };
+    for (variable, active_config, removed, first, warning) in [
+        (Some("default"), "dev\n", None, active("default"), None),
+        (None, "", None, active("default"), None),
+        (None, "", Some("config_default"), none.clone(), None),
+        (None, "gone\n", None, none.clone(), missing),
+        (None, "dev\nfoo\n", None, none.clone(), invalid),
+        (None, long.as_str(), None, none.clone(), invalid),
     ] {
+        let warns = |response: &Value| warns_with(response, warning);
         let dir = tempfile::tempdir()?;
         let root = gcloud_root(dir.path(), Some(USER_ADC))?;
         let path = std::path::Path::new(&root);
@@ -176,16 +173,15 @@ async fn the_first_configuration_choice_is_what_an_untouched_field_uses() -> Tes
         let chosen = app.call("signIn", sign_in("gcloud", &chosen)).await?;
         assert!(untouched.get("result").is_some(), "{state} {untouched}");
         assert_eq!(untouched.get("result"), chosen.get("result"), "{state}");
-        assert_eq!(at(&untouched, "/result/warnings"), warnings, "{state}");
+        assert!(warns(&untouched), "{state} {untouched}");
         let selected = json!({"targets": {"project": "picked-1234"}});
         let selected = app.call("select", selected).await?;
-        assert_eq!(at(&selected, "/result/warnings"), warnings, "{state}");
+        assert!(warns(&selected), "{state} {selected}");
         let no_configuration = json!({"configuration": ""});
         let no_configuration = app
             .call("signIn", sign_in("gcloud", &no_configuration))
             .await?;
-        let shown = at(&no_configuration, "/result/warnings");
-        assert_eq!(shown, warnings, "{state}");
+        assert!(warns(&no_configuration), "{state} {no_configuration}");
         if removed.is_none() {
             let named = json!({"configuration": "default"});
             let named = app.call("signIn", sign_in("gcloud", &named)).await?;
@@ -212,10 +208,38 @@ async fn a_missing_active_configuration_and_an_unreadable_project_both_warn() ->
         at(&signed_in, "/result/warnings"),
         json!([
             {"message": "gcloud's active configuration \"gone\" doesn't exist, so this sign-in uses the Application Default Credentials with no configuration."},
-            {"message": format!("{USER_EMAIL} can't read project \"locked-9999\": commands that use it may be refused.")},
+            {"message": format!("\"{USER_EMAIL}\" can't read project \"locked-9999\": commands that use it may be refused.")},
         ]),
         "{signed_in}"
     );
+    Ok(())
+}
+
+/// An active configuration name gcloud wouldn't accept is named by where it
+/// comes from, not shown.
+#[tokio::test]
+async fn an_invalid_active_configuration_is_named_by_its_source_unshown() -> TestResult {
+    for variable in [Some("SENTINEL-NAME"), None] {
+        let dir = tempfile::tempdir()?;
+        let root = gcloud_root(dir.path(), Some(USER_ADC))?;
+        let active_config = std::path::Path::new(&root).join("active_config");
+        std::fs::write(&active_config, "SENTINEL-NAME\n")?;
+        let mut env = vec![("CLOUDSDK_CONFIG", root.as_str())];
+        env.extend(variable.map(|name| ("CLOUDSDK_ACTIVE_CONFIG_NAME", name)));
+        let mut app = App::start(&env, &google())?;
+        app.configure(&dir.path().join("state")).await?;
+        let signed_in = app
+            .ok("signIn", "signInResult", sign_in("gcloud", &json!({})))
+            .await?;
+        let warning = at(&signed_in, "/warnings/0/message");
+        let warning = warning.as_str().ok_or("no warning")?;
+        assert!(
+            warning.contains("CLOUDSDK_ACTIVE_CONFIG_NAME")
+                && warning.contains(&*active_config.to_string_lossy())
+                && !warning.contains("SENTINEL"),
+            "{variable:?}: {warning}"
+        );
+    }
     Ok(())
 }
 
