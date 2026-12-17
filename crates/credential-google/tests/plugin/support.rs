@@ -93,8 +93,12 @@ struct GoogleState {
     /// What exchanging an authorization code answers: its refresh token.
     codes: HashMap<String, Result<Option<&'static str>, OAuthError>>,
     projects: Vec<Project>,
+    /// The project ID `projects.get` finds for each project number.
+    numbers: HashMap<String, String>,
     /// Each project `projects.get` refuses, and the access token it refuses.
     denied: Vec<(String, String)>,
+    /// Each name `projects.get` answers 400 `INVALID_ARGUMENT` for.
+    invalid: Vec<String>,
     token_requests: Vec<TokenRequest>,
     /// What a subject token URL answers: its body, or an HTTP status.
     urls: HashMap<String, Result<String, u16>>,
@@ -146,6 +150,16 @@ impl Google {
                 state: state.map(str::to_owned),
             });
         });
+        self
+    }
+
+    pub(crate) fn number(&self, number: &str, id: &str) -> &Self {
+        self.with(|state| state.numbers.insert(number.to_owned(), id.to_owned()));
+        self
+    }
+
+    pub(crate) fn invalid(&self, name: &str) -> &Self {
+        self.with(|state| state.invalid.push(name.to_owned()));
         self
     }
 
@@ -274,27 +288,27 @@ impl Google {
         self.grant_for(access_token)
             .ok_or(ApiError::Refused(OAuthError::InvalidToken))?;
         self.with(|state| {
-            if let Some(project) = state
-                .projects
-                .iter()
-                .find(|project| project.id == project_id)
-            {
+            let id = state
+                .numbers
+                .get(project_id)
+                .map_or(project_id, String::as_str);
+            if let Some(project) = state.projects.iter().find(|project| project.id == id) {
                 return Ok(project.clone());
             }
             let denied = state
                 .denied
                 .iter()
                 .any(|(id, token)| id == project_id && token == access_token.expose());
+            let (status, rpc_status) = if denied {
+                (403, "PERMISSION_DENIED")
+            } else if state.invalid.iter().any(|name| name == project_id) {
+                (400, "INVALID_ARGUMENT")
+            } else {
+                (503, "UNAVAILABLE")
+            };
             Err(ApiError::Status {
-                status: if denied { 403 } else { 503 },
-                rpc_status: Some(
-                    if denied {
-                        "PERMISSION_DENIED"
-                    } else {
-                        "UNAVAILABLE"
-                    }
-                    .to_owned(),
-                ),
+                status,
+                rpc_status: Some(rpc_status.to_owned()),
                 reasons: Vec::new(),
             })
         })

@@ -3,8 +3,9 @@ use runbooks_plugin_transport::{MAX_QUOTED_CHARS, quoted};
 use serde_json::{Value, json};
 
 use crate::support::{
-    App, BARE_TOKEN, CLOUD_PLATFORM, Google, Grant, NOW, SA_ACCESS_TOKEN, TestResult, USER_ADC, at,
-    detect, env_value, google, rsa_key, sa_key, sign_in,
+    App, BARE_TOKEN, CLOUD_PLATFORM, Google, Grant, NOW, SA_ACCESS_TOKEN, TestResult,
+    USER_ACCESS_TOKEN, USER_ADC, USER_EMAIL, at, detect, env_value, google, rsa_key, sa_key,
+    sign_in,
 };
 
 fn ids(result: &Value) -> Vec<&str> {
@@ -52,6 +53,108 @@ async fn targets_lists_live_projects_across_pages_up_to_the_cap() -> TestResult 
         [500, 1],
         "asks for no more than the cap"
     );
+    Ok(())
+}
+
+/// A project past the cap is reached by typing its ID or number, checked as
+/// a pin is. A listing replaces the names earlier ones gave.
+#[tokio::test]
+async fn a_typed_project_id_answers_with_that_one_project() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let google = google();
+    for n in 0..600 {
+        google.project(
+            &format!("p-{n:03}"),
+            &format!("Project {n}"),
+            Some("ACTIVE"),
+        );
+    }
+    google
+        .number("415104041262", "p-598")
+        .deny("locked-zz1", USER_ACCESS_TOKEN)
+        .invalid("invalid-zz2");
+    let mut app = App::start(&[("GOOGLE_CREDENTIALS", USER_ADC)], &google)?;
+    app.configure(dir.path()).await?;
+    app.ok(
+        "detect",
+        "detectResult",
+        json!({"sources": [{"kind": "env"}], "pins": {}, "requirements": []}),
+    )
+    .await?;
+    let typed = |typed: &str| json!({"level": "project", "typed": typed});
+
+    let listed = app
+        .ok("targets", "targetsResult", json!({"level": "project"}))
+        .await?;
+    assert!(!ids(&listed).contains(&"p-599"));
+    let found = app.ok("targets", "targetsResult", typed(" p-599 ")).await?;
+    assert_eq!(
+        found,
+        json!({"targets": [{"id": "p-599", "name": "Project 599"}]})
+    );
+    let identity = app
+        .ok(
+            "select",
+            "selectResult",
+            json!({"targets": {"project": "p-599"}}),
+        )
+        .await?;
+    assert_eq!(at(&identity, "/targets/project/name"), "Project 599");
+    app.ok("targets", "targetsResult", json!({"level": "project"}))
+        .await?;
+    let identity = app
+        .ok(
+            "select",
+            "selectResult",
+            json!({"targets": {"project": "p-599"}}),
+        )
+        .await?;
+    assert_eq!(at(&identity, "/targets/project/name"), "p-599");
+
+    let numbered = app
+        .ok("targets", "targetsResult", typed("415104041262"))
+        .await?;
+    assert_eq!(
+        numbered,
+        json!({"targets": [{"id": "p-598", "name": "Project 598"}]})
+    );
+    // An API that can't answer doesn't stop a typed project.
+    for unknown in ["unknown-0002", "example.com:legacy-1"] {
+        let answered = app.ok("targets", "targetsResult", typed(unknown)).await?;
+        assert_eq!(
+            answered,
+            json!({"targets": [{"id": unknown, "name": unknown}]})
+        );
+    }
+
+    let parts = [
+        quoted(USER_EMAIL, MAX_QUOTED_CHARS),
+        "my-project-123456".to_owned(),
+    ];
+    for refused in [
+        "locked-zz1",
+        "invalid-zz2",
+        "zz\n3",
+        "zz\t4",
+        "zz 5",
+        "zz\u{1b}6",
+        "zz\u{202e}7",
+        "zz\u{200b}8",
+        "zz\u{e9}9",
+        ".",
+        "..",
+        " ",
+    ] {
+        let error = app
+            .error("targets", typed(refused), "invalidParams")
+            .await?;
+        let message = at(&error, "/message");
+        let message = message.as_str().ok_or("no message")?;
+        assert!(
+            parts.iter().all(|part| message.contains(part)) && !message.contains("zz"),
+            "{refused:?}: {message}"
+        );
+    }
     Ok(())
 }
 
