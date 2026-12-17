@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use crate::support::{
     App, BARE_TOKEN, CLOUD_PLATFORM, Grant, NOW, SA_ACCESS_TOKEN, SA_EMAIL, TestResult,
     USER_ACCESS_TOKEN, USER_ADC, USER_CLIENT_SECRET, USER_EMAIL, USER_REFRESH_TOKEN, at, detect,
-    env_value, google, rsa_key, sa_key,
+    env_value, gcloud_root, google, rsa_key, sa_key,
 };
 
 #[tokio::test]
@@ -56,6 +56,43 @@ async fn an_access_token_in_the_environment_is_found_with_its_expiry() -> TestRe
         Some("access_token")
     );
     assert_eq!(at(&env, "/expiresAt"), at(&identity, "/expiresAt"));
+    Ok(())
+}
+
+/// A project named by a variable or a gcloud configuration is output by the
+/// name Google gives it: empty, never its ID, when Google gives none or no
+/// project is chosen.
+#[tokio::test]
+async fn env_outputs_the_name_google_gives_the_project() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let root = gcloud_root(dir.path(), Some(USER_ADC))?;
+    let google = google();
+    google.project("nameless-1", "", None);
+    let token = ("GOOGLE_OAUTH_ACCESS_TOKEN", BARE_TOKEN);
+    let project = |id| ("GOOGLE_CLOUD_PROJECT", id);
+    let env_source = json!([{"kind": "env"}]);
+    let output = json!(["output"]);
+    for (vars, sources, name) in [
+        (vec![token, project("quota-5678")], &env_source, "Quota"),
+        (
+            vec![("CLOUDSDK_CONFIG", root.as_str())],
+            &json!([{"kind": "named", "name": "gcloud"}]),
+            "Sandbox",
+        ),
+        (vec![token, project("nameless-1")], &env_source, ""),
+        (vec![token, project("unknown-0002")], &env_source, ""),
+        (vec![token], &env_source, ""),
+    ] {
+        let mut app = App::start(&vars, &google)?;
+        app.configure(&dir.path().join("state")).await?;
+        app.ok("detect", "detectResult", detect(sources)).await?;
+        let env = app.ok("env", "envResult", json!({})).await?;
+        assert_eq!(
+            env_value(&env, "GOOGLE_CLOUD_PROJECT_NAME"),
+            Some((name, false, &output)),
+            "{vars:?}"
+        );
+    }
     Ok(())
 }
 

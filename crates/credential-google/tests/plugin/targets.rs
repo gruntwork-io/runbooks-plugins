@@ -229,6 +229,50 @@ async fn select_names_a_listed_project_and_env_follows_it() -> TestResult {
     Ok(())
 }
 
+/// A selected project is output by the raw name targets listed: empty, never
+/// its ID, when it listed none or never listed the project. It is shown
+/// without control characters, or by its ID when that leaves nothing.
+#[tokio::test]
+async fn a_project_is_shown_clean_and_output_raw() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let google = google();
+    google.project("nameless-1", "", None);
+    google.project("escape-1", "Red\u{1b}[31m", None);
+    google.project("control-1", "\u{1b}", None);
+    let mut app = App::start(&[("GOOGLE_OAUTH_ACCESS_TOKEN", BARE_TOKEN)], &google)?;
+    app.configure(dir.path()).await?;
+    app.ok("detect", "detectResult", detect(&json!([{"kind": "env"}])))
+        .await?;
+    let listed = app
+        .ok("targets", "targetsResult", json!({"level": "project"}))
+        .await?;
+    let escaped = json!({"id": "escape-1", "name": "Red[31m"});
+    assert!(
+        at(&listed, "/targets")
+            .as_array()
+            .is_some_and(|targets| targets.contains(&escaped)),
+        "{listed}"
+    );
+    for (project, shown, output) in [
+        ("quota-5678", "Quota", "Quota"),
+        ("nameless-1", "nameless-1", ""),
+        ("escape-1", "Red[31m", "Red\u{1b}[31m"),
+        ("control-1", "control-1", "\u{1b}"),
+        ("typed-0001", "typed-0001", ""),
+    ] {
+        let select = json!({"targets": {"project": project}});
+        let identity = app.ok("select", "selectResult", select).await?;
+        assert_eq!(at(&identity, "/targets/project/name"), shown, "{project}");
+        let env = app.ok("env", "envResult", json!({})).await?;
+        assert_eq!(
+            env_value(&env, "GOOGLE_CLOUD_PROJECT_NAME").map(|v| v.0),
+            Some(output),
+            "{project}"
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_pinned_project_cannot_be_changed_or_reached_without_access() -> TestResult {
     let dir = tempfile::tempdir()?;

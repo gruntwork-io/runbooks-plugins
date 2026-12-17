@@ -9,7 +9,7 @@ use runbooks_plugin_protocol::credential::{
     EnvValue, EnvValueToItem, ErrorKind, Identity, IdentityKind, IdentityWarningsItem, Pins,
     Requirement, Target,
 };
-use runbooks_plugin_transport::{MAX_QUOTED_CHARS, PluginError, listed, quoted};
+use runbooks_plugin_transport::{DisplayName, MAX_QUOTED_CHARS, PluginError, listed, quoted};
 use time::OffsetDateTime;
 
 use crate::api::{GoogleApi, TokenInfo};
@@ -33,6 +33,7 @@ const PROJECT_VARS: [&str; 3] = [
     "CLOUDSDK_CORE_PROJECT",
     "GOOGLE_PROJECT",
 ];
+const PROJECT_NAME_OUTPUT: &str = "GOOGLE_CLOUD_PROJECT_NAME";
 const ACCOUNT_VAR: &str = "CLOUDSDK_CORE_ACCOUNT";
 const REGION_VARS: [&str; 3] = [
     "GOOGLE_CLOUD_REGION",
@@ -51,7 +52,7 @@ pub(crate) fn names() -> Vec<String> {
         .iter()
         .chain(&ACCESS_TOKEN_VARS)
         .chain(&PROJECT_VARS)
-        .chain(&[ACCOUNT_VAR])
+        .chain(&[PROJECT_NAME_OUTPUT, ACCOUNT_VAR])
         .chain(&REGION_VARS)
         .chain(&ZONE_VARS)
         .chain(&[CONFIGURATION_VAR, AUTH_TYPE_OUTPUT])
@@ -159,9 +160,21 @@ pub(crate) enum ProjectChoice {
 /// The project runs use.
 #[derive(Clone, Debug)]
 pub(crate) struct ChosenProject {
-    pub(crate) target: Target,
+    pub(crate) id: String,
+    /// Absent when Google gave none.
+    pub(crate) display_name: Option<String>,
     /// Set when Google refused the principal the project.
     pub(crate) warning: Option<String>,
+}
+
+/// A project as a target, named by its ID when it has no display name to show.
+pub(crate) fn target(id: String, display_name: Option<&str>) -> Target {
+    Target {
+        name: display_name
+            .and_then(DisplayName::new)
+            .map_or_else(|| id.clone(), |name| name.to_string()),
+        id,
+    }
 }
 
 /// What proving a credential needs from the plugin.
@@ -297,10 +310,8 @@ impl<A: GoogleApi> Prover<'_, A> {
     ) -> Result<ChosenProject, PluginError> {
         match self.api.get_project(token, &id).await {
             Ok(project) => Ok(ChosenProject {
-                target: Target {
-                    name: project.display_name.unwrap_or_else(|| id.clone()),
-                    id,
-                },
+                id,
+                display_name: project.display_name,
                 warning: None,
             }),
             Err(error)
@@ -324,10 +335,8 @@ impl<A: GoogleApi> Prover<'_, A> {
                     )
                 });
                 Ok(ChosenProject {
-                    target: Target {
-                        name: id.clone(),
-                        id,
-                    },
+                    id,
+                    display_name: None,
                     warning,
                 })
             }
@@ -427,7 +436,10 @@ impl Session {
                 targets.insert(PROJECT.to_owned(), None);
             }
             ProjectChoice::Chosen(project) => {
-                targets.insert(PROJECT.to_owned(), Some(project.target.clone()));
+                targets.insert(
+                    PROJECT.to_owned(),
+                    Some(target(project.id.clone(), project.display_name.as_deref())),
+                );
                 project_warning = project.warning.as_ref();
             }
         }
@@ -466,9 +478,18 @@ impl Session {
             (Credential::Document(_), Some(path)) => set(&CREDENTIAL_FILE_VARS, path, File, BOTH),
             (Credential::Document(_), None) => {}
         }
-        if let ProjectChoice::Chosen(project) = &self.project {
-            set(&PROJECT_VARS, &project.target.id, Plain, BOTH);
-        }
+        let project_name = if let ProjectChoice::Chosen(project) = &self.project {
+            set(&PROJECT_VARS, &project.id, Plain, BOTH);
+            project.display_name.as_deref().unwrap_or_default()
+        } else {
+            ""
+        };
+        set(
+            &[PROJECT_NAME_OUTPUT],
+            project_name,
+            Plain,
+            &[EnvValueToItem::Output],
+        );
         if !self.principal.is_empty() {
             set(&[ACCOUNT_VAR], &self.principal, Plain, BOTH);
         }

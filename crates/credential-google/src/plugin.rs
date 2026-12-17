@@ -12,7 +12,7 @@ use runbooks_plugin_protocol::credential::{
     Choice, ConfigureParams, ConfigureResult, ConfigureResultCloud, DetectParams, DetectResult,
     EnvResult, ErrorKind, Field, Level, LevelChosen, LevelTyped, Method, MethodUnavailable,
     RequirementKind, SelectParams, SelectResult, SignInParams, SignInResult, SignOutResult, Source,
-    Target, TargetsParams, TargetsResult,
+    TargetsParams, TargetsResult,
 };
 use runbooks_plugin_transport::{
     CredentialPlugin, MAX_QUOTED_CHARS, OwnerOnly, PluginError, Prompts, listed, quoted,
@@ -120,14 +120,8 @@ impl<A> State<A> {
         let mut targets = params.targets;
         let chosen = match targets.remove(PROJECT) {
             Some(Some(id)) if !id.is_empty() => Some(ChosenProject {
-                target: Target {
-                    name: self
-                        .project_names
-                        .get(&id)
-                        .cloned()
-                        .unwrap_or_else(|| id.clone()),
-                    id,
-                },
+                display_name: self.project_names.get(&id).cloned(),
+                id,
                 warning: None,
             }),
             Some(None) => None,
@@ -143,10 +137,10 @@ impl<A> State<A> {
             .ok_or_else(|| PluginError::new(ErrorKind::NotSignedIn, "Sign in first."))?;
         let shown = |id: &str| quoted(id, MAX_QUOTED_CHARS);
         let refused = match (&session.pinned_project, &chosen) {
-            (Some(pinned), Some(project)) if project.target.id != *pinned => Some(format!(
+            (Some(pinned), Some(project)) if project.id != *pinned => Some(format!(
                 "The block pins project {}, so {} can't be selected.",
                 shown(pinned),
-                shown(&project.target.id)
+                shown(&project.id)
             )),
             (Some(pinned), None) => Some(format!(
                 "The block pins project {}: choose it.",
@@ -927,17 +921,13 @@ fn methods(
     ]
 }
 
-/// `project` as a target, unless it is pending deletion. Google lists those
-/// too; gcloud hides them.
-fn live_target(project: Project) -> Option<Target> {
+/// Whether `project` isn't pending deletion. Google lists those too; gcloud
+/// hides them.
+fn live(project: &Project) -> bool {
     project
         .state
         .as_deref()
         .is_none_or(|state| state == "ACTIVE")
-        .then(|| Target {
-            name: project.display_name.unwrap_or_else(|| project.id.clone()),
-            id: project.id,
-        })
 }
 
 /// The project whose ID or number was typed, checked as a pinned one is:
@@ -951,7 +941,7 @@ async fn typed_project<A: GoogleApi>(
     token: &Secret,
     typed: &str,
     principal: &str,
-) -> Result<Target, PluginError> {
+) -> Result<Project, PluginError> {
     let refused = || {
         invalid_params(format!(
             "Type the ID of a project {} can read, such as {EXAMPLE_PROJECT}.",
@@ -963,14 +953,12 @@ async fn typed_project<A: GoogleApi>(
         return Err(refused());
     }
     match api.get_project(token, id).await {
-        Ok(project) => Ok(Target {
-            name: project.display_name.unwrap_or_else(|| project.id.clone()),
-            id: project.id,
-        }),
+        Ok(project) => Ok(project),
         Err(error) if denies_project(&error) || rejects_argument(&error) => Err(refused()),
-        Err(_unanswered) => Ok(Target {
+        Err(_unanswered) => Ok(Project {
             id: id.to_owned(),
-            name: id.to_owned(),
+            display_name: None,
+            state: None,
         }),
     }
 }
@@ -988,11 +976,11 @@ async fn live_projects<A: GoogleApi>(
     api: &A,
     token: &Secret,
     origin: Origin,
-) -> Result<Vec<Target>, PluginError> {
-    let mut targets = Vec::new();
+) -> Result<Vec<Project>, PluginError> {
+    let mut projects = Vec::new();
     let mut page_token = None;
     for _page in 0..MAX_PAGES {
-        let size = (MAX_PROJECTS - targets.len()).min(PAGE_SIZE);
+        let size = (MAX_PROJECTS - projects.len()).min(PAGE_SIZE);
         let page = api
             .search_projects(
                 token,
@@ -1001,11 +989,11 @@ async fn live_projects<A: GoogleApi>(
             )
             .await
             .map_err(|error| api_error(&error, origin))?;
-        targets.extend(page.projects.into_iter().filter_map(live_target));
+        projects.extend(page.projects.into_iter().filter(live));
         page_token = page.next_page_token;
-        if page_token.is_none() || targets.len() >= MAX_PROJECTS {
-            targets.truncate(MAX_PROJECTS);
-            return Ok(targets);
+        if page_token.is_none() || projects.len() >= MAX_PROJECTS {
+            projects.truncate(MAX_PROJECTS);
+            return Ok(projects);
         }
     }
     Err(PluginError::new(
@@ -1183,21 +1171,24 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
         let session = self.session()?;
         let origin = Origin::of(&session.credential);
         let token = self.prover(&api).token(&session.credential).await?;
-        let targets = if let Some(typed) = params.typed {
+        let projects = if let Some(typed) = params.typed {
             vec![typed_project(&*api, &token, &String::from(typed), &session.principal).await?]
         } else {
-            let targets = live_projects(&*api, &token, origin).await?;
+            let projects = live_projects(&*api, &token, origin).await?;
             self.state().project_names.clear();
-            targets
+            projects
         };
         self.state().project_names.extend(
-            targets
+            projects
                 .iter()
-                .map(|target| (target.id.clone(), target.name.clone())),
+                .filter_map(|project| Some((project.id.clone(), project.display_name.clone()?))),
         );
         Ok(TargetsResult {
             more: None,
-            targets,
+            targets: projects
+                .into_iter()
+                .map(|project| session::target(project.id, project.display_name.as_deref()))
+                .collect(),
         })
     }
 

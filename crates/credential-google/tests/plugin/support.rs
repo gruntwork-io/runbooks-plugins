@@ -142,11 +142,12 @@ impl Google {
         self
     }
 
+    /// An empty `name` is none.
     pub(crate) fn project(&self, id: &str, name: &str, state: Option<&str>) -> &Self {
         self.with(|google| {
             google.projects.push(Project {
                 id: id.to_owned(),
-                display_name: Some(name.to_owned()),
+                display_name: Some(name.to_owned()).filter(|name| !name.is_empty()),
                 state: state.map(str::to_owned),
             });
         });
