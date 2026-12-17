@@ -136,7 +136,7 @@ mod tests {
     async fn a_ca_bundle_is_its_bytes_up_to_1_mib() -> Result<(), Box<dyn Error>> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("ca.pem");
-        let mut pem = [b"# Autorit\xe9\r\n".as_slice(), BEGIN, b"\r\n"].concat();
+        let mut pem = [b"# Autorit\xe9\r\n".as_slice(), BEGIN, b" \t\r\n"].concat();
         pem.resize(1024 * 1024, b'A');
         fs::write(&path, &pem)?;
         assert_eq!(read_ca_bundle(&path).await?, pem);
@@ -157,6 +157,19 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let indented = dir.path().join("indented.pem");
         fs::write(&indented, [b"x".as_slice(), BEGIN, b"\n"].concat())?;
+        let not_exact = [
+            ("followed.pem", [BEGIN, b"x\n"].concat()),
+            (
+                "space-indented.pem",
+                [b" ".as_slice(), BEGIN, b"\n"].concat(),
+            ),
+            (
+                "bom.pem",
+                [b"\xef\xbb\xbf".as_slice(), BEGIN, b"\n"].concat(),
+            ),
+            ("lowercase.pem", BEGIN.to_ascii_lowercase()),
+            ("nbsp.pem", [BEGIN, "\u{a0}\n".as_bytes()].concat()),
+        ];
         let empty = dir.path().join("empty.pem");
         fs::write(&empty, "")?;
         let missing = dir.path().join("missing.pem");
@@ -167,6 +180,15 @@ mod tests {
             (empty.as_path(), "holds no PEM certificate"),
         ] {
             assert_refused(read_ca_bundle(path).await.as_ref().err(), path, why);
+        }
+        for (name, pem) in not_exact {
+            let path = dir.path().join(name);
+            fs::write(&path, pem)?;
+            assert_refused(
+                read_ca_bundle(&path).await.as_ref().err(),
+                &path,
+                "holds no PEM certificate",
+            );
         }
         Ok(())
     }
