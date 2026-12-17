@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime};
 use aws_config::ecs::EcsCredentialsProvider;
 use aws_config::imds::credentials::ImdsCredentialsProvider;
 use aws_config::provider_config::ProviderConfig;
+use aws_sdk_account::operation::list_regions::ListRegionsError;
 use aws_sdk_account::types::RegionOptStatus;
 use aws_sdk_ssooidc::operation::create_token::CreateTokenError;
 use aws_sdk_sts::config::timeout::TimeoutConfig;
@@ -55,6 +56,9 @@ const DEFAULT_INTERVAL: Duration = Duration::from_secs(5);
 /// A guard against a listing that never ends: far more accounts or roles
 /// than anyone is given.
 const MAX_PAGES: usize = 1000;
+
+/// The most regions `ListRegions` gives a page.
+const MAX_REGIONS_PER_PAGE: i32 = 50;
 
 /// Calls AWS with the SDK's HTTPS client, built for the [`Network`].
 ///
@@ -142,6 +146,18 @@ impl SdkAws {
             .credentials_provider(sdk_credentials(credentials));
         config.set_endpoint_url(self.endpoint.clone());
         aws_sdk_sts::Client::from_conf(config.build())
+    }
+
+    fn account_client(
+        &self,
+        credentials: &AwsCredentials,
+        region: &Region,
+    ) -> aws_sdk_account::Client {
+        let mut config = aws_sdk_account::config::Builder::from(&self.shared)
+            .region(sdk_region(region))
+            .credentials_provider(sdk_credentials(credentials));
+        config.set_endpoint_url(self.endpoint.clone());
+        aws_sdk_account::Client::from_conf(config.build())
     }
 }
 
@@ -395,7 +411,7 @@ impl Aws for SdkAws {
                 return Ok(accounts);
             }
         }
-        Err(too_many_pages("ListAccounts", self.max_pages))
+        Err(too_many_pages(Service::Sso, "ListAccounts", self.max_pages))
     }
 
     async fn sso_roles(
@@ -428,7 +444,11 @@ impl Aws for SdkAws {
                 return Ok(roles);
             }
         }
-        Err(too_many_pages("ListAccountRoles", self.max_pages))
+        Err(too_many_pages(
+            Service::Sso,
+            "ListAccountRoles",
+            self.max_pages,
+        ))
     }
 
     async fn role_credentials(
@@ -485,11 +505,8 @@ impl Aws for SdkAws {
         target: &Region,
         region: &Region,
     ) -> Result<bool, AwsError> {
-        let mut config = aws_sdk_account::config::Builder::from(&self.shared)
-            .region(sdk_region(region))
-            .credentials_provider(sdk_credentials(credentials));
-        config.set_endpoint_url(self.endpoint.clone());
-        let answer = aws_sdk_account::Client::from_conf(config.build())
+        let answer = self
+            .account_client(credentials, region)
             .get_region_opt_status()
             .region_name(target.as_str())
             .send()
@@ -505,6 +522,42 @@ impl Aws for SdkAws {
         Ok(matches!(
             status,
             RegionOptStatus::Enabled | RegionOptStatus::EnabledByDefault
+        ))
+    }
+
+    async fn enabled_regions(
+        &self,
+        credentials: &AwsCredentials,
+        region: &Region,
+    ) -> Result<Vec<Region>, AwsError> {
+        let account = self.account_client(credentials, region);
+        let mut regions = Vec::new();
+        let mut next_token = None;
+        for _page in 0..self.max_pages {
+            let page = account
+                .list_regions()
+                .max_results(MAX_REGIONS_PER_PAGE)
+                .region_opt_status_contains(RegionOptStatus::Enabled)
+                .region_opt_status_contains(RegionOptStatus::EnabledByDefault)
+                .set_next_token(next_token)
+                .send()
+                .await
+                .map_err(|error| classify_list_regions(&error))?;
+            regions.extend(
+                page.regions()
+                    .iter()
+                    .filter_map(|region| region.region_name())
+                    .filter_map(|name| Region::parse(name).ok()),
+            );
+            next_token = page.next_token().map(str::to_owned);
+            if next_token.is_none() {
+                return Ok(regions);
+            }
+        }
+        Err(too_many_pages(
+            Service::Account,
+            "ListRegions",
+            self.max_pages,
         ))
     }
 
@@ -559,9 +612,9 @@ fn seconds(value: i32) -> Option<Duration> {
         .map(Duration::from_secs)
 }
 
-fn too_many_pages(operation: &str, max_pages: usize) -> AwsError {
+fn too_many_pages(service: Service, operation: &str, max_pages: usize) -> AwsError {
     AwsError::new(
-        Service::Sso,
+        service,
         AwsErrorKind::Unexpected,
         format!("{operation} kept paging past {max_pages} pages"),
     )
@@ -661,6 +714,18 @@ where
         ),
     };
     AwsError::new(service, kind, detail)
+}
+
+/// [`classify`], but an `AccessDeniedException` is `Denied`.
+fn classify_list_regions(error: &SdkError<ListRegionsError>) -> AwsError {
+    let mut failed = classify(Service::Account, error);
+    if error
+        .as_service_error()
+        .is_some_and(ListRegionsError::is_access_denied_exception)
+    {
+        failed.kind = AwsErrorKind::Denied;
+    }
+    failed
 }
 
 fn kind_of_code(code: &str, server_error: bool) -> AwsErrorKind {
@@ -1524,6 +1589,140 @@ mod tests {
             account.requests(),
             vec!["/getRegionOptStatus with AKIATEST for account in us-east-1"; asked.len()]
         );
+        Ok(())
+    }
+
+    /// Account's `ListRegions` answers, as
+    /// <https://docs.aws.amazon.com/accounts/latest/reference/API_ListRegions.html>
+    /// documents them: two pages, the first with a region without a name and
+    /// names that are not regions, to a request for the enabled regions, 50 a
+    /// page, of the keys' own account.
+    fn listed_regions(target: &str, body: &str) -> String {
+        let first = serde_json::json!({
+            "MaxResults": 50,
+            "RegionOptStatusContains": ["ENABLED", "ENABLED_BY_DEFAULT"],
+        });
+        let second = serde_json::json!({
+            "MaxResults": 50,
+            "NextToken": "more",
+            "RegionOptStatusContains": ["ENABLED", "ENABLED_BY_DEFAULT"],
+        });
+        let first_page = serde_json::json!({
+            "NextToken": "more",
+            "Regions": [
+                {"RegionName": "us-east-1", "RegionOptStatus": "ENABLED_BY_DEFAULT"},
+                {"RegionOptStatus": "ENABLED"},
+                {"RegionName": "Foo Bar", "RegionOptStatus": "ENABLED"},
+                {"RegionName": "us-east-1\u{1b}", "RegionOptStatus": "ENABLED"},
+                {"RegionName": format!("us-{}-1", "a".repeat(295)), "RegionOptStatus": "ENABLED"},
+            ],
+        });
+        match serde_json::from_str::<serde_json::Value>(body) {
+            Ok(asked) if target == "/listRegions" && asked == first => {
+                json(200, None, &first_page.to_string())
+            }
+            Ok(asked) if target == "/listRegions" && asked == second => json(
+                200,
+                None,
+                r#"{"Regions":[{"RegionName":"ap-east-1","RegionOptStatus":"ENABLED"}]}"#,
+            ),
+            _ => json(400, Some("ValidationException"), "{}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_enabled_regions_are_every_pages_region_names() -> TestResult {
+        let account = FakeSso::start(listed_regions)?;
+        let regions = account
+            .aws
+            .enabled_regions(&signing_keys(), &Region::parse("us-east-1")?)
+            .await?;
+        assert_eq!(
+            regions.iter().map(Region::as_str).collect::<Vec<_>>(),
+            ["us-east-1", "ap-east-1"]
+        );
+        assert_eq!(
+            account.requests(),
+            ["/listRegions with AKIATEST for account in us-east-1"; 2]
+        );
+        Ok(())
+    }
+
+    /// The keys work, but AWS denies account:ListRegions.
+    #[tokio::test]
+    async fn a_region_list_the_keys_may_not_ask_for_is_denied() -> TestResult {
+        let account = FakeSso::start(|_target, _body| {
+            json(
+                403,
+                Some("AccessDeniedException"),
+                r#"{"message":"User: arn:aws:iam::123456789012:user/someone is not authorized to perform: account:ListRegions"}"#,
+            )
+        })?;
+        let error = account
+            .aws
+            .enabled_regions(&signing_keys(), &Region::parse("us-east-1")?)
+            .await
+            .err()
+            .ok_or("listed")?;
+        assert_eq!(
+            (error.service, error.kind, error.detail.as_str()),
+            (
+                Service::Account,
+                AwsErrorKind::Denied,
+                "AccessDeniedException: \"User: arn:aws:iam::123456789012:user/someone is not authorized to perform: account:ListRegions\""
+            )
+        );
+        Ok(())
+    }
+
+    /// Keys AWS does not know are refused, not denied.
+    #[tokio::test]
+    async fn a_region_list_with_unknown_keys_is_refused() -> TestResult {
+        let account = FakeSso::start(|_target, _body| {
+            json(
+                403,
+                Some("UnrecognizedClientException"),
+                r#"{"message":"The security token included in the request is invalid."}"#,
+            )
+        })?;
+        let error = account
+            .aws
+            .enabled_regions(&signing_keys(), &Region::parse("us-east-1")?)
+            .await
+            .err()
+            .ok_or("listed")?;
+        assert_eq!(
+            (error.service, error.kind, error.detail.as_str()),
+            (
+                Service::Account,
+                AwsErrorKind::Refused,
+                "UnrecognizedClientException: \"The security token included in the request is invalid.\""
+            )
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_region_list_that_never_ends_stops_at_the_page_cap() -> TestResult {
+        let mut account = FakeSso::start(|_target, _body| {
+            json(200, None, r#"{"NextToken":"more","Regions":[]}"#)
+        })?;
+        account.aws.max_pages = 3;
+        let error = account
+            .aws
+            .enabled_regions(&signing_keys(), &Region::parse("us-east-1")?)
+            .await
+            .err()
+            .ok_or("listed")?;
+        assert_eq!(
+            (error.service, error.kind, error.detail.as_str()),
+            (
+                Service::Account,
+                AwsErrorKind::Unexpected,
+                "ListRegions kept paging past 3 pages"
+            )
+        );
+        assert_eq!(account.requests().len(), 3);
         Ok(())
     }
 

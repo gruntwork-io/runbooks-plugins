@@ -58,6 +58,11 @@
 //!   web identity. A session detected again from the block's own saved
 //!   values, as a resumed one is, answers `credentials` as `AWS_AUTH_TYPE`
 //!   and the IAM alias, else empty, as `AWS_ACCOUNT_NAME`.
+//! - **Choices**: `region`, the regions the account of the run's keys has
+//!   enabled, by name, from Account `ListRegions` in the home region of the
+//!   run region's partition. It takes no parent. Before a sign-in, or before
+//!   an IAM Identity Center role is chosen, `notSignedIn`. When AWS denies
+//!   `account:ListRegions`, `accessDenied`.
 //!
 //! [`AwsPlugin`] answers the protocol; [`Aws`] is everything it asks AWS.
 

@@ -130,6 +130,10 @@ struct FakeAws {
     regions: HashMap<String, Result<bool, AwsError>>,
     /// Every `GetRegionOptStatus`, as "<region> with <key> in <region>".
     region_checks: Arc<Mutex<Vec<String>>>,
+    /// `ListRegions`' answer. None listed when not named.
+    region_list: Option<Result<Vec<Region>, AwsError>>,
+    /// Every `ListRegions`, as "<key> in <region>".
+    region_lists: Arc<Mutex<Vec<String>>>,
     /// The network of the last `configure` the real client accepted.
     network: Arc<Mutex<Option<Network>>>,
     /// What each credential source answers. Unreachable when not named.
@@ -289,6 +293,22 @@ impl FakeAws {
 
     fn region_checks(&self) -> Vec<String> {
         lock(&self.region_checks).clone()
+    }
+
+    /// `ListRegions` answers these regions, or fails.
+    fn lists_regions(mut self, answer: Result<&[&str], AwsError>) -> Result<Self, Box<dyn Error>> {
+        self.region_list = Some(match answer {
+            Ok(names) => Ok(names
+                .iter()
+                .map(|name| Region::parse(name))
+                .collect::<Result<_, _>>()?),
+            Err(error) => Err(error),
+        });
+        Ok(self)
+    }
+
+    fn region_lists(&self) -> Vec<String> {
+        lock(&self.region_lists).clone()
     }
 
     fn record(&self, entry: String) {
@@ -541,6 +561,15 @@ impl Aws for FakeAws {
                 .cloned()
                 .unwrap_or(Ok(true)),
         )
+    }
+
+    fn enabled_regions(
+        &self,
+        credentials: &AwsCredentials,
+        region: &Region,
+    ) -> impl Future<Output = Result<Vec<Region>, AwsError>> + Send {
+        lock(&self.region_lists).push(format!("{} in {region}", credentials.access_key_id));
+        future::ready(self.region_list.clone().unwrap_or(Ok(Vec::new())))
     }
 
     fn source_credentials(
@@ -864,6 +893,7 @@ async fn configure_offers_static_keys_the_levels_and_every_name_it_sets_or_keeps
         .filter_map(|l| l["name"].as_str())
         .collect();
     assert_eq!(levels, ["account", "role"]);
+    assert_eq!(at(&result, "/choiceLists"), json!(["region"]));
 
     let credentials = result
         .get("methods")
@@ -1720,6 +1750,98 @@ async fn detected_keys_in_a_region_not_enabled_warn() -> TestResult {
         at(&response, "/result/identity/warnings"),
         json!([{"message": "Region ap-east-1 is not enabled for this AWS account"}]),
         "{response}"
+    );
+    Ok(())
+}
+
+// choices.
+
+/// Asked in the partition's home region with the run's keys.
+#[tokio::test]
+async fn the_region_list_is_the_regions_aws_lists_for_the_runs_keys_by_label() -> TestResult {
+    let aws = FakeAws::default()
+        .caller("AKIAKEYS", ACCOUNT, ROLE_ARN)?
+        .lists_regions(Ok(&["us-gov-west-1", "us-gov-east-1"]))?;
+    let mut app = App::start(aws.clone(), Environment::default()).await?;
+    app.ok(
+        "signIn",
+        keys_sign_in("AKIAKEYS", &[("defaultRegion", "us-gov-east-1")])?,
+        "signInResult",
+    )
+    .await?;
+    let listed = app
+        .ok("choices", json!({"list": "region"}), "choicesResult")
+        .await?;
+    assert_eq!(
+        listed,
+        json!({"choices": [
+            {"value": "us-gov-east-1", "label": "us-gov-east-1"},
+            {"value": "us-gov-west-1", "label": "us-gov-west-1"},
+        ]})
+    );
+    assert_eq!(aws.region_lists(), ["AKIAKEYS in us-gov-west-1"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_region_list_needs_a_live_sign_in() -> TestResult {
+    let aws = FakeAws::default().caller("ASIA", ACCOUNT, ROLE_ARN)?;
+    let env = environment(&[
+        ("AWS_ACCESS_KEY_ID", "ASIA"),
+        ("AWS_SECRET_ACCESS_KEY", SECRET),
+        ("AWS_CREDENTIAL_EXPIRATION", "2026-11-24T17:59:59Z"),
+    ]);
+    let mut app = App::start(aws.clone(), env).await?;
+    app.fails("choices", json!({"list": "region"}), "notSignedIn")
+        .await?;
+    let response = app.detect(json!([{"kind": "env"}]), json!({})).await?;
+    assert_eq!(at(&response, "/result/found"), true, "{response}");
+    app.fails("choices", json!({"list": "region"}), "expired")
+        .await?;
+    assert_eq!(aws.region_lists(), Vec::<String>::new());
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_region_list_takes_no_parent() -> TestResult {
+    let mut app = App::start(FakeAws::default(), Environment::default()).await?;
+    let error = app
+        .fails(
+            "choices",
+            json!({"list": "region", "parent": "us-east-1"}),
+            "invalidParams",
+        )
+        .await?;
+    assert!(
+        at(&error, "/message")
+            .as_str()
+            .ok_or("message")?
+            .contains("takes no parent"),
+        "{error}"
+    );
+    Ok(())
+}
+
+/// The keys work: AWS denies only the list.
+#[tokio::test]
+async fn a_region_list_aws_denies_is_access_denied() -> TestResult {
+    let aws = FakeAws::default()
+        .caller("AKIAKEYS", ACCOUNT, ROLE_ARN)?
+        .lists_regions(Err(AwsError::new(
+            Service::Account,
+            AwsErrorKind::Denied,
+            "AccessDeniedException",
+        )))?;
+    let mut app = App::start(aws, Environment::default()).await?;
+    app.ok("signIn", keys_sign_in("AKIAKEYS", &[])?, "signInResult")
+        .await?;
+    let error = app
+        .fails("choices", json!({"list": "region"}), "accessDenied")
+        .await?;
+    assert_eq!(
+        at(&error, "/message"),
+        "AWS denied account:ListRegions (AccessDeniedException): a region typed in still works",
+        "{error}"
     );
     Ok(())
 }

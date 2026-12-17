@@ -266,7 +266,8 @@ pub(crate) fn sso_error(error: &AwsError, doing: &str) -> PluginError {
                 "IAM Identity Center refused {doing} ({detail}): check that you are assigned it, or sign in again"
             ),
         ),
-        AwsErrorKind::Unavailable
+        AwsErrorKind::Denied
+        | AwsErrorKind::Unavailable
         | AwsErrorKind::Network
         | AwsErrorKind::TimedOut
         | AwsErrorKind::Tls

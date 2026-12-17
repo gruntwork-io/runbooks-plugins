@@ -7,9 +7,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use runbooks_plugin_protocol::credential::EnvValueKind::{Plain, Sensitive};
 use runbooks_plugin_protocol::credential::{
-    ConfigureParams, ConfigureResult, DetectParams, DetectResult, EnvResult, EnvValue,
-    EnvValueToItem, ErrorKind, Identity, IdentityWarningsItem, Requirement, SelectParams,
-    SelectResult, SignInParams, SignInResult, SignOutResult, Target, TargetsParams, TargetsResult,
+    Choice, ChoicesParams, ChoicesResult, ConfigureParams, ConfigureResult, DetectParams,
+    DetectResult, EnvResult, EnvValue, EnvValueToItem, ErrorKind, Identity, IdentityWarningsItem,
+    Requirement, SelectParams, SelectResult, SignInParams, SignInResult, SignOutResult, Target,
+    TargetsParams, TargetsResult,
 };
 use runbooks_plugin_transport::{
     CredentialPlugin, DisplayName, MAX_QUOTED_CHARS, PluginError, Prompts, quoted, read_ca_bundle,
@@ -21,7 +22,10 @@ use time::format_description::well_known::Rfc3339;
 use tokio::fs;
 use tokio::io::AsyncReadExt;
 
-use crate::aws::{Aws, AwsCredentials, Network, NetworkError, Os, SsoAccount, read_profiles};
+use crate::aws::{
+    Aws, AwsCredentials, AwsError, AwsErrorKind, Network, NetworkError, Os, SsoAccount,
+    read_profiles,
+};
 use crate::credential::{Credential, WebIdentity};
 use crate::detect::{
     AWS_ACCESS_KEY_ID, AWS_CREDENTIAL_EXPIRATION, AWS_DEFAULT_REGION, AWS_REGION,
@@ -625,6 +629,35 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
             Err(e) => Err(e),
         }
     }
+
+    /// The session's keys, fresh ones when due, unless they have expired.
+    async fn live(&self) -> Result<Ready, PluginError> {
+        let (generation, session) = self.current();
+        let ready = match session {
+            Session::Ready(ready) => self.refreshed(generation, *ready).await?,
+            Session::Choosing(_) => {
+                return Err(PluginError::new(
+                    ErrorKind::NotSignedIn,
+                    "signed in to IAM Identity Center, but no role is chosen yet: choose an account and role first",
+                ));
+            }
+            Session::SignedOut => return Err(not_signed_in()),
+        };
+        if let Some(expired) = ready
+            .credentials
+            .expires_at
+            .filter(|at| *at <= self.clock.now())
+        {
+            let at = expired
+                .format(&Rfc3339)
+                .unwrap_or_else(|_| expired.to_string());
+            return Err(PluginError::new(
+                ErrorKind::Expired,
+                format!("the AWS credentials expired at {at}: sign in again"),
+            ));
+        }
+        Ok(ready)
+    }
 }
 
 /// AWS has no requirement kinds: a request that names one is refused.
@@ -651,6 +684,20 @@ fn assuming(role_arn: &str, home: &Region) -> String {
         "assuming role {} in {home}",
         quoted(role_arn, MAX_QUOTED_CHARS)
     )
+}
+
+/// `ListRegions` failing. Keys it denies still work.
+fn region_list_error(error: &AwsError, home: &Region) -> PluginError {
+    if error.kind == AwsErrorKind::Denied {
+        return PluginError::new(
+            ErrorKind::AccessDenied,
+            format!(
+                "AWS denied account:ListRegions ({}): a region typed in still works",
+                error.detail
+            ),
+        );
+    }
+    error::aws(error, &format!("listing the account's regions in {home}"))
 }
 
 /// The OIDC token in a web identity's file, without the whitespace around
@@ -742,7 +789,12 @@ impl<A: Aws, C: Clock> CredentialPlugin for AwsPlugin<A, C> {
             default_region,
             profiles,
         }));
-        Ok(methods::describe(&choices))
+        methods::describe(&choices).map_err(|error| {
+            PluginError::new(
+                ErrorKind::Internal,
+                format!("a choices list's name is {error}"),
+            )
+        })
     }
 
     /// Tries each source in order and keeps the first credential AWS accepts
@@ -900,30 +952,37 @@ impl<A: Aws, C: Clock> CredentialPlugin for AwsPlugin<A, C> {
         Ok(SelectResult(identity))
     }
 
-    async fn env(&self) -> Result<EnvResult, PluginError> {
-        let (generation, session) = self.current();
-        let ready = match session {
-            Session::Ready(ready) => self.refreshed(generation, *ready).await?,
-            Session::Choosing(_) => {
-                return Err(PluginError::new(
-                    ErrorKind::NotSignedIn,
-                    "signed in to IAM Identity Center, but no role is chosen yet: choose an account and role first",
-                ));
-            }
-            Session::SignedOut => return Err(not_signed_in()),
-        };
-        let expires_at = ready.credentials.expires_at;
-        if let Some(expired) = expires_at.filter(|at| *at <= self.clock.now()) {
-            let at = expired
-                .format(&Rfc3339)
-                .unwrap_or_else(|_| expired.to_string());
-            return Err(PluginError::new(
-                ErrorKind::Expired,
-                format!("the AWS credentials expired at {at}: sign in again"),
-            ));
+    /// The `region` list: the regions the account of the run's keys has
+    /// enabled, asked in the partition's home region.
+    async fn choices(&self, params: ChoicesParams) -> Result<ChoicesResult, PluginError> {
+        if params.parent.is_some() {
+            return Err(invalid_params(&"the region list takes no parent"));
         }
+        let ready = self.live().await?;
+        let home = ready.region.partition_home();
+        let regions = self
+            .configured()?
+            .aws
+            .enabled_regions(&ready.credentials, &home)
+            .await
+            .map_err(|e| region_list_error(&e, &home))?;
+        let mut choices: Vec<Choice> = regions
+            .iter()
+            .map(|region| Choice {
+                value: region.as_str().to_owned(),
+                label: region.as_str().to_owned(),
+                detail: None,
+                unavailable: None,
+            })
+            .collect();
+        choices.sort_by(|a, b| a.label.cmp(&b.label));
+        Ok(ChoicesResult { choices })
+    }
+
+    async fn env(&self) -> Result<EnvResult, PluginError> {
+        let ready = self.live().await?;
         Ok(EnvResult {
-            expires_at: expires_at.map(Into::into),
+            expires_at: ready.credentials.expires_at.map(Into::into),
             values: env_values(&ready)?,
         })
     }

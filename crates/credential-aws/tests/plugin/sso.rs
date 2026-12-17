@@ -275,6 +275,63 @@ async fn a_pinned_account_and_role_are_signed_in_to_directly() -> TestResult {
     Ok(())
 }
 
+/// There are no keys to list regions with until a role is chosen.
+#[tokio::test(start_paused = true)]
+async fn the_region_list_waits_for_a_role_to_be_chosen() -> TestResult {
+    let aws = FakeAws::default().polls(vec![Ok(approved())]).account(
+        ACCOUNT,
+        "Production",
+        &["deploy", "admin"],
+    )?;
+    let mut app = paused(aws.clone()).await?;
+    app.ok("signIn", sso_sign_in(&json!({})), "signInResult")
+        .await?;
+    let error = app
+        .fails("choices", json!({"list": "region"}), "notSignedIn")
+        .await?;
+    assert!(
+        message(&error)?.contains("choose an account and role"),
+        "{error}"
+    );
+    assert_eq!(aws.region_lists(), Vec::<String>::new());
+    Ok(())
+}
+
+/// Two lists asked together each get the region list, asked with the
+/// role's fresh keys once its keys are due.
+#[tokio::test(start_paused = true)]
+async fn region_lists_asked_together_each_use_a_roles_fresh_keys() -> TestResult {
+    let aws = FakeAws::default()
+        .polls(vec![Ok(approved())])
+        .account(ACCOUNT, "Production", &["deploy"])?
+        .role_keys(
+            ACCOUNT,
+            "deploy",
+            vec![
+                Ok(keys("ASIAOLD", IN_TWO_MINUTES)),
+                Ok(keys("ASIANEW", IN_AN_HOUR)),
+                Ok(keys("ASIANEW", IN_AN_HOUR)),
+            ],
+        )
+        .caller("ASIAOLD", ACCOUNT, SSO_ARN)?
+        .lists_regions(Ok(&["us-east-1"]))?;
+    let mut app = paused(aws.clone()).await?;
+    app.ok("signIn", sso_sign_in(&json!({})), "signInResult")
+        .await?;
+    let first = app.send("choices", json!({"list": "region"})).await?;
+    let second = app.send("choices", json!({"list": "region"})).await?;
+    for id in [first, second] {
+        let response = app.response(id).await?;
+        assert_eq!(
+            at(&response, "/result"),
+            json!({"choices": [{"value": "us-east-1", "label": "us-east-1"}]}),
+            "{response}"
+        );
+    }
+    assert_eq!(aws.region_lists(), ["ASIANEW in us-east-1"; 2]);
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn with_a_choice_the_person_picks_an_account_then_a_role() -> TestResult {
     let aws = FakeAws::default()

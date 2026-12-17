@@ -3,10 +3,10 @@
 
 use std::collections::HashMap;
 
-use runbooks_plugin_protocol::PROTOCOL_VERSION;
 use runbooks_plugin_protocol::credential::{
     Choice, ConfigureResult, ConfigureResultCloud, Field, Level, LevelChosen, Method,
 };
+use runbooks_plugin_protocol::{MaxChars, PROTOCOL_VERSION, TooLong};
 
 use crate::detect::{
     AWS_ACCESS_KEY_ID, AWS_CREDENTIAL_EXPIRATION, AWS_DEFAULT_REGION, AWS_REGION,
@@ -53,6 +53,8 @@ pub(crate) const SSO_START_URL: &str = "ssoStartUrl";
 pub(crate) const SSO_REGION: &str = "ssoRegion";
 /// A profile in the shared AWS config and credentials files.
 pub(crate) const PROFILE: &str = "profile";
+/// The `choices` list of the regions the account of the run's keys has enabled.
+const REGION_LIST: &str = "region";
 
 /// The sign-in methods: the block's tabs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,7 +154,7 @@ impl SignInMethod {
 }
 
 /// The answer to `configure`. `profiles` are the [`PROFILE`] field's choices.
-pub(crate) fn describe(profiles: &[Choice]) -> ConfigureResult {
+pub(crate) fn describe(profiles: &[Choice]) -> Result<ConfigureResult, TooLong> {
     let level = |name: &str, label: &str| Level {
         chosen: LevelChosen::AfterSignIn,
         label: label.to_owned(),
@@ -161,8 +163,8 @@ pub(crate) fn describe(profiles: &[Choice]) -> ConfigureResult {
         reach: None,
         typed: None,
     };
-    ConfigureResult {
-        choice_lists: Vec::new(),
+    Ok(ConfigureResult {
+        choice_lists: vec![MaxChars::try_from(REGION_LIST.to_owned())?],
         cloud: Some(ConfigureResultCloud::Aws),
         driver_version: env!("CARGO_PKG_VERSION").to_owned(),
         levels: vec![level(ACCOUNT, "AWS account"), level(ROLE, "Role")],
@@ -198,7 +200,7 @@ pub(crate) fn describe(profiles: &[Choice]) -> ConfigureResult {
         protocol_version: PROTOCOL_VERSION.to_owned(),
         requirements: Vec::new(),
         sources: Vec::new(),
-    }
+    })
 }
 
 /// Longer than any access portal URL.
