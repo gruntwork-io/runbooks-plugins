@@ -5,6 +5,8 @@
 mod id_token_proxy;
 #[path = "common/scripted_az.rs"]
 mod scripted_az;
+#[path = "common/warm_up.rs"]
+mod warm_up;
 
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -881,7 +883,9 @@ async fn an_id_token_request_never_goes_through_the_environments_proxy() -> Test
     proxy.answer("200 OK", json!({"value": SECRET}).to_string());
     let scripted = ScriptedAz::new()?;
     let state = tempfile::tempdir()?;
-    let mut plugin = Command::new(env!("CARGO_BIN_EXE_runbooks-credential-azure"))
+    let binary = Path::new(env!("CARGO_BIN_EXE_runbooks-credential-azure"));
+    warm_up::start(binary)?;
+    let mut plugin = Command::new(binary)
         .env_clear()
         .envs(std::env::var_os("SystemRoot").map(|root| ("SystemRoot", root)))
         .env("PATH", scripted.program().parent().ok_or("no script dir")?)
