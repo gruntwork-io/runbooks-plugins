@@ -770,7 +770,8 @@ fn values_of(env: &Value) -> Result<HashMap<String, Delivered>, Box<dyn Error>> 
     Ok(out)
 }
 
-/// Every `env` result has each identity name, not sensitive, even when empty.
+/// Every `env` result has each identity name, not sensitive, even when empty,
+/// and one of the four auth types.
 fn assert_identity_names(method: &str, response: &Value) -> TestResult {
     let Some(env) = response.get("result").filter(|_| method == "env") else {
         return Ok(());
@@ -786,6 +787,14 @@ fn assert_identity_names(method: &str, response: &Value) -> TestResult {
         let sensitive = values.get(name).map(|(_, sensitive, _)| *sensitive);
         assert_eq!(sensitive, Some(false), "{name}");
     }
+    let auth = values.get("AWS_AUTH_TYPE").map(|(auth, ..)| auth.as_str());
+    assert!(
+        matches!(
+            auth,
+            Some("credentials" | "sso" | "profile" | "web_identity")
+        ),
+        "{auth:?}"
+    );
     Ok(())
 }
 
@@ -1144,6 +1153,7 @@ async fn detect_finds_env_keys_and_checks_them_in_the_partition_of_their_region(
     assert_valid("detectResult", result)?;
     assert_eq!(result["found"], true, "{response}");
     assert_eq!(result["source"], "env");
+    assert_eq!(at(result, "/identity/method"), "env");
     assert_eq!(at(result, "/identity/principal"), ROLE_ARN);
     assert_eq!(at(result, "/identity/kind"), "role");
     assert_eq!(at(result, "/identity/targets/account/id"), ACCOUNT);
@@ -1182,7 +1192,10 @@ async fn detect_finds_env_keys_and_checks_them_in_the_partition_of_their_region(
         values.get("AWS_DEFAULT_REGION"),
         Some(&("us-gov-east-1".to_owned(), false, vec!["env".to_owned()]))
     );
-    assert_identity_values(&env, [ACCOUNT, "sandbox", ROLE_ARN, "deploy", "env"])?;
+    assert_identity_values(
+        &env,
+        [ACCOUNT, "sandbox", ROLE_ARN, "deploy", "credentials"],
+    )?;
     assert_eq!(values.len(), 10);
     Ok(())
 }
@@ -1263,6 +1276,10 @@ async fn a_prefixed_source_reads_only_its_own_names_and_an_unset_region_is_us_ea
         "AKIAPROD"
     );
     assert_eq!(values.get("AWS_REGION").ok_or("no region")?.0, "us-east-1");
+    assert_eq!(
+        values.get("AWS_AUTH_TYPE").ok_or("no auth type")?.0,
+        "credentials"
+    );
     // No session token: the output is empty and the variable unset.
     assert_eq!(
         values.get("AWS_SESSION_TOKEN"),
@@ -1296,9 +1313,11 @@ async fn detect_reads_an_earlier_blocks_values() -> TestResult {
     );
     let env = app.ok("env", json!({}), "envResult").await?;
     assert_eq!(at(&env, "/expiresAt"), "2026-11-24T19:00:00Z");
+    let values = values_of(&env)?;
+    assert_eq!(values.get("AWS_REGION").ok_or("no region")?.0, "eu-west-1");
     assert_eq!(
-        values_of(&env)?.get("AWS_REGION").ok_or("no region")?.0,
-        "eu-west-1"
+        values.get("AWS_AUTH_TYPE").ok_or("no auth type")?.0,
+        "credentials"
     );
     Ok(())
 }

@@ -20,9 +20,6 @@ use crate::credential::{Credential, WebIdentity, default_session_name};
 use crate::detect::{AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN, Environment};
 use crate::secret::Secret;
 
-/// The method a profile's identity names.
-pub(crate) const METHOD: &str = "profile";
-
 /// How a profile's keys are got.
 #[derive(Clone, Debug)]
 pub(crate) struct Plan {

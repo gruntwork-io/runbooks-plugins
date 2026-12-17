@@ -13,10 +13,8 @@ use tokio::time::{Instant, sleep};
 use crate::aws::{Aws, AwsError, AwsErrorKind, SsoAccount, SsoToken, TokenPoll};
 use crate::error;
 use crate::identity::{ACCOUNT, AccountId, Pins};
+use crate::methods::SignInMethod;
 use crate::region::Region;
-
-/// The method an SSO identity names.
-pub(crate) const METHOD: &str = "sso";
 
 /// What RFC 8628 adds to the polling interval for each `slow_down`.
 const SLOW_DOWN_STEP: Duration = Duration::from_secs(5);
@@ -64,7 +62,7 @@ impl SsoLogin {
         Identity {
             expires_at: self.expires_at.map(Into::into),
             kind: IdentityKind::User,
-            method: METHOD.to_owned(),
+            method: SignInMethod::Sso.name().to_owned(),
             principal: self.start_url.clone(),
             targets,
             warnings: Vec::new(),

@@ -1170,7 +1170,7 @@ async fn a_new_process_takes_back_the_role_keys_the_block_saved() -> TestResult 
             "{field}"
         );
     }
-    // Detected, not signed in: the source names the auth type, and the
+    // Detected, not signed in: saved keys are `credentials`, and the
     // account takes its IAM alias, as the SSO account name is not saved.
     let mut expected = given.clone();
     let listed = expected
@@ -1178,7 +1178,7 @@ async fn a_new_process_takes_back_the_role_keys_the_block_saved() -> TestResult 
         .and_then(Value::as_array_mut)
         .ok_or("values")?;
     for (name, was, now) in [
-        ("AWS_AUTH_TYPE", "sso", "values"),
+        ("AWS_AUTH_TYPE", "sso", "credentials"),
         ("AWS_ACCOUNT_NAME", "Production", "sandbox"),
     ] {
         assert_eq!(values.get(name), Some(&json!(was)), "{name}");

@@ -51,10 +51,12 @@
 //!   `AWS_ACCOUNT_ID`, the checked caller's account, comes as env and as an
 //!   output. As outputs only: `AWS_ACCOUNT_NAME`, the IAM Identity Center
 //!   account name, else the IAM alias, else empty; `AWS_PRINCIPAL_ARN`;
-//!   `AWS_ROLE_NAME`, empty for an IAM user or root; and `AWS_AUTH_TYPE`, the
-//!   identity's method. A session detected again from the block's own saved
-//!   values, as a resumed one is, answers `values` as `AWS_AUTH_TYPE` and the
-//!   IAM alias, else empty, as `AWS_ACCOUNT_NAME`.
+//!   `AWS_ROLE_NAME`, empty for an IAM user or root; and `AWS_AUTH_TYPE`,
+//!   `credentials`, `sso`, `profile` or `web_identity`: a sign-in's method,
+//!   else `credentials` for detected keys and `web_identity` for a detected
+//!   web identity. A session detected again from the block's own saved
+//!   values, as a resumed one is, answers `credentials` as `AWS_AUTH_TYPE`
+//!   and the IAM alias, else empty, as `AWS_ACCOUNT_NAME`.
 //!
 //! [`AwsPlugin`] answers the protocol; [`Aws`] is everything it asks AWS.
 
