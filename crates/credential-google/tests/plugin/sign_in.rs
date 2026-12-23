@@ -36,7 +36,13 @@ async fn configure_offers_the_methods_project_level_scopes_and_every_name() -> T
     }
     assert_eq!(
         at(&offered, "/levels"),
-        json!([{"name": "project", "label": "Project", "chosen": "afterSignIn", "optional": true}])
+        json!([{
+            "name": "project",
+            "label": "Project",
+            "chosen": "afterSignIn",
+            "optional": true,
+            "typed": {"label": "Other project…", "placeholder": "my-project-123456"},
+        }])
     );
     assert_eq!(at(&offered, "/requirements"), json!(["scopes"]));
     let names = offered
