@@ -6,10 +6,10 @@ use runbooks_plugin_transport::PluginError;
 use serde_json::{Map, Value};
 
 use crate::Secret;
-use crate::api::{ApiError, GoogleApi, IMPERSONATION_URL, impersonated_account};
+use crate::api::{ApiError, GoogleApi, IMPERSONATION_URL, ProjectId, impersonated_account};
 use crate::credential::{
     CLOUD_PLATFORM_SCOPE, DocumentError, Origin, ServiceAccountKey, UNIVERSE_DOMAIN, UserLogin,
-    absent_or, absent_or_google_url, api_error, string, type_name,
+    absent_or, absent_or_google_url, api_error, project_id, string, type_name,
 };
 use crate::workforce::WorkforceLogin;
 
@@ -21,7 +21,7 @@ pub(crate) struct Impersonated {
     service_account: String,
     /// The delegation chain, as the document names it.
     delegates: Vec<String>,
-    pub(crate) quota_project_id: Option<String>,
+    pub(crate) quota_project_id: Option<ProjectId>,
 }
 
 /// The `source_credentials` that impersonate.
@@ -70,7 +70,7 @@ pub(crate) fn parse(fields: &Map<String, Value>) -> Result<Impersonated, Documen
             .map_err(|error| DocumentError::InSource(Box::new(error)))?,
         service_account,
         delegates: delegates(fields.get("delegates"))?,
-        quota_project_id: string(fields, "quota_project_id"),
+        quota_project_id: project_id(fields, "quota_project_id")?,
     })
 }
 

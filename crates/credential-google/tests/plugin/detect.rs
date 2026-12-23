@@ -2,9 +2,9 @@ use runbooks_credential_google::{OAuthError, TokenRequest};
 use serde_json::{Value, json};
 
 use crate::support::{
-    App, BARE_TOKEN, CLOUD_PLATFORM, SA_ACCESS_TOKEN, SA_EMAIL, TestResult, USER_ACCESS_TOKEN,
-    USER_ADC, USER_CLIENT_SECRET, USER_EMAIL, USER_REFRESH_TOKEN, at, detect, env_value, google,
-    rsa_key, sa_key,
+    App, BARE_TOKEN, CLOUD_PLATFORM, Grant, NOW, SA_ACCESS_TOKEN, SA_EMAIL, TestResult,
+    USER_ACCESS_TOKEN, USER_ADC, USER_CLIENT_SECRET, USER_EMAIL, USER_REFRESH_TOKEN, at, detect,
+    env_value, gcloud_root, google, rsa_key, sa_key, takes_project,
 };
 
 #[tokio::test]
@@ -56,6 +56,86 @@ async fn an_access_token_in_the_environment_is_found_with_its_expiry() -> TestRe
         Some("access_token")
     );
     assert_eq!(at(&env, "/expiresAt"), at(&identity, "/expiresAt"));
+    Ok(())
+}
+
+/// A project named by a variable or a gcloud configuration is output by the
+/// name Google gives it: empty, never its ID, when Google gives none or no
+/// project is chosen.
+#[tokio::test]
+async fn env_outputs_the_name_google_gives_the_project() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let root = gcloud_root(dir.path(), Some(USER_ADC))?;
+    let google = google();
+    google.project("nameless-1", "", None);
+    let token = ("GOOGLE_OAUTH_ACCESS_TOKEN", BARE_TOKEN);
+    let project = |id| ("GOOGLE_CLOUD_PROJECT", id);
+    let env_source = json!([{"kind": "env"}]);
+    let output = json!(["output"]);
+    for (vars, sources, name) in [
+        (vec![token, project("quota-5678")], &env_source, "Quota"),
+        (
+            vec![("CLOUDSDK_CONFIG", root.as_str())],
+            &json!([{"kind": "named", "name": "gcloud"}]),
+            "Sandbox",
+        ),
+        (vec![token, project("nameless-1")], &env_source, ""),
+        (vec![token, project("unknown-0002")], &env_source, ""),
+        (vec![token], &env_source, ""),
+    ] {
+        let mut app = App::start(&vars, &google)?;
+        app.configure(&dir.path().join("state")).await?;
+        app.ok("detect", "detectResult", detect(sources)).await?;
+        let env = app.ok("env", "envResult", json!({})).await?;
+        assert_eq!(
+            env_value(&env, "GOOGLE_CLOUD_PROJECT_NAME"),
+            Some((name, false, &output)),
+            "{vars:?}"
+        );
+    }
+    Ok(())
+}
+
+/// An access token can't be refreshed, so env refuses one whose expiry has
+/// come rather than hand a run a dead token.
+#[tokio::test]
+async fn env_answers_expired_once_a_given_access_token_lapses() -> TestResult {
+    for (expires_at, time, refused) in [
+        (NOW - 1, "2027-01-15T07:59:59Z", true),
+        (NOW, "2027-01-15T08:00:00Z", true),
+        (NOW + 1, "2027-01-15T08:00:01Z", false),
+        (NOW + 300, "2027-01-15T08:05:00Z", false),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let google = google();
+        google.grant(
+            "bare",
+            Ok(Grant {
+                access_token: BARE_TOKEN,
+                email: Some(USER_EMAIL),
+                scopes: &[CLOUD_PLATFORM],
+                expires_at: Some(expires_at),
+            }),
+        );
+        let env = [
+            ("GOOGLE_OAUTH_ACCESS_TOKEN", BARE_TOKEN),
+            ("GOOGLE_CLOUD_PROJECT", "sandbox-1234"),
+        ];
+        let mut app = App::start(&env, &google)?;
+        app.configure(dir.path()).await?;
+        app.ok("detect", "detectResult", detect(&json!([{"kind": "env"}])))
+            .await?;
+        if refused {
+            let error = app.error("env", json!({}), "expired").await?;
+            assert_eq!(
+                at(&error, "/message"),
+                format!("This access token expired at {time}. Sign in again.")
+            );
+        } else {
+            let answered = app.ok("env", "envResult", json!({})).await?;
+            assert_eq!(at(&answered, "/expiresAt"), time);
+        }
+    }
     Ok(())
 }
 
@@ -161,8 +241,23 @@ async fn a_prefix_reads_its_own_names_and_a_bad_one_is_refused_before_any_read()
         .and_then(Value::as_str)
         .unwrap_or_default();
     assert!(
-        message.contains("\"ci-\"") && message.contains("\"keychain\""),
+        message.contains("env prefix") && message.contains("named keychain"),
         "{message}"
+    );
+
+    let many: Vec<Value> = (0..20_000)
+        .map(|n| json!({"kind": "named", "name": format!("k{n}")}))
+        .collect();
+    let error = app
+        .error("detect", detect(&json!(many)), "invalidParams")
+        .await?;
+    let message = at(&error, "/message");
+    let message = message.as_str().ok_or("no message")?;
+    assert!(
+        message.len() < 16 * 1024 && message.ends_with(" and 19992 more"),
+        "{}: {}",
+        message.len(),
+        message.chars().take(200).collect::<String>()
     );
     Ok(())
 }
@@ -216,18 +311,24 @@ async fn missing_scopes_message(scopes: &[&str]) -> TestResult<String> {
         .to_owned())
 }
 
-/// A scope is named on one line of printable ASCII, whatever it holds.
+/// A scope is shown whole up to 256 characters, not bytes, and cut after.
+#[tokio::test]
+async fn a_scope_is_cut_after_its_256th_character() -> TestResult {
+    let (whole, long) = ("é".repeat(256), "é".repeat(257));
+    let message = missing_scopes_message(&[&whole, &long]).await?;
+    assert!(
+        message.ends_with(&format!("scopes: \"{whole}\", \"{whole}…\".")),
+        "{message}"
+    );
+    Ok(())
+}
+
+/// A scope is named quoted, with what a terminal would act on escaped.
 #[tokio::test]
 async fn a_missing_scope_is_named_escaped() -> TestResult {
     let message = missing_scopes_message(&["\u{1b}[2J", "a\u{202e}b", "\u{e9}", "a'b"]).await?;
     assert!(
-        message.ends_with(r"scopes: \u{1b}[2J, a\u{202e}b, \u{e9}, a\'b."),
-        "{message:?}"
-    );
-    assert!(
-        message
-            .bytes()
-            .all(|byte| byte == b' ' || byte.is_ascii_graphic()),
+        message.ends_with(r#"scopes: "\u{1b}[2J", "a\u{202e}b", "é", "a'b"."#),
         "{message:?}"
     );
     Ok(())
@@ -244,7 +345,7 @@ async fn a_refusal_for_a_megabyte_of_scopes_names_some_and_counts_the_rest() -> 
     let scopes: Vec<&str> = scopes.iter().map(String::as_str).collect();
     let message = missing_scopes_message(&scopes).await?;
     assert!(message.len() < 16 * 1024, "{}", message.len());
-    assert!(message.ends_with("…, and 2780 more."), "{message}");
+    assert!(message.ends_with("…\" and 2780 more."), "{message}");
     Ok(())
 }
 
@@ -288,7 +389,7 @@ async fn a_user_credential_missing_a_required_scope_is_passed_over() -> TestResu
     // to sign in.
     let message = at(&error, "/message");
     let message = message.as_str().unwrap_or_default();
-    let names = format!("missing required OAuth scopes: {admin}.");
+    let names = format!("missing required OAuth scopes: \"{admin}\".");
     assert!(message.ends_with(&names), "{message}");
 
     // A service account is exempt: its tokens are cloud-platform only.
@@ -417,6 +518,97 @@ async fn a_project_the_identity_cannot_read_is_used_with_a_warning() -> TestResu
             "{selected}"
         );
     }
+    Ok(())
+}
+
+/// A project ID a URL path drops is refused from a variable, a credentials
+/// document and gcloud's configuration, named by its source and unshown,
+/// before Google is asked. Any other, domain-scoped too, is found.
+#[tokio::test]
+async fn detect_refuses_a_project_id_a_url_path_drops() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let root = gcloud_root(dir.path(), Some(USER_ADC))?;
+    let google = google();
+    let (env, gcloud) = (
+        json!([{"kind": "env"}]),
+        json!([{"kind": "named", "name": "gcloud"}]),
+    );
+    let accepted = ["sandbox-1234", "example.com:proj"];
+    for id in [".", "..", "SENTINEL 1"].into_iter().chain(accepted) {
+        std::fs::write(
+            std::path::Path::new(&root).join("configurations/config_dev"),
+            format!("[core]\naccount = {USER_EMAIL}\nproject = {id}\n"),
+        )?;
+        let adc = USER_ADC.replace("quota-5678", id);
+        for (source, vars, sources) in [
+            (
+                "GOOGLE_CLOUD_PROJECT",
+                vec![
+                    ("GOOGLE_OAUTH_ACCESS_TOKEN", BARE_TOKEN),
+                    ("GOOGLE_CLOUD_PROJECT", id),
+                ],
+                &env,
+            ),
+            (
+                "quota_project_id",
+                vec![("GOOGLE_CREDENTIALS", adc.as_str())],
+                &env,
+            ),
+            (
+                "core/project",
+                vec![("CLOUDSDK_CONFIG", root.as_str())],
+                &gcloud,
+            ),
+        ] {
+            let mut app = App::start(&vars, &google)?;
+            app.configure(&dir.path().join("state")).await?;
+            let response = app.call("detect", detect(sources)).await?;
+            let project = "/result/identity/targets/project/id";
+            assert!(
+                takes_project(&response, project, id, &accepted, source),
+                "{id} {source}: {response}"
+            );
+        }
+    }
+    let gets = google.project_gets();
+    assert!(
+        gets.iter().all(|id| accepted.contains(&id.as_str())),
+        "{gets:?}"
+    );
+    Ok(())
+}
+
+/// A project ID longer than a reach id is refused, named by its source and
+/// unshown, before Google is asked. One as long is found.
+#[tokio::test]
+async fn detect_refuses_a_project_id_longer_than_a_reach_id() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let google = google();
+    let source = "GOOGLE_CLOUD_PROJECT";
+    let sources = json!([{"kind": "env"}]);
+    let start = |id: &str| {
+        App::start(
+            &[("GOOGLE_OAUTH_ACCESS_TOKEN", BARE_TOKEN), (source, id)],
+            &google,
+        )
+    };
+    // The schema's reachParams.ids maxLength.
+    let longest = "a".repeat(256);
+    let mut app = start(&longest)?;
+    app.configure(&dir.path().join("state")).await?;
+    app.ok("detect", "detectResult", detect(&sources)).await?;
+    let env = app.ok("env", "envResult", json!({})).await?;
+    assert_eq!(env_value(&env, source).map(|v| v.0), Some(longest.as_str()));
+
+    let too_long = format!("SENTINEL{}", "a".repeat(249));
+    let mut app = start(&too_long)?;
+    app.configure(&dir.path().join("state")).await?;
+    let response = app.call("detect", detect(&sources)).await?;
+    assert!(
+        takes_project(&response, "", &too_long, &[], source),
+        "{response}"
+    );
+    assert_eq!(google.project_gets(), [longest]);
     Ok(())
 }
 

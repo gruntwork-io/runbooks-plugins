@@ -1,11 +1,12 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use runbooks_credential_google::{TOKEN_URL, TokenRequest};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::support::{
-    App, CLOUD_PLATFORM, NOW, SA_EMAIL, TestResult, USER_ADC, at, ec_key, env_value, google,
-    rsa_key, runbooks_limits, sa_key, sign_in, verifies,
+    App, BARE_TOKEN, CLOUD_PLATFORM, NOW, SA_EMAIL, TestResult, USER_ADC, at, detect, ec_key,
+    env_value, gcloud_root, google, rsa_key, runbooks_limits, sa_key, sign_in, takes_project,
+    verifies,
 };
 
 #[tokio::test]
@@ -36,7 +37,13 @@ async fn configure_offers_the_methods_project_level_scopes_and_every_name() -> T
     }
     assert_eq!(
         at(&offered, "/levels"),
-        json!([{"name": "project", "label": "Project", "chosen": "afterSignIn"}])
+        json!([{
+            "name": "project",
+            "label": "Project",
+            "chosen": "afterSignIn",
+            "optional": true,
+            "typed": {"label": "Other project…", "placeholder": "my-project-123456"},
+        }])
     );
     assert_eq!(at(&offered, "/requirements"), json!(["scopes"]));
     let names = offered
@@ -52,6 +59,75 @@ async fn configure_offers_the_methods_project_level_scopes_and_every_name() -> T
     ] {
         assert!(names.contains(&json!(name)), "{name} is not declared");
     }
+    Ok(())
+}
+
+/// Each name env returns is one configure declares: a gcloud configuration's
+/// login with its project, region, zone and configuration, and a bare access
+/// token, each returning the names listed.
+#[tokio::test]
+async fn every_name_env_returns_is_declared() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let root = gcloud_root(dir.path(), Some(USER_ADC))?;
+    let paths: [(_, _, _, &[&str]); 2] = [
+        (
+            "gcloud",
+            ("CLOUDSDK_CONFIG", root.as_str()),
+            json!([{"kind": "named", "name": "gcloud"}]),
+            &[
+                "CLOUDSDK_ACTIVE_CONFIG_NAME",
+                "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE",
+                "CLOUDSDK_COMPUTE_REGION",
+                "CLOUDSDK_COMPUTE_ZONE",
+                "CLOUDSDK_CORE_ACCOUNT",
+                "CLOUDSDK_CORE_PROJECT",
+                "GOOGLE_APPLICATION_CREDENTIALS",
+                "GOOGLE_AUTH_TYPE",
+                "GOOGLE_CLOUD_PROJECT",
+                "GOOGLE_CLOUD_PROJECT_NAME",
+                "GOOGLE_CLOUD_REGION",
+                "GOOGLE_PROJECT",
+                "GOOGLE_REGION",
+                "GOOGLE_ZONE",
+            ],
+        ),
+        (
+            "access token",
+            ("GOOGLE_OAUTH_ACCESS_TOKEN", BARE_TOKEN),
+            json!([{"kind": "env"}]),
+            &[
+                "CLOUDSDK_AUTH_ACCESS_TOKEN",
+                "CLOUDSDK_CORE_ACCOUNT",
+                "GOOGLE_AUTH_TYPE",
+                "GOOGLE_CLOUD_PROJECT_NAME",
+                "GOOGLE_OAUTH_ACCESS_TOKEN",
+            ],
+        ),
+    ];
+    let mut undeclared = Vec::new();
+    for (path, var, sources, expected) in paths {
+        let mut app = App::start(&[var], &google())?;
+        let offered = app.configure(&dir.path().join("state")).await?;
+        let declared = at(&offered, "/names");
+        let declared = declared.as_array().ok_or("no names")?;
+        app.ok("detect", "detectResult", detect(&sources)).await?;
+        let result = app.ok("env", "envResult", json!({})).await?;
+        let values = at(&result, "/values");
+        let values = values.as_array().ok_or("no values")?;
+        let mut names: Vec<&str> = values
+            .iter()
+            .filter_map(|value| value.get("name").and_then(Value::as_str))
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, expected, "{path}");
+        undeclared.extend(
+            names
+                .iter()
+                .filter(|name| !declared.iter().any(|known| known.as_str() == Some(**name)))
+                .map(|name| format!("{path}: {name}")),
+        );
+    }
+    assert!(undeclared.is_empty(), "{undeclared:?}");
     Ok(())
 }
 
@@ -339,6 +415,52 @@ async fn service_account_fields_are_checked_before_anything_is_read() -> TestRes
     }
     app.error("signIn", sign_in("sso", &json!({})), "invalidParams")
         .await?;
+    Ok(())
+}
+
+/// A project ID a URL path drops is refused from the pin, the project field
+/// and the key, named by its source and unshown, before Google is asked.
+/// Any other, domain-scoped too, signs in.
+#[tokio::test]
+async fn sign_in_refuses_a_project_id_a_url_path_drops() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let google = google();
+    let mut app = App::start(&[], &google)?;
+    app.configure(dir.path()).await?;
+    let private_key = rsa_key()?;
+    let key = sa_key(&private_key);
+    let accepted = ["sandbox-1234", "example.com:proj"];
+    for id in [".", "..", "SENTINEL 1"].into_iter().chain(accepted) {
+        let mut own: Map<String, Value> = serde_json::from_str(&key)?;
+        own.insert("project_id".to_owned(), json!(id));
+        let own = Value::Object(own).to_string();
+        for (source, params) in [
+            (
+                "pins.project",
+                json!({"method": "service_account", "fields": {"key": key}, "pins": {"project": id}, "requirements": []}),
+            ),
+            (
+                "project field",
+                sign_in("service_account", &json!({"key": key, "project": id})),
+            ),
+            (
+                "project_id",
+                sign_in("service_account", &json!({"key": own})),
+            ),
+        ] {
+            let response = app.call("signIn", params).await?;
+            let project = "/result/targets/project/id";
+            assert!(
+                takes_project(&response, project, id, &accepted, source),
+                "{id} {source}: {response}"
+            );
+        }
+    }
+    let gets = google.project_gets();
+    assert!(
+        gets.iter().all(|id| accepted.contains(&id.as_str())),
+        "{gets:?}"
+    );
     Ok(())
 }
 

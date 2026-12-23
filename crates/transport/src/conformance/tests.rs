@@ -72,6 +72,16 @@ fn answer(
     let method = request.get("method").and_then(Value::as_str);
     let params = request.get("params").unwrap_or(&Value::Null);
     if method == Some("configure") {
+        let version_rule = if configured.is_some() {
+            Case::ConfigureAnotherProtocolVersion
+        } else {
+            Case::AnotherProtocolVersion
+        };
+        if params.pointer("/protocolVersion").and_then(Value::as_str) != Some(PROTOCOL_VERSION)
+            && keeps(fault, version_rule)
+        {
+            return Err(ErrorKind::UnsupportedProtocolVersion);
+        }
         configure(fault, params)?;
         match configured {
             Some(first) if first != params && keeps(fault, Case::ConfigureElsewhere) => {
@@ -145,6 +155,9 @@ fn answer(
         {
             Err(ErrorKind::InvalidParams)
         }
+        Some("choices") if keeps(fault, Case::UndeclaredChoiceList) => {
+            Err(ErrorKind::InvalidParams)
+        }
         Some("env") if !keeps(fault, Case::EnvBeforeSignIn) => Ok(json!({})),
         Some("signOut") if keeps(fault, Case::SignOutBeforeSignIn) => Ok(json!({})),
         _ => Err(ErrorKind::NotSignedIn),
@@ -152,11 +165,6 @@ fn answer(
 }
 
 fn configure(fault: Fault, params: &Value) -> Result<(), ErrorKind> {
-    if params.pointer("/protocolVersion").and_then(Value::as_str) != Some(PROTOCOL_VERSION)
-        && keeps(fault, Case::AnotherProtocolVersion)
-    {
-        return Err(ErrorKind::UnsupportedProtocolVersion);
-    }
     let object = |pointer| params.pointer(pointer).and_then(Value::as_object);
     let zero = object("/callTimeoutsMillis")
         .is_some_and(|limits| limits.values().any(|limit| limit.as_u64() == Some(0)));
@@ -289,6 +297,23 @@ async fn a_plugin_that_repeats_a_sign_in_field_fails_each_case_that_sends_one() 
             (Case::UnknownSignInField, true)
         ]
     );
+    Ok(())
+}
+
+/// The paused clock runs out each wait in virtual time, so this shows only
+/// that `check` stops waiting for its warm-up, not how the binary ends.
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn check_stops_waiting_for_a_warm_up_that_never_ends() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir()?;
+    let binary = dir.path().join("plugin");
+    fs::write(&binary, "#!/bin/sh\nexec /bin/sleep 1000\n")?;
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))?;
+    if check(&binary).await.is_ok() {
+        return Err("a binary that never ends passed".into());
+    }
     Ok(())
 }
 

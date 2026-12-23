@@ -7,46 +7,55 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use runbooks_plugin_protocol::PROTOCOL_VERSION;
 use runbooks_plugin_protocol::credential::{
-    ConfigureParams, ConfigureResult, ConfigureResultCloud, DetectParams, DetectResult, EnvResult,
-    ErrorKind, Field, FieldChoicesItem, Level, LevelChosen, Method, MethodUnavailable,
-    RequirementKind, SelectParams, SelectResult, SignInParams, SignInResult, SignOutResult, Source,
-    Target, TargetsParams, TargetsResult,
+    Choice, ChoicesParams, ChoicesResult, ConfigureParams, ConfigureResult, ConfigureResultCloud,
+    DetectParams, DetectResult, EnvResult, ErrorKind, Field, Level, LevelChosen, LevelTyped,
+    Method, MethodUnavailable, RequirementKind, SelectParams, SelectResult, SignInParams,
+    SignInResult, SignOutResult, Source, TargetsParams, TargetsResult,
 };
+use runbooks_plugin_protocol::{MaxChars, PROTOCOL_VERSION};
 use runbooks_plugin_transport::{
-    CredentialPlugin, MAX_QUOTED_CHARS, OwnerOnly, PluginError, Prompts, quoted, read_ca_bundle,
-    refused_proxy, unusable_ca_bundle,
+    CredentialPlugin, MAX_QUOTED_CHARS, OwnerOnly, PluginError, Prompts, listed, quoted,
+    read_ca_bundle, refused_proxy, shown_name, shown_path, unusable_ca_bundle,
 };
 use serde_json::Map;
 use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use tokio::time::timeout;
 
 use crate::Secret;
-use crate::api::{GoogleApi, Network, NetworkError, Project};
+use crate::api::{ApiError, GoogleApi, Network, NetworkError, Project, ProjectId, Zone};
 use crate::credential::{
-    Credential, Document, DocumentError, MAX_DOCUMENT_BYTES, Origin, api_error, parse_document,
-    parse_service_account_key,
+    Credential, Document, DocumentError, MAX_DOCUMENT_BYTES, Origin, api_error, denies_project,
+    parse_document, parse_service_account_key, zones_error,
 };
-use crate::files::{self, CREDENTIALS_FILE, REGION_FILE, ReadError};
-use crate::gcloud::{ADC_LOGIN, Configuration, ConfigurationName, Root};
-use crate::oauth::{self, ClientFields, DEFAULT_SCOPES, expand_home};
+use crate::files::{self, AbsolutePath, CREDENTIALS_FILE, REGION_FILE, ReadError};
+use crate::gcloud::{ADC_LOGIN, Configuration, ConfigurationError, ConfigurationName, Root};
+use crate::oauth::{self, ClientFields, DEFAULT_SCOPES, given_file};
 use crate::session::{
-    self, Candidate, ChosenConfiguration, ChosenProject, Constraints, PROJECT, Prover, Session,
-    invalid_params,
+    self, Candidate, ChosenConfiguration, ChosenProject, Constraints, PROJECT, PROJECT_ID,
+    ProjectChoice, Prover, Session, invalid_params,
 };
 use crate::settings::{
-    DEFAULT_REGION, MAX_NAME_BYTES, NotARegion, RegionChoice, Settings, region_field,
+    DEFAULT_REGION, MAX_LISTED_ITEMS, MAX_NAME_BYTES, NotARegion, RegionChoice, Settings,
+    region_field,
 };
 use crate::sources::{self, FoundVars, Prefix, VarCredential};
 
 /// The most projects `targets` lists, as the app did.
 pub const MAX_PROJECTS: usize = 500;
-/// The largest page asked for.
-const PAGE_SIZE: usize = 1000;
+/// A project ID, shown as an example of what to type.
+const EXAMPLE_PROJECT: &str = "my-project-123456";
+/// The page size asked for: gcloud's own.
+const PAGE_SIZE: u32 = 500;
 /// The most pages `targets` reads: a guard against a listing that never
 /// ends, since a page can hold no live project and still name another.
 pub const MAX_PAGES: usize = 1000;
+/// The most zones.list pages `choices` reads.
+pub const MAX_ZONE_PAGES: usize = 10;
+
+const REGION_LIST: &str = "region";
+const ZONE_LIST: &str = "zone";
 
 const SERVICE_ACCOUNT: &str = "service_account";
 const GCLOUD: &str = "gcloud";
@@ -108,38 +117,46 @@ struct State<A> {
     /// The region choice of the block's sign-in, as saved under `stateDir`.
     region: RegionChoice,
     /// Display names from the last `targets`, so `select` can name a project.
-    project_names: HashMap<String, String>,
+    project_names: HashMap<ProjectId, String>,
 }
 
 impl<A> State<A> {
     fn select(&mut self, params: SelectParams) -> Result<SelectResult, PluginError> {
         let mut targets = params.targets;
-        let project = targets.remove(PROJECT);
-        let Some(project) = project.flatten().filter(|project| !project.is_empty()) else {
-            return Err(invalid_params("select needs targets.project"));
+        let chosen = match targets.remove(PROJECT).map(|id| id.map(ProjectId::new)) {
+            Some(Some(Some(id))) => Some(ChosenProject {
+                display_name: self.project_names.get(&id).cloned(),
+                id,
+                warning: None,
+            }),
+            Some(None) => None,
+            Some(Some(None)) | None => {
+                return Err(invalid_params(
+                    "select needs targets.project: a project ID, or null for none",
+                ));
+            }
         };
-        let names = self.project_names.get(&project).cloned();
         let session = self
             .session
             .as_mut()
             .ok_or_else(|| PluginError::new(ErrorKind::NotSignedIn, "Sign in first."))?;
-        if let Some(pinned) = session
-            .pinned_project
-            .as_ref()
-            .filter(|pinned| **pinned != project)
-        {
-            return Err(PluginError::new(
-                ErrorKind::PinMismatch,
-                format!("The block pins project {pinned}, so {project} can't be selected."),
-            ));
+        let shown = |id: &ProjectId| quoted(id.as_str(), MAX_QUOTED_CHARS);
+        let refused = match (&session.pinned_project, &chosen) {
+            (Some(pinned), Some(project)) if project.id != *pinned => Some(format!(
+                "The block pins project {}, so {} can't be selected.",
+                shown(pinned),
+                shown(&project.id)
+            )),
+            (Some(pinned), None) => Some(format!(
+                "The block pins project {}: choose it.",
+                shown(pinned)
+            )),
+            (Some(_), Some(_)) | (None, _) => None,
+        };
+        if let Some(message) = refused {
+            return Err(PluginError::new(ErrorKind::PinMismatch, message));
         }
-        session.project = Some(ChosenProject {
-            target: Target {
-                name: names.unwrap_or_else(|| project.clone()),
-                id: project,
-            },
-            warning: None,
-        });
+        session.project = chosen.map_or(ProjectChoice::NoProject, ProjectChoice::Chosen);
         Ok(SelectResult(session.identity()))
     }
 }
@@ -247,22 +264,19 @@ impl<A: GoogleApi> GooglePlugin<A> {
         let choice = region_field(fields.take_given(DEFAULT_REGION))?;
         let key = fields.take("key").map(Secret::new);
         let key_file = fields.take("keyFile");
-        let project = fields.take("project");
+        let project = fields
+            .take("project")
+            .map(|id| {
+                ProjectId::new(id).ok_or_else(|| {
+                    invalid_params(format!("The project field must be {PROJECT_ID}."))
+                })
+            })
+            .transpose()?;
         let document = match (key, key_file) {
             (Some(key), None) => parse_service_account_key(key.expose().to_owned())
                 .map_err(|error| invalid_params(format!("The key field {error}")))?,
             (None, Some(path)) => {
-                let path = expand_home(&path, &self.host.env).ok_or_else(|| {
-                    invalid_params(
-                        "keyFile starts with ~, but no home directory is set to expand it",
-                    )
-                })?;
-                if !path.is_absolute() {
-                    return Err(invalid_params(format!(
-                        "keyFile must be an absolute path, not {}",
-                        path.display()
-                    )));
-                }
+                let path = given_file(&path, "keyFile", &self.host.env)?;
                 read_document(&path, "keyFile", parse_service_account_key).await?
             }
             (Some(_), Some(_)) => {
@@ -333,7 +347,7 @@ impl<A: GoogleApi> GooglePlugin<A> {
         let mut fields = MethodFields(fields);
         let choice = region_field(fields.take_given(DEFAULT_REGION))?;
         let requested = fields.take_given("configuration");
-        let root = Root::resolve(&self.host.env).ok_or_else(|| {
+        let root = Root::resolve(&self.host.env)?.ok_or_else(|| {
             PluginError::new(
                 ErrorKind::NotSignedIn,
                 "There is no gcloud configuration directory: CLOUDSDK_CONFIG is set to nothing, or no home directory is set. Run: gcloud init",
@@ -341,7 +355,8 @@ impl<A: GoogleApi> GooglePlugin<A> {
         })?;
         let untouched = untouched_configuration(&root, &self.host.env).await;
         let configuration = match (requested.as_deref(), &untouched) {
-            (Some(NO_CONFIGURATION), _) | (None, Untouched::Missing(_) | Untouched::Unset) => None,
+            (Some(NO_CONFIGURATION), _)
+            | (None, Untouched::Missing(_) | Untouched::Invalid | Untouched::Unset) => None,
             (Some(name), _) => {
                 let name = ConfigurationName::parse(name.to_owned()).map_err(|_name| {
                     invalid_params(format!(
@@ -353,10 +368,17 @@ impl<A: GoogleApi> GooglePlugin<A> {
             }
             (None, Untouched::Held(name)) => read_configuration(&root, name).await?,
         };
+        let fallback =
+            "so this sign-in uses the Application Default Credentials with no configuration";
         let warning = match (&configuration, untouched) {
-            (None, Untouched::Missing(given)) => Some(format!(
-                "gcloud's active configuration {} doesn't exist, so this sign-in uses the Application Default Credentials with no configuration.",
-                quoted(&given, MAX_QUOTED_CHARS)
+            (None, Untouched::Missing(name)) => Some(format!(
+                "gcloud's active configuration {} doesn't exist, {fallback}.",
+                quoted(name.as_str(), MAX_QUOTED_CHARS)
+            )),
+            (None, Untouched::Invalid) => Some(format!(
+                "gcloud's active configuration, from CLOUDSDK_ACTIVE_CONFIG_NAME or {}, isn't {}, {fallback}.",
+                shown_path(&root.path().join("active_config")),
+                ConfigurationName::rule()
             )),
             (Some(_), _) | (None, Untouched::Held(_) | Untouched::Unset) => None,
         };
@@ -365,7 +387,7 @@ impl<A: GoogleApi> GooglePlugin<A> {
                 ErrorKind::NotSignedIn,
                 format!(
                     "There are no Application Default Credentials in {}. Run: {ADC_LOGIN}",
-                    root.path().display()
+                    shown_path(root.path())
                 ),
             )
         })?;
@@ -392,10 +414,7 @@ impl<A: GoogleApi> GooglePlugin<A> {
                     }
                     candidates
                 }
-                Err(var) => vec![Err(invalid_params(format!(
-                    "{var} must be {}.",
-                    ConfigurationName::rule()
-                )))],
+                Err(unusable) => vec![Err(invalid_params(unusable.to_string()))],
             },
             Lookup::Adc => unnamed(self.find_adc().await),
             Lookup::Gcloud => unnamed(self.find_gcloud().await),
@@ -403,7 +422,7 @@ impl<A: GoogleApi> GooglePlugin<A> {
     }
 
     async fn find_adc(&self) -> Result<Option<Candidate>, PluginError> {
-        let Some(root) = Root::resolve(&self.host.env) else {
+        let Some(root) = Root::resolve(&self.host.env)? else {
             return Ok(None);
         };
         Ok(root.adc().await?.map(|document| Candidate {
@@ -420,14 +439,16 @@ impl<A: GoogleApi> GooglePlugin<A> {
     /// A configuration without Application Default Credentials has nothing
     /// to sign in with, however complete it looks.
     async fn find_gcloud(&self) -> Result<Option<Candidate>, PluginError> {
-        let Some(root) = Root::resolve(&self.host.env) else {
+        let Some(root) = Root::resolve(&self.host.env)? else {
             return Ok(None);
         };
         let name = active_configuration_name(&root, &self.host.env)
             .await?
             .unwrap_or_else(ConfigurationName::gcloud_default);
-        let Some(configuration) = read_configuration(&root, &name).await? else {
-            return Ok(None);
+        let configuration = match implicit_configuration(&root, &name).await {
+            Ok(Some(configuration)) => configuration,
+            Ok(None) => return Ok(None),
+            Err(error) => return Err(unusable_configuration(&root, &name, &error)),
         };
         Ok(root
             .adc()
@@ -441,23 +462,42 @@ impl<A: GoogleApi> GooglePlugin<A> {
 enum Untouched {
     /// The active one, else `default`, which a file holds.
     Held(ConfigurationName),
-    /// None: gcloud's active one, as given, names none a file holds.
-    Missing(String),
+    /// None: gcloud's active one names none a file holds.
+    Missing(ConfigurationName),
+    /// None: gcloud's active one isn't a name gcloud accepts.
+    Invalid,
     /// None: no configuration is active, and `default` doesn't exist.
     Unset,
 }
 
 async fn untouched_configuration(root: &Root, env: &HashMap<String, String>) -> Untouched {
-    let active = root.active_name(env).await;
-    let name = match active.clone().map(ConfigurationName::parse) {
-        Some(Ok(name)) => name,
-        Some(Err(given)) => return Untouched::Missing(given),
-        None => ConfigurationName::gcloud_default(),
+    let Ok(active) = root
+        .active_name(env)
+        .await
+        .map(ConfigurationName::parse)
+        .transpose()
+    else {
+        return Untouched::Invalid;
     };
-    match (root.configuration(&name).await, active) {
-        (Ok(None), Some(given)) => Untouched::Missing(given),
+    let name = active
+        .clone()
+        .unwrap_or_else(ConfigurationName::gcloud_default);
+    match (implicit_configuration(root, &name).await, active) {
+        (Ok(None), Some(active)) => Untouched::Missing(active),
         (Ok(None), None) => Untouched::Unset,
         (Ok(Some(_)) | Err(_), _) => Untouched::Held(name),
+    }
+}
+
+/// Configuration `name`, gcloud's active one or `default`: a link to nothing
+/// counts as absent.
+async fn implicit_configuration(
+    root: &Root,
+    name: &ConfigurationName,
+) -> Result<Option<Configuration>, ConfigurationError> {
+    match root.configuration(name).await {
+        Err(ConfigurationError::Dangling) => Ok(None),
+        read => read,
     }
 }
 
@@ -472,7 +512,7 @@ async fn active_configuration_name(
         .map_err(|_name| {
             invalid_params(format!(
                 "gcloud's active configuration, from CLOUDSDK_ACTIVE_CONFIG_NAME or {}, must be {}.",
-                root.path().join("active_config").display(),
+                shown_path(&root.path().join("active_config")),
                 ConfigurationName::rule()
             ))
         })
@@ -495,7 +535,7 @@ async fn missing_configuration(root: &Root, name: &ConfigurationName) -> PluginE
     let listed = if names.is_empty() {
         format!(
             "there are none in {}. Run: gcloud init",
-            root.path().display()
+            shown_path(root.path())
         )
     } else {
         format!("its configurations are {}", names.join(", "))
@@ -510,13 +550,21 @@ async fn read_configuration(
     root: &Root,
     name: &ConfigurationName,
 ) -> Result<Option<Configuration>, PluginError> {
-    root.configuration(name).await.map_err(|error| {
-        invalid_params(format!(
-            "gcloud's configuration {} in {}: the file {error}",
-            name.as_str(),
-            root.path().display()
-        ))
-    })
+    root.configuration(name)
+        .await
+        .map_err(|error| unusable_configuration(root, name, &error))
+}
+
+fn unusable_configuration(
+    root: &Root,
+    name: &ConfigurationName,
+    error: &ConfigurationError,
+) -> PluginError {
+    invalid_params(format!(
+        "gcloud's configuration {} in {}: the file {error}",
+        name.as_str(),
+        shown_path(root.path())
+    ))
 }
 
 fn gcloud_candidate(document: Document, configuration: Option<Configuration>) -> Candidate {
@@ -550,7 +598,9 @@ async fn candidate_from_vars(found: FoundVars, source: &str) -> Result<Candidate
                 .map_err(|error| invalid_params(format!("{} {error}", found.var)))?,
         ),
         VarCredential::Path(path) => {
-            Credential::Document(read_document(Path::new(&path), &found.var, parse_document).await?)
+            let path = AbsolutePath::parse(PathBuf::from(path))
+                .map_err(|error| invalid_params(format!("{} {error}", found.var)))?;
+            Credential::Document(read_document(&path, &found.var, parse_document).await?)
         }
     };
     Ok(Candidate {
@@ -650,7 +700,7 @@ impl MethodFields {
 
 /// Reads the credentials document at `path`, which `what` names, and parses it with `parse`.
 async fn read_document(
-    path: &Path,
+    path: &AbsolutePath,
     what: &str,
     parse: fn(String) -> Result<Document, DocumentError>,
 ) -> Result<Document, PluginError> {
@@ -664,9 +714,12 @@ async fn read_document(
                 | ReadError::NotAFile
                 | ReadError::Io(_) => ErrorKind::InvalidParams,
             };
-            PluginError::new(kind, format!("{what} {}: the file {error}", path.display()))
+            PluginError::new(
+                kind,
+                format!("{what} {}: the file {error}", shown_path(path)),
+            )
         })?;
-    parse(text).map_err(|error| invalid_params(format!("{what} {} {error}", path.display())))
+    parse(text).map_err(|error| invalid_params(format!("{what} {} {error}", shown_path(path))))
 }
 
 /// The region choice a sign-in saved under `state_dir`, or none.
@@ -678,7 +731,7 @@ async fn saved_choice(state_dir: &Path) -> Result<RegionChoice, PluginError> {
         Err(error) => {
             return Err(PluginError::new(
                 ErrorKind::Internal,
-                format!("The saved region {}: the file {error}", path.display()),
+                format!("The saved region {}: the file {error}", shown_path(&path)),
             ));
         }
     };
@@ -687,7 +740,7 @@ async fn saved_choice(state_dir: &Path) -> Result<RegionChoice, PluginError> {
             ErrorKind::Internal,
             format!(
                 "The saved region {} is not a region name. Delete it and sign in again.",
-                path.display()
+                shown_path(&path)
             ),
         )
     })
@@ -715,7 +768,7 @@ async fn save_choice(
             ErrorKind::Internal,
             format!(
                 "The region choice {} could not be {failed}: {error}",
-                path.display()
+                shown_path(&path)
             ),
         )
     })
@@ -723,69 +776,90 @@ async fn save_choice(
 
 /// The `configuration` field's choices: the configuration an absent field
 /// uses, then [`NO_CONFIGURATION`], then the rest of gcloud's
-/// configurations. One set up for another account than the Application
-/// Default Credentials sign in as names it. With more than it can list,
-/// none, so the field takes any name instead of hiding some.
+/// configurations, each with its [`Configuration::detail`]. One whose file
+/// can't be used, or set up for another account than the Application Default
+/// Credentials sign in as, is unavailable. With more than it can list, none,
+/// so the field takes any name instead of hiding some.
 async fn configuration_choices<A: GoogleApi>(
     env: &HashMap<String, String>,
     prover: &Prover<'_, A>,
-) -> Vec<FieldChoicesItem> {
-    let no_configuration = FieldChoicesItem {
+) -> Vec<Choice> {
+    let no_configuration = Choice {
+        detail: None,
         label: "No configuration".to_owned(),
+        unavailable: None,
         value: NO_CONFIGURATION.to_owned(),
     };
-    let Some(root) = Root::resolve(env) else {
-        return vec![no_configuration];
+    let root = match Root::resolve(env) {
+        Ok(Some(root)) => root,
+        Ok(None) => return vec![no_configuration],
+        Err(error) => {
+            log(format_args!("{}", error.message()));
+            return vec![no_configuration];
+        }
     };
     let Some(names) = root.all_configuration_names().await else {
         return Vec::new();
     };
     let untouched = match untouched_configuration(&root, env).await {
         Untouched::Held(name) => Some(name),
-        Untouched::Missing(_) | Untouched::Unset => None,
+        Untouched::Missing(_) | Untouched::Invalid | Untouched::Unset => None,
     };
     let rest = names
         .into_iter()
         .filter(|name| Some(name) != untouched.as_ref());
     let mut listed = Vec::new();
     for name in untouched.iter().cloned().chain(rest) {
-        let account = account_of(&root, &name).await;
-        listed.push((name, account));
+        let configuration = root.configuration(&name).await;
+        listed.push((name, configuration));
     }
-    let user = if listed.iter().any(|(_, account)| account.is_some()) {
+    let user = if listed
+        .iter()
+        .any(|(_, c)| matches!(c, Ok(Some(c)) if c.account.is_some()))
+    {
         adc_user(&root, prover).await
     } else {
         None
     };
-    let mut choices = Vec::new();
-    for (name, account) in listed {
-        let mut notes = Vec::new();
-        if Some(&name) == untouched.as_ref() {
-            notes.push("active".to_owned());
-        }
-        let another = account.filter(|account| {
-            user.as_deref()
-                .is_some_and(|user| session::another_account(account, user))
-        });
-        if let Some(account) = another {
-            let shown = quoted(&account, MAX_LABEL_ACCOUNT_CHARS);
-            notes.push(format!("another account: {shown}"));
-        }
-        let value = name.as_str().to_owned();
-        let label = if notes.is_empty() {
-            value.clone()
-        } else {
-            format!("{value} ({})", notes.join(", "))
-        };
-        choices.push(FieldChoicesItem { label, value });
-    }
+    let mut choices: Vec<Choice> = listed
+        .into_iter()
+        .map(|(name, configuration)| {
+            let value = name.as_str().to_owned();
+            let label = if Some(&name) == untouched.as_ref() {
+                format!("{value} (active)")
+            } else {
+                value.clone()
+            };
+            let (detail, unavailable) = match configuration {
+                Ok(Some(c)) => (c.detail(), unavailable(&c, user.as_deref())),
+                Ok(None) => (None, None),
+                Err(error) => (None, Some(format!("Its file {error}"))),
+            };
+            Choice {
+                detail,
+                label,
+                unavailable,
+                value,
+            }
+        })
+        .collect();
     choices.insert(usize::from(untouched.is_some()), no_configuration);
     choices
 }
 
-/// The most characters a label shows of an account, so that the most
+/// Why signing in with `configuration` fails: it was set up for another
+/// account than `user`.
+fn unavailable(configuration: &Configuration, user: Option<&str>) -> Option<String> {
+    let account = configuration.account.as_deref()?;
+    session::another_account(account, user?).then(|| {
+        let shown = quoted(account, MAX_UNAVAILABLE_ACCOUNT_CHARS);
+        format!("Set up for another account: {shown}")
+    })
+}
+
+/// The most characters `unavailable` shows of an account, so that the most
 /// configurations gcloud lists, with the longest names, fit in one line.
-const MAX_LABEL_ACCOUNT_CHARS: usize = 64;
+const MAX_UNAVAILABLE_ACCOUNT_CHARS: usize = 64;
 
 /// How long `configure` waits for Google to say who the Application Default
 /// Credentials sign in as.
@@ -810,17 +884,6 @@ async fn adc_user<A: GoogleApi>(root: &Root, prover: &Prover<'_, A>) -> Option<S
     None
 }
 
-/// The account gcloud's configuration `name` was set up for.
-async fn account_of(root: &Root, name: &ConfigurationName) -> Option<String> {
-    match read_configuration(root, name).await {
-        Ok(configuration) => configuration?.account,
-        Err(error) => {
-            log(format_args!("{}", error.message()));
-            None
-        }
-    }
-}
-
 /// Writes `message` to standard error, the protocol's log.
 fn log(message: fmt::Arguments<'_>) {
     match writeln!(io::stderr().lock(), "runbooks-credential-google: {message}") {
@@ -830,7 +893,7 @@ fn log(message: fmt::Arguments<'_>) {
 }
 
 fn methods(
-    configurations: Vec<FieldChoicesItem>,
+    configurations: Vec<Choice>,
     oauth_unavailable: Option<MethodUnavailable>,
 ) -> Vec<Method> {
     let field = |name: &str, label: &str, secret: bool| Field {
@@ -881,49 +944,149 @@ fn methods(
     ]
 }
 
-/// `project` as a target, unless it is pending deletion. Google lists those
-/// too; gcloud hides them.
-fn live_target(project: Project) -> Option<Target> {
+/// Whether `project` isn't pending deletion. Google lists those too; gcloud
+/// hides them.
+fn live(project: &Project) -> bool {
     project
         .state
         .as_deref()
         .is_none_or(|state| state == "ACTIVE")
-        .then(|| Target {
-            name: project.display_name.unwrap_or_else(|| project.id.clone()),
-            id: project.id,
-        })
+}
+
+/// The project whose ID or number was typed, checked as a pinned one is:
+/// refused when Google says `principal` can't read it or rejects it, taken as
+/// typed when Google can't say. Text that isn't a [`ProjectId`] is refused
+/// before any call. The refusal doesn't repeat what was typed.
+async fn typed_project<A: GoogleApi>(
+    api: &A,
+    token: &Secret,
+    typed: &str,
+    principal: &str,
+) -> Result<Project, PluginError> {
+    let refused = || {
+        invalid_params(format!(
+            "Type the ID of a project {} can read, such as {EXAMPLE_PROJECT}.",
+            quoted(principal, MAX_QUOTED_CHARS)
+        ))
+    };
+    let id = ProjectId::new(typed.trim().to_owned()).ok_or_else(refused)?;
+    match api.get_project(token, &id).await {
+        Ok(project) => Ok(project),
+        Err(error) if denies_project(&error) || rejects_argument(&error) => Err(refused()),
+        Err(_unanswered) => Ok(Project {
+            id,
+            display_name: None,
+            state: None,
+        }),
+    }
+}
+
+fn rejects_argument(error: &ApiError) -> bool {
+    matches!(
+        error,
+        ApiError::Status { status: 400, rpc_status: Some(code), .. } if code == "INVALID_ARGUMENT"
+    )
 }
 
 /// Up to [`MAX_PROJECTS`] live projects the token can see, from at most
-/// [`MAX_PAGES`] pages.
+/// [`MAX_PAGES`] pages, and `Some(true)` when it left a live project out.
 async fn live_projects<A: GoogleApi>(
     api: &A,
     token: &Secret,
     origin: Origin,
-) -> Result<Vec<Target>, PluginError> {
-    let mut targets = Vec::new();
+) -> Result<(Vec<Project>, Option<bool>), PluginError> {
+    let mut projects = Vec::new();
     let mut page_token = None;
     for _page in 0..MAX_PAGES {
-        let size = (MAX_PROJECTS - targets.len()).min(PAGE_SIZE);
         let page = api
-            .search_projects(
-                token,
-                page_token.as_deref(),
-                u32::try_from(size).unwrap_or(1),
-            )
+            .search_projects(token, page_token.as_deref(), PAGE_SIZE)
             .await
             .map_err(|error| api_error(&error, origin))?;
-        targets.extend(page.projects.into_iter().filter_map(live_target));
+        projects.extend(page.projects.into_iter().filter(live));
         page_token = page.next_page_token;
-        if page_token.is_none() || targets.len() >= MAX_PROJECTS {
-            targets.truncate(MAX_PROJECTS);
-            return Ok(targets);
+        if page_token.is_none() || projects.len() > MAX_PROJECTS {
+            let more = (projects.len() > MAX_PROJECTS).then_some(true);
+            projects.truncate(MAX_PROJECTS);
+            return Ok((projects, more));
         }
     }
     Err(PluginError::new(
         ErrorKind::Internal,
         format!("searchProjects kept paging past {MAX_PAGES} pages"),
     ))
+}
+
+/// The zones of `project` that are up and not deprecated, from at most
+/// [`MAX_ZONE_PAGES`] pages.
+async fn open_zones<A: GoogleApi>(
+    api: &A,
+    token: &Secret,
+    project: &ProjectId,
+    origin: Origin,
+) -> Result<Vec<Zone>, PluginError> {
+    let mut zones = Vec::new();
+    let mut page_token = None;
+    for _page in 0..MAX_ZONE_PAGES {
+        let page = api
+            .list_zones(token, project, page_token.as_deref())
+            .await
+            .map_err(|error| zones_error(&error, origin, project.as_str()))?;
+        zones.extend(page.zones);
+        page_token = page.next_page_token;
+        if page_token.is_none() {
+            return Ok(zones);
+        }
+    }
+    Err(PluginError::new(
+        ErrorKind::Internal,
+        format!("zones.list kept paging past {MAX_ZONE_PAGES} pages"),
+    ))
+}
+
+/// A list `choices` reads from the selected project's zones.
+enum ZoneList {
+    /// Their regions.
+    Regions,
+    /// The zones, only the named region's if given one.
+    Zones(Option<String>),
+}
+
+impl ZoneList {
+    fn parse(params: ChoicesParams) -> Result<Self, PluginError> {
+        match (params.list.as_str(), params.parent) {
+            (REGION_LIST, None) => Ok(Self::Regions),
+            (REGION_LIST, Some(_)) => Err(invalid_params("The region list takes no parent.")),
+            (ZONE_LIST, region) => Ok(Self::Zones(region.map(String::from))),
+            (other, _) => Err(invalid_params(format!(
+                "this plugin has no choice list {}",
+                quoted(other, MAX_QUOTED_CHARS)
+            ))),
+        }
+    }
+
+    /// The names it lists from `zones`, each once, in order.
+    fn choices(&self, zones: Vec<Zone>) -> Vec<Choice> {
+        let names: BTreeSet<String> = zones
+            .into_iter()
+            .filter_map(|zone| match self {
+                Self::Regions => Some(zone.region),
+                Self::Zones(region) => region
+                    .as_ref()
+                    .is_none_or(|region| *region == zone.region.as_str())
+                    .then_some(zone.name),
+            })
+            .map(String::from)
+            .collect();
+        names
+            .into_iter()
+            .map(|name| Choice {
+                detail: None,
+                label: name.clone(),
+                unavailable: None,
+                value: name,
+            })
+            .collect()
+    }
 }
 
 /// A detection source, checked before any is read.
@@ -979,15 +1142,28 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
             state.region = region;
         }
         Ok(ConfigureResult {
+            choice_lists: [REGION_LIST, ZONE_LIST]
+                .into_iter()
+                .map(|list| MaxChars::try_from(list.to_owned()))
+                .collect::<Result<_, _>>()
+                .map_err(|error| {
+                    PluginError::new(
+                        ErrorKind::Internal,
+                        format!("a choice list's name is {error}"),
+                    )
+                })?,
             cloud: Some(ConfigureResultCloud::Gcp),
             driver_version: env!("CARGO_PKG_VERSION").to_owned(),
             levels: vec![Level {
                 chosen: LevelChosen::AfterSignIn,
                 label: "Project".to_owned(),
                 name: PROJECT.to_owned(),
-                optional: None,
+                optional: Some(true),
                 reach: None,
-                typed: None,
+                typed: Some(LevelTyped {
+                    label: "Other project…".to_owned(),
+                    placeholder: Some(EXAMPLE_PROJECT.to_owned()),
+                }),
             }],
             methods: methods(configurations, oauth::unavailable(&self.host.env)),
             names: session::names(),
@@ -1011,7 +1187,8 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
                         from: None,
                     }),
                     Err(prefix) => problems.push(format!(
-                        "env prefix {prefix:?} must match ^[A-Z][A-Z0-9_]*_$"
+                        "env prefix {} must match ^[A-Z][A-Z0-9_]*_$",
+                        shown_name(&prefix)
                     )),
                 },
                 Source::Values { values, from } => lookups.push(Lookup::Vars {
@@ -1024,13 +1201,14 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
                     ADC => lookups.push(Lookup::Adc),
                     GCLOUD => lookups.push(Lookup::Gcloud),
                     _ => problems.push(format!(
-                        "this plugin has no detection source named {name:?}; its named sources are {ADC} and {GCLOUD}"
+                        "this plugin has no detection source named {}; its named sources are {ADC} and {GCLOUD}",
+                        shown_name(&name)
                     )),
                 },
             }
         }
         if !problems.is_empty() {
-            return Err(invalid_params(problems.join("; ")));
+            return Err(invalid_params(listed(&problems, "; ", MAX_LISTED_ITEMS)));
         }
 
         // A credential that fails, or lacks a required scope, is skipped for
@@ -1084,17 +1262,33 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
         Ok(SignInResult(session.identity()))
     }
 
-    async fn targets(&self, _params: TargetsParams) -> Result<TargetsResult, PluginError> {
+    async fn targets(&self, params: TargetsParams) -> Result<TargetsResult, PluginError> {
         let api = self.configured()?.api;
         let session = self.session()?;
         let origin = Origin::of(&session.credential);
         let token = self.prover(&api).token(&session.credential).await?;
-        let targets = live_projects(&*api, &token, origin).await?;
-        self.state().project_names = targets
-            .iter()
-            .map(|target| (target.id.clone(), target.name.clone()))
-            .collect();
-        Ok(TargetsResult { targets })
+        let (projects, more) = if let Some(typed) = params.typed {
+            (
+                vec![typed_project(&*api, &token, &String::from(typed), &session.principal).await?],
+                None,
+            )
+        } else {
+            let (projects, more) = live_projects(&*api, &token, origin).await?;
+            self.state().project_names.clear();
+            (projects, more)
+        };
+        self.state().project_names.extend(
+            projects
+                .iter()
+                .filter_map(|project| Some((project.id.clone(), project.display_name.clone()?))),
+        );
+        Ok(TargetsResult {
+            more,
+            targets: projects
+                .into_iter()
+                .map(|project| session::target(&project.id, project.display_name.as_deref()))
+                .collect(),
+        })
     }
 
     fn select(
@@ -1104,9 +1298,36 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
         future::ready(self.state().select(params))
     }
 
+    async fn choices(&self, params: ChoicesParams) -> Result<ChoicesResult, PluginError> {
+        let list = ZoneList::parse(params)?;
+        let api = self.configured()?.api;
+        let session = self.session()?;
+        let ProjectChoice::Chosen(project) = session.project else {
+            return Err(PluginError::new(
+                ErrorKind::NotSignedIn,
+                "Choose a project first.",
+            ));
+        };
+        let token = self.prover(&api).token(&session.credential).await?;
+        let origin = Origin::of(&session.credential);
+        let zones = open_zones(&*api, &token, &project.id, origin).await?;
+        Ok(ChoicesResult {
+            choices: list.choices(zones),
+        })
+    }
+
     async fn env(&self) -> Result<EnvResult, PluginError> {
         let state_dir = self.configured()?.state_dir;
         let session = self.session()?;
+        if let Some(expired) = session.expires_at.filter(|at| *at <= (self.host.now)()) {
+            let at = expired
+                .format(&Rfc3339)
+                .unwrap_or_else(|_unformattable| expired.to_string());
+            return Err(PluginError::new(
+                ErrorKind::Expired,
+                format!("This access token expired at {at}. Sign in again."),
+            ));
+        }
         let file = match &session.credential {
             Credential::AccessToken(_) => None,
             Credential::Document(document) => {
@@ -1151,7 +1372,7 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
         let mut failed = Vec::new();
         for name in [CREDENTIALS_FILE, REGION_FILE] {
             if let Err(error) = files::remove(&state_dir, name).await {
-                failed.push(format!("{}: {error}", state_dir.join(name).display()));
+                failed.push(format!("{}: {error}", shown_path(&state_dir.join(name))));
             }
         }
         if failed.is_empty() {

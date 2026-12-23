@@ -13,10 +13,8 @@ use tokio::time::{Instant, sleep};
 use crate::aws::{Aws, AwsError, AwsErrorKind, SsoAccount, SsoToken, TokenPoll};
 use crate::error;
 use crate::identity::{ACCOUNT, AccountId, Pins};
+use crate::methods::SignInMethod;
 use crate::region::Region;
-
-/// The method an SSO identity names.
-pub(crate) const METHOD: &str = "sso";
 
 /// What RFC 8628 adds to the polling interval for each `slow_down`.
 const SLOW_DOWN_STEP: Duration = Duration::from_secs(5);
@@ -64,7 +62,7 @@ impl SsoLogin {
         Identity {
             expires_at: self.expires_at.map(Into::into),
             kind: IdentityKind::User,
-            method: METHOD.to_owned(),
+            method: SignInMethod::Sso.name().to_owned(),
             principal: self.start_url.clone(),
             targets,
             warnings: Vec::new(),
@@ -80,8 +78,9 @@ impl SsoLogin {
 
     pub(crate) fn remember(&mut self, accounts: &[SsoAccount]) {
         for account in accounts {
-            self.account_names
-                .insert(account.id.clone(), account.name.clone());
+            if let Some(name) = &account.name {
+                self.account_names.insert(account.id.clone(), name.clone());
+            }
         }
     }
 }
@@ -267,7 +266,8 @@ pub(crate) fn sso_error(error: &AwsError, doing: &str) -> PluginError {
                 "IAM Identity Center refused {doing} ({detail}): check that you are assigned it, or sign in again"
             ),
         ),
-        AwsErrorKind::Unavailable
+        AwsErrorKind::Denied
+        | AwsErrorKind::Unavailable
         | AwsErrorKind::Network
         | AwsErrorKind::TimedOut
         | AwsErrorKind::Tls

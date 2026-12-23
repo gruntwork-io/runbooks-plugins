@@ -15,9 +15,19 @@ use crate::identity::AccountId;
 use crate::region::Region;
 use crate::secret::Secret;
 
-pub(crate) use aws_runtime::fs_util::Os;
+pub use aws_runtime::fs_util::Os;
 pub(crate) use profile_file::{PROFILE_FILE_VARIABLES, ProfileSettings, Profiles, read_profiles};
 pub use sdk::SdkAws;
+
+/// The [`Os`] whose home directory rules apply to the OS `name`, spelled
+/// as `std::env::consts::OS` spells it.
+#[must_use]
+pub fn os_named(name: &str) -> Os {
+    match name {
+        "windows" => Os::Windows,
+        _ => Os::Unix,
+    }
+}
 
 /// Keys that sign AWS requests.
 #[derive(Clone, Debug)]
@@ -116,8 +126,8 @@ pub struct SsoToken {
 pub struct SsoAccount {
     /// The account's id.
     pub id: AccountId,
-    /// The account's name in AWS Organizations, else its id.
-    pub name: String,
+    /// The account's name in AWS Organizations, if AWS gives one fit to show.
+    pub name: Option<String>,
 }
 
 /// The AWS calls the plugin makes.
@@ -198,6 +208,15 @@ pub trait Aws: Send + Sync + 'static {
         target: &Region,
         region: &Region,
     ) -> impl Future<Output = Result<bool, AwsError>> + Send;
+
+    /// Account `ListRegions`, every page, signed with `credentials`: the
+    /// regions their account has `ENABLED` or `ENABLED_BY_DEFAULT`, without
+    /// names that are not regions. `Denied` when AWS denies the call.
+    fn enabled_regions(
+        &self,
+        credentials: &AwsCredentials,
+        region: &Region,
+    ) -> impl Future<Output = Result<Vec<Region>, AwsError>> + Send;
 
     /// The keys `source` gives the instance or container the plugin runs on.
     fn source_credentials(
@@ -308,6 +327,8 @@ impl fmt::Display for Service {
 pub enum AwsErrorKind {
     /// AWS refused the keys or the token: unknown key, bad signature, access denied.
     Refused,
+    /// The keys work, but AWS denied the call.
+    Denied,
     /// The keys or the token have expired.
     Expired,
     /// AWS has no such thing for these keys or this token: an account or a
@@ -352,7 +373,14 @@ impl AwsError {
 
 #[cfg(test)]
 mod tests {
-    use super::{AwsError, AwsErrorKind, Service};
+    use super::{AwsError, AwsErrorKind, Os, Service, os_named};
+
+    #[test]
+    fn only_windows_takes_the_windows_home_rules() {
+        assert_eq!(os_named("windows"), Os::Windows);
+        assert_eq!(os_named("linux"), Os::Unix);
+        assert_eq!(os_named("macos"), Os::Unix);
+    }
 
     #[test]
     fn an_error_names_its_service() {

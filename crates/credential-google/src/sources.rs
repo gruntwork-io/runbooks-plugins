@@ -4,7 +4,9 @@
 use std::collections::HashMap;
 
 use crate::Secret;
+use crate::api::ProjectId;
 use crate::gcloud::{CONFIGURATION_VAR, ConfigurationName};
+use crate::session::PROJECT_ID;
 
 /// Credential variables, in precedence order.
 const CREDENTIAL_VARS: [(&str, Shape); 4] = [
@@ -36,7 +38,7 @@ pub(crate) struct FoundVars {
     pub(crate) credential: VarCredential,
     /// The variable it was read from, prefix included.
     pub(crate) var: String,
-    pub(crate) project: Option<String>,
+    pub(crate) project: Option<ProjectId>,
     pub(crate) region: Option<String>,
     pub(crate) zone: Option<String>,
     /// The gcloud configuration a run's gcloud uses.
@@ -74,18 +76,28 @@ impl Prefix {
     }
 }
 
+/// A variable, named with its prefix, whose value can't be used. Its value
+/// is never shown.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum UnusableVar {
+    #[error("{0} must be {rule}.", rule = ConfigurationName::rule())]
+    Configuration(String),
+    #[error("{0} must be {PROJECT_ID}.")]
+    Project(String),
+}
+
 /// Each credential variable set in `vars`, read with `prefix`, in precedence
 /// order. A project with no credential beside it authenticates nothing, so it
 /// finds nothing.
 ///
 /// # Errors
 ///
-/// The configuration variable's name, prefix included, if gcloud wouldn't
-/// accept its value.
+/// [`UnusableVar`] if gcloud wouldn't accept the configuration variable's
+/// value, or the first project variable set isn't a [`ProjectId`].
 pub(crate) fn find(
     vars: &HashMap<String, String>,
     prefix: &Prefix,
-) -> Result<Vec<FoundVars>, String> {
+) -> Result<Vec<FoundVars>, UnusableVar> {
     let get = |name: &str| {
         vars.get(&format!("{}{name}", prefix.0))
             .map(|value| value.trim())
@@ -102,7 +114,15 @@ pub(crate) fn find(
     let configuration = get(CONFIGURATION_VAR)
         .map(|name| ConfigurationName::parse(name.to_owned()))
         .transpose()
-        .map_err(|_name| format!("{}{CONFIGURATION_VAR}", prefix.0))?;
+        .map_err(|_name| UnusableVar::Configuration(format!("{}{CONFIGURATION_VAR}", prefix.0)))?;
+    let project = PROJECT_VARS
+        .iter()
+        .find_map(|name| get(name).map(|value| (name, value)))
+        .map(|(name, value)| {
+            ProjectId::new(value.to_owned())
+                .ok_or_else(|| UnusableVar::Project(format!("{}{name}", prefix.0)))
+        })
+        .transpose()?;
     Ok(set
         .into_iter()
         .map(|(name, value, shape)| FoundVars {
@@ -112,7 +132,7 @@ pub(crate) fn find(
                 Shape::Token => VarCredential::Token(Secret::new(value)),
             },
             var: format!("{}{name}", prefix.0),
-            project: first(&PROJECT_VARS),
+            project: project.clone(),
             region: first(&REGION_VARS),
             zone: first(&ZONE_VARS),
             configuration: configuration.clone(),
@@ -123,8 +143,10 @@ pub(crate) fn find(
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::error::Error;
 
     use super::{Prefix, VarCredential, find};
+    use crate::api::ProjectId;
 
     fn vars(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs
@@ -134,7 +156,7 @@ mod tests {
     }
 
     #[test]
-    fn a_path_comes_before_inline_json_and_a_token() -> Result<(), String> {
+    fn a_path_comes_before_inline_json_and_a_token() -> Result<(), Box<dyn Error>> {
         let found = find(
             &vars(&[
                 ("GOOGLE_OAUTH_ACCESS_TOKEN", "ya29.token"),
@@ -161,7 +183,7 @@ mod tests {
         assert!(
             found
                 .iter()
-                .all(|found| found.project.as_deref() == Some("second"))
+                .all(|found| found.project.as_ref().map(ProjectId::as_str) == Some("second"))
         );
         Ok(())
     }
@@ -175,7 +197,7 @@ mod tests {
     }
 
     #[test]
-    fn a_prefix_reads_only_prefixed_names() -> Result<(), String> {
+    fn a_prefix_reads_only_prefixed_names() -> Result<(), Box<dyn Error>> {
         let prefix = Prefix::parse(Some("CI_".to_owned()))?;
         let env = vars(&[
             ("GOOGLE_OAUTH_ACCESS_TOKEN", "unprefixed"),
@@ -183,7 +205,7 @@ mod tests {
         ]);
         let found = find(&env, &prefix)?;
         let [found] = found.as_slice() else {
-            return Err(format!("expected one credential, found {found:?}"));
+            return Err(format!("expected one credential, found {found:?}").into());
         };
         assert_eq!(found.var, "CI_CLOUDSDK_AUTH_ACCESS_TOKEN");
         assert!(

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use reqwest::Url;
 use runbooks_plugin_protocol::credential::{ErrorKind, MethodUnavailable};
-use runbooks_plugin_transport::{PluginError, Prompts};
+use runbooks_plugin_transport::{PluginError, Prompts, shown_path};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -22,7 +22,7 @@ use crate::credential::{
     CLOUD_PLATFORM_SCOPE, Document, Origin, api_error, crypto_error, parse_document,
 };
 use crate::crypto;
-use crate::files::{self, ReadError};
+use crate::files::{self, AbsolutePath, ReadError};
 use crate::session::invalid_params;
 
 pub(crate) const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -165,33 +165,38 @@ async fn read_client_file(
     what: &str,
     env: &HashMap<String, String>,
 ) -> Result<Client, PluginError> {
+    let path = given_file(path, what, env)?;
+    let text = files::read_text(&path, MAX_CLIENT_FILE_BYTES)
+        .await
+        .map_err(|error: ReadError| {
+            invalid_params(format!("{what} {}: the file {error}", shown_path(&path)))
+        })?;
+    parse_client(&text).map_err(|problem| {
+        invalid_params(format!(
+            "{what} {} {problem}. Download a Desktop app client's JSON from the Google Cloud console.",
+            shown_path(&path)
+        ))
+    })
+}
+
+/// The file that field or variable `what` gives as `path`: an absolute path,
+/// or one under the home directory in `env` with a leading `~`.
+pub(crate) fn given_file(
+    path: &str,
+    what: &str,
+    env: &HashMap<String, String>,
+) -> Result<AbsolutePath, PluginError> {
     let path = expand_home(path.trim(), env).ok_or_else(|| {
         invalid_params(format!(
             "{what} starts with ~, but no home directory is set to expand it"
         ))
     })?;
-    if !path.is_absolute() {
-        return Err(invalid_params(format!(
-            "{what} must be an absolute path, not {}",
-            path.display()
-        )));
-    }
-    let text = files::read_text(&path, MAX_CLIENT_FILE_BYTES)
-        .await
-        .map_err(|error: ReadError| {
-            invalid_params(format!("{what} {}: the file {error}", path.display()))
-        })?;
-    parse_client(&text).map_err(|problem| {
-        invalid_params(format!(
-            "{what} {} {problem}. Download a Desktop app client's JSON from the Google Cloud console.",
-            path.display()
-        ))
-    })
+    AbsolutePath::parse(path).map_err(|error| invalid_params(format!("{what} {error}")))
 }
 
 /// `path` with a leading `~` as the home directory in `env`; none when it
 /// has one and `env` names no home.
-pub(crate) fn expand_home(path: &str, env: &HashMap<String, String>) -> Option<PathBuf> {
+fn expand_home(path: &str, env: &HashMap<String, String>) -> Option<PathBuf> {
     let rest = match path {
         "~" => "",
         _ => match path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {

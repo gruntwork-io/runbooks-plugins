@@ -2,10 +2,12 @@
 
 use std::collections::HashMap;
 
-use runbooks_plugin_transport::{PluginError, shown_name};
+use runbooks_plugin_transport::{PluginError, listed, shown_name};
 
 use crate::session::{Candidate, invalid_params};
 
+/// The most items an error lists before it counts the rest.
+pub(crate) const MAX_LISTED_ITEMS: usize = 8;
 pub(crate) const DEFAULT_REGION: &str = "defaultRegion";
 const DEFAULT_ZONE: &str = "defaultZone";
 const REGION: &str = "region, such as us-central1";
@@ -21,8 +23,8 @@ fn name_rule() -> String {
 /// The block's `defaultRegion` and `defaultZone`.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Settings {
-    region: Option<String>,
-    zone: Option<String>,
+    region: Option<ComputeName>,
+    zone: Option<ComputeName>,
 }
 
 impl Settings {
@@ -43,7 +45,7 @@ impl Settings {
                 let unknown = (!unknown.is_empty()).then(|| {
                     format!(
                         "settings has no {}; this plugin's settings are {DEFAULT_REGION} and {DEFAULT_ZONE}",
-                        unknown.join(", ")
+                        listed(&unknown, ", ", MAX_LISTED_ITEMS)
                     )
                 });
                 let problems: Vec<String> = [unknown, region.err(), zone.err()]
@@ -60,13 +62,13 @@ impl Settings {
     /// block's region.
     pub(crate) fn apply(&self, candidate: Candidate, choice: &RegionChoice) -> Candidate {
         let region = match choice {
-            RegionChoice::Unset => self.region.clone().or(candidate.region),
+            RegionChoice::Unset => self.region.clone().map(String::from).or(candidate.region),
             RegionChoice::Cleared => candidate.region,
-            RegionChoice::Picked(region) => Some(region.0.clone()),
+            RegionChoice::Picked(region) => Some(region.as_str().to_owned()),
         };
         Candidate {
             region,
-            zone: self.zone.clone().or(candidate.zone),
+            zone: self.zone.clone().map(String::from).or(candidate.zone),
             ..candidate
         }
     }
@@ -75,7 +77,7 @@ impl Settings {
     /// the setting is no pick.
     pub(crate) fn kept(&self, choice: RegionChoice) -> RegionChoice {
         match choice {
-            RegionChoice::Picked(region) if self.region.as_ref() == Some(&region.0) => {
+            RegionChoice::Picked(region) if self.region.as_ref() == Some(&region) => {
                 RegionChoice::Unset
             }
             choice @ (RegionChoice::Unset | RegionChoice::Cleared | RegionChoice::Picked(_)) => {
@@ -94,12 +96,8 @@ pub(crate) enum RegionChoice {
     /// applies.
     Cleared,
     /// A region, which wins over the block's and the credential's.
-    Picked(RegionName),
+    Picked(ComputeName),
 }
-
-/// A region name that [`RegionChoice::parse`] checked.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RegionName(String);
 
 /// Text that is neither empty nor a region name.
 #[derive(Debug)]
@@ -111,8 +109,9 @@ impl RegionChoice {
         match text {
             None => Ok(Self::Unset),
             Some(text) if text.is_empty() => Ok(Self::Cleared),
-            Some(text) if is_name(&text) => Ok(Self::Picked(RegionName(text))),
-            Some(_) => Err(NotARegion),
+            Some(text) => ComputeName::parse(&text)
+                .map(Self::Picked)
+                .ok_or(NotARegion),
         }
     }
 
@@ -122,7 +121,7 @@ impl RegionChoice {
         match self {
             Self::Unset => None,
             Self::Cleared => Some(""),
-            Self::Picked(region) => Some(&region.0),
+            Self::Picked(region) => Some(region.as_str()),
         }
     }
 }
@@ -148,7 +147,7 @@ fn take(
     settings: &mut HashMap<String, String>,
     name: &str,
     what: &str,
-) -> Result<Option<String>, String> {
+) -> Result<Option<ComputeName>, String> {
     let Some(value) = settings
         .remove(name)
         .map(|value| value.trim().to_owned())
@@ -156,24 +155,39 @@ fn take(
     else {
         return Ok(None);
     };
-    if is_name(&value) {
-        Ok(Some(value))
-    } else {
-        Err(format!(
+    ComputeName::parse(&value).map(Some).ok_or_else(|| {
+        format!(
             "settings.{name} must be a Google Cloud {what}: {}",
             name_rule()
-        ))
+        )
+    })
+}
+
+/// A name that follows Compute Engine's rule, as a region's or zone's does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ComputeName(String);
+
+impl ComputeName {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        let bytes = text.as_bytes();
+        (bytes.len() <= MAX_NAME_BYTES
+            && bytes.first().is_some_and(u8::is_ascii_lowercase)
+            && bytes
+                .last()
+                .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+            && bytes
+                .iter()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-'))
+        .then(|| Self(text.to_owned()))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
-fn is_name(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    bytes.len() <= MAX_NAME_BYTES
-        && bytes.first().is_some_and(u8::is_ascii_lowercase)
-        && bytes
-            .last()
-            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-        && bytes
-            .iter()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+impl From<ComputeName> for String {
+    fn from(name: ComputeName) -> Self {
+        name.0
+    }
 }

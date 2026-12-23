@@ -7,7 +7,7 @@ use std::fs;
 use std::path::Path;
 
 use jsonschema::{Draft, Registry, Validator};
-use runbooks_plugin_protocol::{ReachId, base, credential};
+use runbooks_plugin_protocol::{MaxChars, base, credential};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -402,6 +402,19 @@ fn a_choice_without_a_label_is_refused() -> TestResult {
     )
 }
 
+#[test]
+fn a_choice_carries_a_detail_and_why_it_is_unavailable() -> TestResult {
+    round_trip::<credential::Field>(
+        "credential.schema.json#/$defs/field",
+        &field_with_choices(&json!([{
+            "value": "dev",
+            "label": "dev",
+            "detail": "Project sandbox-1234 · europe-west1",
+            "unavailable": "Set up for another account: \"ana@example.org\"",
+        }])),
+    )
+}
+
 // Runbooks 333e3840 (draft PR #547): a sign-in method can ask for one field
 // of a group.
 
@@ -604,7 +617,7 @@ fn a_reach_id_is_at_most_256_characters() -> TestResult {
     let fits = json!({"level": "tenant", "ids": ["t", astral]});
     round_trip::<credential::ReachParams>(def, &fits)?;
     let ids = serde_json::from_value::<credential::ReachParams>(fits)?.ids;
-    let ids: Vec<&str> = ids.iter().map(ReachId::as_str).collect();
+    let ids: Vec<&str> = ids.iter().map(MaxChars::as_str).collect();
     assert_eq!(ids, ["t", astral.as_str()]);
     for long in ["a".repeat(257), "\u{1F600}".repeat(257)] {
         let too_long = json!({"level": "tenant", "ids": ["t", long]});
@@ -618,4 +631,98 @@ fn a_reach_id_is_at_most_256_characters() -> TestResult {
         );
     }
     Ok(())
+}
+
+// The cloud lookups v1 spec: a plugin answers choices for the lists it names.
+
+#[test]
+fn choices_params_name_a_list_and_may_name_a_parent() -> TestResult {
+    let def = "credential.schema.json#/$defs/choicesParams";
+    round_trip::<credential::ChoicesParams>(def, &json!({"list": "region"}))?;
+    round_trip::<credential::ChoicesParams>(def, &json!({"list": "zone", "parent": "us-east-1"}))
+}
+
+#[test]
+fn a_choices_result_holds_up_to_a_thousand_choices() -> TestResult {
+    let def = "credential.schema.json#/$defs/choicesResult";
+    let choice = json!({"value": "us-east-1", "label": "US East (N. Virginia)"});
+    round_trip::<credential::ChoicesResult>(def, &json!({"choices": items(&choice, 1000)}))?;
+    let detailed =
+        json!({"value": "dev", "label": "dev", "detail": "Project sandbox-1234 · europe-west1"});
+    round_trip::<credential::ChoicesResult>(def, &json!({"choices": [detailed]}))?;
+    assert_schema_refuses(def, &json!({"choices": items(&choice, 1001)}))
+}
+
+#[test]
+fn a_list_is_at_most_64_characters_and_a_parent_256() -> TestResult {
+    let def = "credential.schema.json#/$defs/choicesParams";
+    // Astral: four bytes and two UTF-16 units each. Decomposed: a letter and
+    // a combining mark, two characters shown as one. The caps count
+    // characters.
+    let astral = |count| "\u{1F600}".repeat(count);
+    let decomposed =
+        |count: usize| format!("{}{}", "e\u{301}".repeat(count / 2), "e".repeat(count % 2));
+    for fits in [
+        json!({"list": astral(64), "parent": astral(256)}),
+        json!({"list": decomposed(64), "parent": decomposed(256)}),
+    ] {
+        round_trip::<credential::ChoicesParams>(def, &fits)?;
+    }
+    for (too_long, max) in [
+        (json!({"list": astral(65)}), 64),
+        (json!({"list": decomposed(65)}), 64),
+        (json!({"list": "zone", "parent": astral(257)}), 256),
+        (json!({"list": "zone", "parent": decomposed(257)}), 256),
+    ] {
+        assert_refused::<credential::ChoicesParams>(def, &too_long)?;
+        let refused = serde_json::from_value::<credential::ChoicesParams>(too_long)
+            .err()
+            .ok_or("too long a name was accepted")?;
+        assert!(
+            refused
+                .to_string()
+                .contains(&format!("longer than {max} characters")),
+            "{refused}"
+        );
+    }
+    Ok(())
+}
+
+fn configure_result(choice_lists: Option<Value>) -> Value {
+    let mut result = json!({"protocolVersion": "1", "driverVersion": "0.0.0", "methods": [], "levels": [], "sources": [], "requirements": [], "names": []});
+    if let (Some(lists), Some(object)) = (choice_lists, result.as_object_mut()) {
+        object.insert("choiceLists".to_owned(), lists);
+    }
+    result
+}
+
+#[test]
+fn configure_may_name_the_choice_lists_it_answers() -> TestResult {
+    let def = "credential.schema.json#/$defs/configureResult";
+    round_trip::<credential::ConfigureResult>(def, &configure_result(None))?;
+    round_trip::<credential::ConfigureResult>(
+        def,
+        &configure_result(Some(json!(["region", "zone"]))),
+    )?;
+    let empty = configure_result(Some(json!([])));
+    assert_valid(def, &empty)?;
+    let empty: credential::ConfigureResult = serde_json::from_value(empty)?;
+    assert_eq!(serde_json::to_value(empty)?, configure_result(None));
+    Ok(())
+}
+
+#[test]
+fn a_choice_list_name_in_configure_is_at_most_64_characters() -> TestResult {
+    let def = "credential.schema.json#/$defs/configureResult";
+    let named = |name: String| configure_result(Some(json!([name])));
+    round_trip::<credential::ConfigureResult>(def, &named("a".repeat(64)))?;
+    assert_refused::<credential::ConfigureResult>(def, &named("a".repeat(65)))
+}
+
+#[test]
+fn targets_may_say_the_list_was_cut() -> TestResult {
+    let def = "credential.schema.json#/$defs/targetsResult";
+    let target = json!({"id": "sandbox-1234", "name": "Sandbox"});
+    round_trip::<credential::TargetsResult>(def, &json!({"targets": [target]}))?;
+    round_trip::<credential::TargetsResult>(def, &json!({"targets": [target], "more": true}))
 }

@@ -57,7 +57,7 @@ pub(crate) struct Session {
     pub home: Principal,
     /// Why `home`'s kind is uncertain, if it is.
     pub home_warning: Option<String>,
-    pub tenants: Vec<Tenant>,
+    pub tenants: Tenants,
     pub subscriptions: Vec<Subscription>,
     /// Each tenant the login holds, with the account that makes it a bare
     /// `az`'s default.
@@ -71,6 +71,13 @@ pub(crate) struct Session {
     pub service_principal: Option<ServicePrincipal>,
     /// When `az`'s access token expires, if `az` says.
     pub token_expires_at: Option<OffsetDateTime>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Tenants {
+    pub list: Vec<Tenant>,
+    /// Whether `list` came from a tenant list that stopped early.
+    pub cut: bool,
 }
 
 pub(crate) enum Stage {
@@ -139,7 +146,7 @@ impl Session {
     }
 
     pub(crate) fn tenant(&self, id: &TenantId) -> Option<&Tenant> {
-        self.tenants.iter().find(|tenant| &tenant.id == id)
+        self.tenants.list.iter().find(|tenant| &tenant.id == id)
     }
 
     pub(crate) fn tenant_name(&self, id: &TenantId) -> Option<String> {

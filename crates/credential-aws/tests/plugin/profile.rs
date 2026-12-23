@@ -132,7 +132,7 @@ async fn without_a_region_of_its_own_a_profile_takes_the_default_region() -> Tes
     assert_eq!(values.get("AWS_REGION").ok_or("no region")?.0, "us-east-1");
 
     // With the field left empty, the block's.
-    let mut app = App::serving(aws, env)?;
+    let mut app = App::serving(aws, env, Os::Unix)?;
     app.ok(
         "configure",
         configure_params(&json!({"defaultRegion": "eu-north-1"})),
@@ -146,9 +146,9 @@ async fn without_a_region_of_its_own_a_profile_takes_the_default_region() -> Tes
     Ok(())
 }
 
-/// The `profile` field's choices, as (value, label).
-fn profile_choices(configured: &Value) -> Result<Vec<(String, String)>, Box<dyn Error>> {
-    let choices = configured
+/// The `profile` field's choices, as configure sent them.
+fn profile_choices(configured: &Value) -> Result<Vec<Value>, Box<dyn Error>> {
+    Ok(configured
         .pointer("/methods")
         .and_then(Value::as_array)
         .and_then(|methods| methods.iter().find(|m| m["name"] == "profile"))
@@ -158,20 +158,12 @@ fn profile_choices(configured: &Value) -> Result<Vec<(String, String)>, Box<dyn 
         .get("choices")
         .and_then(Value::as_array)
         .cloned()
-        .unwrap_or_default();
-    choices
-        .iter()
-        .map(|choice| {
-            Ok((
-                choice["value"].as_str().ok_or("value")?.to_owned(),
-                choice["label"].as_str().ok_or("label")?.to_owned(),
-            ))
-        })
-        .collect()
+        .unwrap_or_default())
 }
 
 /// As the block's Local Profile tab lists them: static keys, or a role with
-/// a source profile or credential source, once each, sorted. No other field
+/// a source profile or credential source, once each, sorted. Each choice is
+/// its name alone, with no detail and nothing unavailable. No other field
 /// lists choices, and never a secret one.
 #[tokio::test]
 async fn configure_lists_the_profiles_with_keys_or_a_role_as_the_profile_fields_choices()
@@ -212,9 +204,9 @@ role_arn = arn:aws:iam::123456789012:role/x
     let configured = app
         .ok("configure", configure_params(&json!({})), "configureResult")
         .await?;
-    let listed: Vec<(String, String)> = ["ci", "default", "deploy", "dev", "eks"]
+    let listed: Vec<Value> = ["ci", "default", "deploy", "dev", "eks"]
         .iter()
-        .map(|name| ((*name).to_owned(), (*name).to_owned()))
+        .map(|name| json!({"value": name, "label": name}))
         .collect();
     assert_eq!(profile_choices(&configured)?, listed);
 
@@ -289,7 +281,8 @@ async fn more_profiles_than_the_schema_allows_list_none() -> TestResult {
         let choices = profile_choices(&configured)?;
         assert_eq!(choices.len(), listed, "{count} profiles");
         if let (Some(first), Some(last)) = (choices.first(), choices.last()) {
-            assert_eq!((first.0.as_str(), last.0.as_str()), ("p0000", "p0999"));
+            let values = (first["value"].as_str(), last["value"].as_str());
+            assert_eq!(values, (Some("p0000"), Some("p0999")));
         }
     }
     Ok(())
@@ -342,7 +335,8 @@ region = us-gov-east-1
     assert_eq!(at(&identity, "/kind"), "role");
     assert_eq!(at(&identity, "/targets/role/id"), "deploy");
     assert_eq!(at(&identity, "/expiresAt"), IN_AN_HOUR);
-    let values = values_of(&app.ok("env", json!({}), "envResult").await?)?;
+    let env = app.ok("env", json!({}), "envResult").await?;
+    let values = values_of(&env)?;
     assert_eq!(
         values.get("AWS_ACCESS_KEY_ID").ok_or("no key")?.0,
         "ASIADEPLOY"
@@ -355,6 +349,7 @@ region = us-gov-east-1
         values.get("AWS_REGION").ok_or("no region")?.0,
         "us-gov-east-1"
     );
+    assert_identity_values(&env, [ACCOUNT, "sandbox", DEPLOY_ARN, "deploy", "profile"])?;
     Ok(())
 }
 
@@ -501,9 +496,15 @@ region = us-gov-east-1
         .await?;
     fs::write(&token_file, "test-oidc-token-2")?;
     let env = app.ok("env", json!({}), "envResult").await?;
+    let values = values_of(&env)?;
     assert_eq!(
-        values_of(&env)?.get("AWS_ACCESS_KEY_ID").ok_or("no key")?.0,
+        values.get("AWS_ACCESS_KEY_ID").ok_or("no key")?.0,
         "ASIANEW"
+    );
+    // A profile sign-in, whatever its base.
+    assert_eq!(
+        values.get("AWS_AUTH_TYPE").ok_or("no auth type")?.0,
+        "profile"
     );
     let now = OffsetDateTime::parse(NOW, &Rfc3339)?.unix_timestamp();
     let deploy = format!("assume {DEPLOY_ROLE} as runbooks-{now} with ASIAOPS in us-gov-west-1");
@@ -525,14 +526,15 @@ region = us-gov-east-1
 
 /// Signing in again reads the same file, so only a new token there helps.
 #[tokio::test]
-async fn an_expired_or_refused_web_identity_token_names_its_file() -> TestResult {
+async fn an_expired_or_refused_web_identity_token_names_its_file_and_role() -> TestResult {
     let tokens = tempfile::tempdir()?;
     let token_file = tokens.path().join("token");
     fs::write(&token_file, "test-oidc-token")?;
+    let role = format!("{OPS_ROLE}\u{1b}[2J{}", "r".repeat(300));
     let config = format!(
         "
 [profile ci]
-role_arn = {OPS_ROLE}
+role_arn = {role}
 web_identity_token_file = {}
 ",
         token_file.display()
@@ -540,7 +542,7 @@ web_identity_token_file = {}
     let (_home, env) = home(&config, "", &[])?;
     let sts = |kind, detail| Err(AwsError::new(Service::Sts, kind, detail));
     let aws = FakeAws::default().assumes(
-        OPS_ROLE,
+        &role,
         vec![
             sts(
                 AwsErrorKind::Expired,
@@ -554,12 +556,14 @@ web_identity_token_file = {}
     );
     let mut app = App::start(aws, env).await?;
     let file = token_file.display().to_string();
+    // The role shows its first 256 characters, the escaped ESC taking 6.
+    let refused = format!(
+        "while assuming role \"{OPS_ROLE}\\u{{1b}}[2J{}…\" in us-east-1 (IDPRejectedClaim: Incorrect token audience): write a new token there, or check that the role's trust policy accepts its claims",
+        "r".repeat(256 - OPS_ROLE.len() - 9)
+    );
     for (kind, says) in [
         ("expired", "write a new token there, then sign in again"),
-        (
-            "accessDenied",
-            "check that the role's trust policy accepts its claims",
-        ),
+        ("accessDenied", refused.as_str()),
     ] {
         let error = app
             .fails("signIn", profile_sign_in("ci", &[])?, kind)
@@ -659,6 +663,26 @@ web_identity_token_file = {binary}
 }
 
 #[tokio::test]
+async fn a_web_identity_token_file_is_shown_escaped_and_cut() -> TestResult {
+    let config = format!(
+        "[profile ci]\nrole_arn = {OPS_ROLE}\nweb_identity_token_file = /abs/\u{1b}[2J{}\n",
+        "x".repeat(4_000)
+    );
+    let (_home, env) = home(&config, "", &[])?;
+    let mut app = App::start(FakeAws::default(), env).await?;
+    let error = app
+        .fails("signIn", profile_sign_in("ci", &[])?, "invalidParams")
+        .await?;
+    let shown = message(&error)?;
+    assert!(
+        shown.starts_with("profile \"ci\"'s web_identity_token_file /abs/\\u{1b}[2Jx"),
+        "{shown}"
+    );
+    assert!(shown.chars().count() < 1_200, "{shown}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_overrides_name_the_files_and_tilde_is_the_home_directory() -> TestResult {
     let (home_dir, _) = home("", "", &[])?;
     let custom = home_dir.path().join("custom");
@@ -690,6 +714,34 @@ async fn the_overrides_name_the_files_and_tilde_is_the_home_directory() -> TestR
         .await?;
     let values = values_of(&app.ok("env", json!({}), "envResult").await?)?;
     assert_eq!(values.get("AWS_REGION").ok_or("no region")?.0, "ap-south-1");
+    Ok(())
+}
+
+/// Configure and a sign-in both find the files under the home directory of
+/// the OS the plugin is given, whatever OS runs the test.
+#[tokio::test]
+async fn on_windows_configure_and_a_sign_in_read_the_files_under_userprofile() -> TestResult {
+    let (profile, _) = home("", KEYS, &[])?;
+    let env = environment(&[(
+        "USERPROFILE",
+        profile
+            .path()
+            .to_str()
+            .ok_or("a UTF-8 temporary directory")?,
+    )]);
+    let aws = FakeAws::default().caller("AKIADEV", OTHER_ACCOUNT, USER_ARN)?;
+    let mut app = App::serving(aws, env, Os::Windows)?;
+    let configured = app
+        .ok("configure", configure_params(&json!({})), "configureResult")
+        .await?;
+    let choices = profile_choices(&configured)?;
+    let names: Vec<Option<&str>> = choices
+        .iter()
+        .map(|choice| choice["value"].as_str())
+        .collect();
+    assert_eq!(names, [Some("default"), Some("dev")]);
+    app.ok("signIn", profile_sign_in("dev", &[])?, "signInResult")
+        .await?;
     Ok(())
 }
 
@@ -768,7 +820,7 @@ region = eu-west-1
         ("nothing", "profile \"nothing\" has no keys"),
         (
             "nope",
-            "there is no AWS profile \"nope\" in ~/.aws/config or ~/.aws/credentials: the profiles are default, dev, ghostly",
+            "there is no AWS profile \"nope\" in ~/.aws/config or ~/.aws/credentials: the profiles are \"default\", \"dev\", \"ghostly\"",
         ),
     ] {
         let error = app
@@ -778,6 +830,41 @@ region = eu-west-1
     }
     assert_eq!(aws.calls(), []);
     assert_eq!(aws.sso_log(), Vec::<String>::new());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_missing_profile_shows_the_name_files_and_first_ten_profiles_escaped_and_cut()
+-> TestResult {
+    let mut credentials = format!("[a{}]\nregion = eu-west-1\n", "x".repeat(5_000));
+    for n in 1..=12 {
+        write!(credentials, "[p{n:02}]\nregion = eu-west-1\n")?;
+    }
+    let config_file = format!("/abs/\u{1b}[2J{}", "y".repeat(4_000));
+    let (_home, env) = home("", &credentials, &[("AWS_CONFIG_FILE", &config_file)])?;
+    let mut app = App::start(FakeAws::default(), env).await?;
+    let name = format!("\u{1b}[2J{}", "z".repeat(600_000));
+    let error = app
+        .fails("signIn", profile_sign_in(&name, &[])?, "invalidParams")
+        .await?;
+    let shown = message(&error)?;
+    // An escaped ESC takes 6 of the 64 characters, "[2J" 3 more.
+    assert!(
+        shown.starts_with(&format!(
+            "there is no AWS profile \"\\u{{1b}}[2J{}…\" in /abs/\\u{{1b}}[2Jy",
+            "z".repeat(55)
+        )),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(&format!(
+            ": the profiles are \"a{}…\", \"p01\"",
+            "x".repeat(63)
+        )),
+        "{shown}"
+    );
+    assert!(shown.ends_with(", \"p09\" and 3 more"), "{shown}");
+    assert!(shown.chars().count() < 2_000, "{shown}");
     Ok(())
 }
 
@@ -793,7 +880,7 @@ async fn a_file_that_does_not_parse_names_its_line_and_never_its_values() -> Tes
     let configured = app
         .ok("configure", configure_params(&json!({})), "configureResult")
         .await?;
-    assert_eq!(profile_choices(&configured)?, Vec::new());
+    assert_eq!(profile_choices(&configured)?, Vec::<Value>::new());
     let error = app
         .fails("signIn", profile_sign_in("dev", &[])?, "invalidParams")
         .await?;
@@ -826,9 +913,14 @@ region = us-gov-east-1
     app.ok("signIn", profile_sign_in("deploy", &[])?, "signInResult")
         .await?;
     let env = app.ok("env", json!({}), "envResult").await?;
+    let values = values_of(&env)?;
     assert_eq!(
-        values_of(&env)?.get("AWS_ACCESS_KEY_ID").ok_or("no key")?.0,
+        values.get("AWS_ACCESS_KEY_ID").ok_or("no key")?.0,
         "ASIANEW"
+    );
+    assert_eq!(
+        values.get("AWS_AUTH_TYPE").ok_or("no auth type")?.0,
+        "profile"
     );
     assert_eq!(at(&env, "/expiresAt"), IN_AN_HOUR);
     assert_eq!(aws.sso_log().len(), 2);
@@ -866,7 +958,7 @@ region = us-gov-east-1
         .await?;
     let error = app.fails("env", json!({}), "network").await?;
     assert!(
-        message(&error)?.contains(&format!("assuming role {DEPLOY_ROLE}")),
+        message(&error)?.contains(&format!("assuming role \"{DEPLOY_ROLE}\" in ")),
         "{error}"
     );
     assert_eq!(aws.sso_log().len(), 2);

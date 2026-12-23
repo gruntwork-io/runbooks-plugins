@@ -15,8 +15,9 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jsonschema::{Draft, Registry, Validator};
 use reqwest::Url;
 use runbooks_credential_google::{
-    ApiError, FetchError, GoogleApi, GooglePlugin, Host, OAuthError, Project, ProjectPage, Secret,
-    StsHost, SubjectRequest, Token, TokenExchange, TokenInfo, TokenRequest,
+    ApiError, FetchError, GoogleApi, GooglePlugin, Host, OAuthError, Project, ProjectId,
+    ProjectPage, Secret, StsHost, SubjectRequest, Token, TokenExchange, TokenInfo, TokenRequest,
+    Zone, ZonePage,
 };
 use runbooks_plugin_protocol::PROTOCOL_VERSION;
 use runbooks_plugin_transport::{OwnerOnly, ServeError, serve};
@@ -93,15 +94,25 @@ struct GoogleState {
     /// What exchanging an authorization code answers: its refresh token.
     codes: HashMap<String, Result<Option<&'static str>, OAuthError>>,
     projects: Vec<Project>,
+    /// The project ID `projects.get` finds for each project number.
+    numbers: HashMap<String, String>,
     /// Each project `projects.get` refuses, and the access token it refuses.
     denied: Vec<(String, String)>,
+    /// Each name `projects.get` answers 400 `INVALID_ARGUMENT` for.
+    invalid: Vec<String>,
+    /// Each name `projects.get` was asked for.
+    project_gets: Vec<String>,
     token_requests: Vec<TokenRequest>,
     /// What a subject token URL answers: its body, or an HTTP status.
     urls: HashMap<String, Result<String, u16>>,
     /// Each subject token fetch, STS exchange and impersonation, as a line.
     federation: Vec<String>,
     page_sizes: Vec<u32>,
-    /// Every search page is empty and names another.
+    zones: Vec<Zone>,
+    /// The `ErrorInfo` reason of the 403 that refuses zones.list.
+    zones_refused: Option<&'static str>,
+    zone_pages: usize,
+    /// Every search or zones page is empty and names another.
     endless: bool,
     /// The call that never answers.
     stalled: Option<Call>,
@@ -138,15 +149,45 @@ impl Google {
         self
     }
 
+    /// An empty `name` is none. An `id` that isn't a [`ProjectId`] is
+    /// dropped, as the client drops it.
     pub(crate) fn project(&self, id: &str, name: &str, state: Option<&str>) -> &Self {
+        let Some(id) = ProjectId::new(id.to_owned()) else {
+            return self;
+        };
         self.with(|google| {
             google.projects.push(Project {
-                id: id.to_owned(),
-                display_name: Some(name.to_owned()),
+                id,
+                display_name: Some(name.to_owned()).filter(|name| !name.is_empty()),
                 state: state.map(str::to_owned),
             });
         });
         self
+    }
+
+    pub(crate) fn number(&self, number: &str, id: &str) -> &Self {
+        self.with(|state| state.numbers.insert(number.to_owned(), id.to_owned()));
+        self
+    }
+
+    pub(crate) fn invalid(&self, name: &str) -> &Self {
+        self.with(|state| state.invalid.push(name.to_owned()));
+        self
+    }
+
+    pub(crate) fn zone(&self, name: &str, region: &str) -> Result<&Self, &'static str> {
+        let zone = Zone::new(name, region).ok_or("not a Compute Engine zone")?;
+        self.with(|state| state.zones.push(zone));
+        Ok(self)
+    }
+
+    pub(crate) fn refuse_zones(&self, reason: &'static str) -> &Self {
+        self.with(|state| state.zones_refused = Some(reason));
+        self
+    }
+
+    pub(crate) fn zone_pages(&self) -> usize {
+        self.with(|state| state.zone_pages)
     }
 
     pub(crate) fn url(&self, url: &str, answer: Result<String, u16>) -> &Self {
@@ -183,6 +224,10 @@ impl Google {
 
     pub(crate) fn page_sizes(&self) -> Vec<u32> {
         self.with(|state| state.page_sizes.clone())
+    }
+
+    pub(crate) fn project_gets(&self) -> Vec<String> {
+        self.with(|state| state.project_gets.clone())
     }
 
     fn answer_token(&self, request: TokenRequest) -> Result<Token, ApiError> {
@@ -270,14 +315,47 @@ impl Google {
         })
     }
 
-    fn find_project(&self, access_token: &Secret, project_id: &str) -> Result<Project, ApiError> {
+    /// Every zone in one page, whatever the project.
+    fn zone_page(&self, access_token: &Secret) -> Result<ZonePage, ApiError> {
         self.grant_for(access_token)
             .ok_or(ApiError::Refused(OAuthError::InvalidToken))?;
         self.with(|state| {
+            state.zone_pages += 1;
+            if let Some(reason) = state.zones_refused {
+                return Err(ApiError::Status {
+                    status: 403,
+                    rpc_status: Some("PERMISSION_DENIED".to_owned()),
+                    reasons: vec![reason.to_owned()],
+                });
+            }
+            Ok(ZonePage {
+                zones: if state.endless {
+                    Vec::new()
+                } else {
+                    state.zones.clone()
+                },
+                next_page_token: state.endless.then(|| "next".to_owned()),
+            })
+        })
+    }
+
+    fn find_project(
+        &self,
+        access_token: &Secret,
+        project_id: &ProjectId,
+    ) -> Result<Project, ApiError> {
+        self.grant_for(access_token)
+            .ok_or(ApiError::Refused(OAuthError::InvalidToken))?;
+        let project_id = project_id.as_str();
+        self.with(|state| {
+            let id = state
+                .numbers
+                .get(project_id)
+                .map_or(project_id, String::as_str);
             if let Some(project) = state
                 .projects
                 .iter()
-                .find(|project| project.id == project_id)
+                .find(|project| project.id.as_str() == id)
             {
                 return Ok(project.clone());
             }
@@ -285,16 +363,16 @@ impl Google {
                 .denied
                 .iter()
                 .any(|(id, token)| id == project_id && token == access_token.expose());
+            let (status, rpc_status) = if denied {
+                (403, "PERMISSION_DENIED")
+            } else if state.invalid.iter().any(|name| name == project_id) {
+                (400, "INVALID_ARGUMENT")
+            } else {
+                (503, "UNAVAILABLE")
+            };
             Err(ApiError::Status {
-                status: if denied { 403 } else { 503 },
-                rpc_status: Some(
-                    if denied {
-                        "PERMISSION_DENIED"
-                    } else {
-                        "UNAVAILABLE"
-                    }
-                    .to_owned(),
-                ),
+                status,
+                rpc_status: Some(rpc_status.to_owned()),
                 reasons: Vec::new(),
             })
         })
@@ -457,9 +535,19 @@ impl GoogleApi for Google {
     fn get_project(
         &self,
         access_token: &Secret,
-        project_id: &str,
+        project_id: &ProjectId,
     ) -> impl Future<Output = Result<Project, ApiError>> + Send {
+        self.with(|state| state.project_gets.push(project_id.as_str().to_owned()));
         future::ready(self.find_project(access_token, project_id))
+    }
+
+    fn list_zones(
+        &self,
+        access_token: &Secret,
+        _project: &ProjectId,
+        _page_token: Option<&str>,
+    ) -> impl Future<Output = Result<ZonePage, ApiError>> + Send {
+        future::ready(self.zone_page(access_token))
     }
 }
 
@@ -706,6 +794,25 @@ pub(crate) fn configure_params(state_dir: &Path, settings: &Value) -> TestResult
         "callTimeoutsMillis": runbooks_limits(),
         "settings": settings,
     }))
+}
+
+/// Whether `response` holds project `id` at `pointer` when `accepted` holds
+/// it, and otherwise refuses it as invalidParams in a message that names
+/// `source` and shows no `SENTINEL`.
+pub(crate) fn takes_project(
+    response: &Value,
+    pointer: &str,
+    id: &str,
+    accepted: &[&str],
+    source: &str,
+) -> bool {
+    if accepted.contains(&id) {
+        return at(response, pointer) == id;
+    }
+    at(response, "/error/data/kind") == "invalidParams"
+        && at(response, "/error/message")
+            .as_str()
+            .is_some_and(|message| message.contains(source) && !message.contains("SENTINEL"))
 }
 
 /// The value of `name` in an env result, and whether it is sensitive.

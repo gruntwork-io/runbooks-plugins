@@ -192,8 +192,25 @@ fn give_keys(
     )
 }
 
+/// Starts the binary once, untimed, with its input closed, which ends it, so
+/// no test times its first start.
+fn warm_up() -> std::io::Result<()> {
+    let status = Command::new(env!("CARGO_BIN_EXE_runbooks-credential-aws"))
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!("warmed up with {status}")))
+    }
+}
+
 /// The binary that ships, with `vars` its whole environment.
 fn plugin(vars: &[(&str, &str)]) -> std::io::Result<Child> {
+    warm_up()?;
     let mut command = Command::new(env!("CARGO_BIN_EXE_runbooks-credential-aws"));
     command
         .env_clear()
@@ -511,6 +528,7 @@ fn a_source_that_gives_no_keys_never_repeats_the_endpoint() -> TestResult {
 
 #[test]
 fn the_binary_exits_with_failure_when_it_cannot_write_its_output_or_its_error() -> TestResult {
+    warm_up()?;
     let mut child = Command::new(env!("CARGO_BIN_EXE_runbooks-credential-aws"))
         .env_clear()
         .stdin(Stdio::piped())

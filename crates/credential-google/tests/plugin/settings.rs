@@ -147,7 +147,15 @@ async fn an_unknown_setting_or_a_bad_value_is_refused_by_name() -> TestResult {
     let too_long = format!("{too_long}0");
     let longest_name = format!("shown_{}", "x".repeat(58));
     let longest_named = format!("settings has no {longest_name};");
+    let many: Value = (0..40_000)
+        .map(|n| (format!("k{n:05}"), json!("1")))
+        .collect::<serde_json::Map<_, _>>()
+        .into();
     for (settings, expect) in [
+        (
+            many,
+            "k00006, k00007 and 39992 more; this plugin's settings are",
+        ),
         (json!({"region": "us-east1"}), "settings has no region"),
         (json!({longest_name.as_str(): "1"}), longest_named.as_str()),
         (

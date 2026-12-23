@@ -2,6 +2,7 @@
 //! limit, and writing the credential a run reads.
 
 use std::io;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,6 +17,34 @@ pub(crate) const CREDENTIALS_FILE: &str = "credentials.json";
 /// The file under `stateDir` that holds the region choice of this block's
 /// sign-in, so a resumed session keeps it. Empty, it holds a choice of none.
 pub(crate) const REGION_FILE: &str = "default-region";
+
+/// A path the plugin was given, absolute because the plugin's working
+/// directory is not the person's. A refused one is never shown: it may be a
+/// key typed where its file's path belongs.
+#[derive(Clone, Debug)]
+pub(crate) struct AbsolutePath(PathBuf);
+
+#[derive(Debug, thiserror::Error)]
+#[error("must be an absolute path")]
+pub(crate) struct NotAbsolute;
+
+impl AbsolutePath {
+    pub(crate) fn parse(path: PathBuf) -> Result<Self, NotAbsolute> {
+        if path.is_absolute() {
+            Ok(Self(path))
+        } else {
+            Err(NotAbsolute)
+        }
+    }
+}
+
+impl Deref for AbsolutePath {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ReadError {
@@ -186,12 +215,15 @@ mod tests {
     /// On Windows the empty file is left to its owner before the secret is
     /// written into it. Scripts stand in for `whoami.exe` and `icacls.exe`;
     /// icacls records, for each call, the file's size then and its arguments.
+    /// Each is started once first with `FAKE_TOOL_WARM_UP` set, which ends
+    /// it at its first line, so the test doesn't time its first start.
     #[cfg(unix)]
     #[tokio::test]
     async fn icacls_restricts_the_file_before_anything_is_written_to_it()
     -> Result<(), Box<dyn Error>> {
         use std::os::unix::fs::PermissionsExt;
         use std::path::Path;
+        use std::process::{Command, Stdio};
 
         let root = tempfile::tempdir()?;
         let system32 = root.path().join("System32");
@@ -204,8 +236,16 @@ mod tests {
             ),
         ] {
             let path = system32.join(name);
-            std::fs::write(&path, format!("#!/bin/sh\n{body}\n"))?;
+            std::fs::write(
+                &path,
+                format!("#!/bin/sh\n[ -z \"$FAKE_TOOL_WARM_UP\" ] || exit 0\n{body}\n"),
+            )?;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+            let warm_up = Command::new(&path)
+                .env("FAKE_TOOL_WARM_UP", "1")
+                .stdin(Stdio::null())
+                .status()?;
+            assert!(warm_up.success(), "{warm_up}");
         }
         let dir = tempfile::tempdir()?;
         let owner_only = OwnerOnly::icacls(Some(root.path().as_os_str()));

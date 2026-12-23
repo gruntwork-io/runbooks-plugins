@@ -11,6 +11,7 @@ mod fake_tools {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
+    use std::process::{Command, Stdio};
     use std::time::Duration;
 
     use runbooks_plugin_transport::{OwnerOnly, OwnerOnlyError, PathKind};
@@ -19,7 +20,9 @@ mod fake_tools {
 
     const SID: &str = "S-1-5-21-1004336348-1177238915-682003330-1001";
 
-    /// A `SystemRoot` whose `System32` holds the two scripts.
+    /// A `SystemRoot` whose `System32` holds the two scripts, both started
+    /// once already with `FAKE_TOOL_WARM_UP` set, which ends each at its
+    /// first line, so no test times their first start.
     fn system_root(
         whoami: &str,
         icacls: &str,
@@ -27,10 +30,24 @@ mod fake_tools {
         let root = tempfile::tempdir()?;
         let system32 = root.path().join("System32");
         fs::create_dir_all(&system32)?;
+        let mut warm_ups = Vec::new();
         for (name, body) in [("whoami.exe", whoami), ("icacls.exe", icacls)] {
             let path = system32.join(name);
-            fs::write(&path, format!("#!/bin/sh\n{body}\n"))?;
+            fs::write(
+                &path,
+                format!("#!/bin/sh\n[ -z \"$FAKE_TOOL_WARM_UP\" ] || exit 0\n{body}\n"),
+            )?;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+            warm_ups.push(
+                Command::new(&path)
+                    .env("FAKE_TOOL_WARM_UP", "1")
+                    .stdin(Stdio::null())
+                    .spawn()?,
+            );
+        }
+        for mut warm_up in warm_ups {
+            let status = warm_up.wait()?;
+            assert!(status.success(), "{status}");
         }
         Ok(root)
     }

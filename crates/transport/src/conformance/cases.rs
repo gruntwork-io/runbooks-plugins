@@ -18,6 +18,7 @@ pub(super) enum Case {
     UnusableProxy,
     ConfigureAgain,
     ConfigureElsewhere,
+    ConfigureAnotherProtocolVersion,
     MissingCaBundle,
     CaBundleDirectory,
     CaBundleWithoutCertificate,
@@ -30,11 +31,12 @@ pub(super) enum Case {
     UnknownNamedSource,
     UndeclaredRequirementKind,
     LevelWithoutReach,
+    UndeclaredChoiceList,
     EnvBeforeSignIn,
     SignOutBeforeSignIn,
 }
 
-pub(super) const CASES: [Case; 22] = [
+pub(super) const CASES: [Case; 24] = [
     Case::AnotherProtocolVersion,
     Case::BeforeConfigure,
     Case::UnknownSetting,
@@ -43,6 +45,7 @@ pub(super) const CASES: [Case; 22] = [
     Case::UnusableProxy,
     Case::ConfigureAgain,
     Case::ConfigureElsewhere,
+    Case::ConfigureAnotherProtocolVersion,
     Case::MissingCaBundle,
     Case::CaBundleDirectory,
     Case::CaBundleWithoutCertificate,
@@ -55,6 +58,7 @@ pub(super) const CASES: [Case; 22] = [
     Case::UnknownNamedSource,
     Case::UndeclaredRequirementKind,
     Case::LevelWithoutReach,
+    Case::UndeclaredChoiceList,
     Case::EnvBeforeSignIn,
     Case::SignOutBeforeSignIn,
 ];
@@ -91,6 +95,11 @@ impl Case {
                 let elsewhere = json!(text(&plugin.dir.join("elsewhere"))?);
                 refuses_configure(plugin, ("stateDir", elsewhere), INVALID).await
             }
+            Self::ConfigureAnotherProtocolVersion => {
+                plugin.configure().await?;
+                let version = ("protocolVersion", json!("2"));
+                refuses_configure(plugin, version, ErrorKind::UnsupportedProtocolVersion).await
+            }
             Self::MissingCaBundle => {
                 let missing = plugin.dir.join("missing.pem");
                 refuses_ca_bundle(plugin, &missing).await
@@ -123,6 +132,7 @@ impl Case {
             }
             Self::UndeclaredRequirementKind => undeclared_requirement_kind(plugin).await,
             Self::LevelWithoutReach => level_without_reach(plugin).await,
+            Self::UndeclaredChoiceList => undeclared_choice_list(plugin).await,
             Self::EnvBeforeSignIn => {
                 refuses_once_configured(plugin, "env", json!({}), ErrorKind::NotSignedIn).await
             }
@@ -146,6 +156,7 @@ async fn unusable_proxy(plugin: &mut Plugin) -> Result<(), Failure> {
     for proxy in [
         "proxy.example.com:3128",
         "socks5://proxy.example.com:1080",
+        "ftp://proxy.example.com:21",
         "http://",
         "http://proxy.example.com:99999",
         "http://proxy.example.com:notaport",
@@ -195,6 +206,7 @@ async fn before_configure(plugin: &mut Plugin) -> Result<(), Failure> {
         ("select", json!({"targets": {}})),
         ("reach", json!({"level": "x", "ids": []})),
         ("signInTo", json!({"level": "x", "id": "x"})),
+        ("choices", json!({"list": "x"})),
         ("env", json!({})),
         ("signOut", json!({})),
     ];
@@ -298,6 +310,22 @@ async fn level_without_reach(plugin: &mut Plugin) -> Result<(), Failure> {
         plugin.refuses("reach", params, INVALID).await?;
         let params = json!({"level": level, "id": "x"});
         plugin.refuses("signInTo", params, INVALID).await?;
+    }
+    Ok(())
+}
+
+/// `choices` refuses each declared level's name, and a list the plugin does
+/// not declare.
+async fn undeclared_choice_list(plugin: &mut Plugin) -> Result<(), Failure> {
+    let levels = plugin.configure().await?.levels;
+    let undeclared = levels
+        .iter()
+        .map(|level| level.name.as_str())
+        .chain(["noSuchList"]);
+    for list in undeclared {
+        plugin
+            .refuses("choices", json!({"list": list}), INVALID)
+            .await?;
     }
     Ok(())
 }

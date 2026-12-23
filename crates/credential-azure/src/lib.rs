@@ -4,6 +4,10 @@
 //! choose a tenant and subscription, checks required roles, and hands a run
 //! the variables that `az`, `azurerm`, `azuread` and `azapi` read.
 //!
+//! Its `location` choice list holds the chosen subscription's physical
+//! regions, ordered by display name. A tenant-level choice gets
+//! `invalidParams`.
+//!
 //! `main` reads the process environment once into a [`host::Host`], finds
 //! `az`, and serves [`AzurePlugin`] on standard input and output. Every
 //! `az` call goes through [`az::Az`], so tests run the plugin without it.

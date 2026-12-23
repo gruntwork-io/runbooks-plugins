@@ -134,7 +134,7 @@ impl Pins {
 pub(crate) struct Principal {
     pub arn: String,
     pub account: AccountId,
-    /// The account's name for the card: an SSO account name or IAM alias.
+    /// The account's name: an SSO account name or IAM alias.
     pub account_name: Option<String>,
     /// The role of a role session. For a role IAM Identity Center made for a
     /// permission set, the permission set's name, which is what a block pins.

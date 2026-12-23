@@ -6,9 +6,11 @@
 
 use std::collections::HashMap;
 use std::num::ParseIntError;
+use std::path::Path;
 use std::time::Duration;
 
-use runbooks_plugin_protocol::credential::FieldChoicesItem;
+use runbooks_plugin_protocol::credential::Choice;
+use runbooks_plugin_transport::{listed, quoted, shown_path};
 use time::OffsetDateTime;
 
 use crate::aws::{
@@ -17,9 +19,6 @@ use crate::aws::{
 use crate::credential::{Credential, WebIdentity, default_session_name};
 use crate::detect::{AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN, Environment};
 use crate::secret::Secret;
-
-/// The method a profile's identity names.
-pub(crate) const METHOD: &str = "profile";
 
 /// How a profile's keys are got.
 #[derive(Clone, Debug)]
@@ -56,7 +55,11 @@ enum RoleSource<'a> {
 /// never a value from the files.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum ProfileError {
-    #[error("there is no AWS profile {name:?} in {files}: {}", listed(profiles))]
+    #[error(
+        "there is no AWS profile {} in {files}: {}",
+        quoted(name, PROFILE_NAME_CHARS),
+        shown_profiles(profiles)
+    )]
     Missing {
         name: String,
         files: String,
@@ -114,11 +117,21 @@ pub(crate) enum ProfileError {
     },
 }
 
-fn listed(profiles: &[String]) -> String {
+/// The most characters of a profile name an error shows.
+const PROFILE_NAME_CHARS: usize = 64;
+
+/// The most profiles an error lists.
+const LISTED_PROFILES: usize = 10;
+
+fn shown_profiles(profiles: &[String]) -> String {
     if profiles.is_empty() {
         "there are no profiles".to_owned()
     } else {
-        format!("the profiles are {}", profiles.join(", "))
+        let names: Vec<String> = profiles
+            .iter()
+            .map(|name| quoted(name, PROFILE_NAME_CHARS))
+            .collect();
+        format!("the profiles are {}", listed(&names, ", ", LISTED_PROFILES))
     }
 }
 
@@ -129,13 +142,15 @@ const MAX_CHOICES: usize = 1000;
 /// The `profile` field's choices: the profiles the block's Local Profile tab
 /// lists, by name. With more than [`MAX_CHOICES`] it lists none, so the
 /// field takes any name instead of hiding some.
-pub(crate) fn choices(profiles: &Profiles) -> Vec<FieldChoicesItem> {
-    let listed: Vec<FieldChoicesItem> = profiles
+pub(crate) fn choices(profiles: &Profiles) -> Vec<Choice> {
+    let listed: Vec<Choice> = profiles
         .names()
         .filter(|name| profiles.get(name).is_some_and(usable))
         .take(MAX_CHOICES + 1)
-        .map(|name| FieldChoicesItem {
+        .map(|name| Choice {
+            detail: None,
             label: name.to_owned(),
+            unavailable: None,
             value: name.to_owned(),
         })
         .collect();
@@ -167,10 +182,11 @@ pub(crate) fn file_env(env: &Environment) -> HashMap<String, String> {
 
 /// The two files, for messages.
 fn files(env: &Environment) -> String {
-    let config = env.get("AWS_CONFIG_FILE").unwrap_or("~/.aws/config");
-    let credentials = env
-        .get("AWS_SHARED_CREDENTIALS_FILE")
-        .unwrap_or("~/.aws/credentials");
+    let [config, credentials] = [
+        ("AWS_CONFIG_FILE", "~/.aws/config"),
+        ("AWS_SHARED_CREDENTIALS_FILE", "~/.aws/credentials"),
+    ]
+    .map(|(variable, default)| shown_path(Path::new(env.get(variable).unwrap_or(default))));
     format!("{config} or {credentials}")
 }
 

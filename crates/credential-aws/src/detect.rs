@@ -375,7 +375,7 @@ mod tests {
             ("values".to_owned(), "keys".to_owned()),
             "the method is values, and the source is the block"
         );
-        assert!(found.region.is_none(), "outputs have no AWS_DEFAULT_REGION");
+        assert!(found.region.is_none(), "values read only AWS_REGION");
         let keys = keys(Some(found))?;
         assert!(keys.session_token.is_none());
         assert!(keys.expires_at.is_none());

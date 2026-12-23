@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use runbooks_plugin_protocol::credential::ErrorKind;
-use runbooks_plugin_transport::{DisplayName, MAX_QUOTED_CHARS, PluginError, quoted};
+use runbooks_plugin_transport::{DisplayName, MAX_QUOTED_CHARS, PluginError, quoted, shown_path};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use time::OffsetDateTime;
@@ -23,10 +23,10 @@ use tokio::sync::oneshot;
 use crate::claims::{Principal, principal_of_token};
 use crate::cloud::Cloud;
 use crate::id_token::IdTokens;
-use crate::ids::{ObjectId, SubscriptionId, TenantId, TenantRef};
+use crate::ids::{LocationName, ObjectId, SubscriptionId, TenantId, TenantRef};
 use crate::process_tree::{Killer, ProcessTree, STOP_GRACE};
 use crate::service_principal::{Credential, FederatedToken, Secret, ServicePrincipal};
-use crate::shown::{QUOTED_CHARS, shown_path};
+use crate::shown::QUOTED_CHARS;
 
 /// Where the error for a missing `az` sends the person to install it.
 pub const AZ_INSTALL_URL: &str = "https://learn.microsoft.com/cli/azure/install-azure-cli";
@@ -221,6 +221,17 @@ impl Tenant {
     }
 }
 
+/// A physical region, as Azure's location list has it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Location {
+    /// Its name, such as `eastus`.
+    pub name: LocationName,
+    /// Such as `East US`.
+    pub display_name: DisplayName,
+    /// Such as `(US) East US`.
+    pub regional_display_name: Option<DisplayName>,
+}
+
 /// What an access token from `az account get-access-token` says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Token {
@@ -397,6 +408,13 @@ pub trait Az: Clone + Send + Sync + 'static {
         principal: &ObjectId,
         account: Option<&SubscriptionId>,
     ) -> impl Future<Output = Result<BTreeSet<String>, PluginError>> + Send;
+
+    /// The physical regions in Azure's location list for `subscription`.
+    fn locations(
+        &self,
+        dir: &AzDir,
+        subscription: &SubscriptionId,
+    ) -> impl Future<Output = Result<Vec<Location>, PluginError>> + Send;
 }
 
 /// [`Az`] by running the Azure CLI.
@@ -709,6 +727,66 @@ fn next_page(
     Ok(Some(link))
 }
 
+/// Azure's location list, "Subscriptions - List Locations" in
+/// <https://learn.microsoft.com/en-us/rest/api/resources/subscriptions/list-locations?view=rest-resources-2022-12-01>.
+#[derive(Deserialize)]
+struct LocationPage {
+    value: Vec<RawLocation>,
+}
+
+#[derive(Deserialize)]
+struct RawLocation {
+    name: Option<String>,
+    #[serde(rename = "displayName")]
+    display_name: Option<String>,
+    #[serde(rename = "regionalDisplayName")]
+    regional_display_name: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<LocationType>,
+    metadata: Option<LocationMetadata>,
+}
+
+#[derive(Deserialize)]
+struct LocationMetadata {
+    #[serde(rename = "regionType")]
+    region_type: Option<RegionType>,
+}
+
+#[derive(Deserialize)]
+enum LocationType {
+    Region,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+enum RegionType {
+    Physical,
+    #[serde(other)]
+    Other,
+}
+
+impl RawLocation {
+    /// It, if it is a physical region with a fit name and display name.
+    fn region(self) -> Option<Location> {
+        let region_type = self.metadata.and_then(|metadata| metadata.region_type);
+        if !matches!(
+            (self.kind, region_type),
+            (Some(LocationType::Region), Some(RegionType::Physical))
+        ) {
+            return None;
+        }
+        Some(Location {
+            name: LocationName::parse(self.name.as_deref()?)?,
+            display_name: DisplayName::new(self.display_name.as_deref()?)?,
+            regional_display_name: self
+                .regional_display_name
+                .as_deref()
+                .and_then(DisplayName::new),
+        })
+    }
+}
+
 impl Az for AzCli {
     fn installed(&self) -> Result<(), PluginError> {
         self.program.as_ref().map(drop).ok_or_else(az_missing)
@@ -939,6 +1017,24 @@ impl Az for AzCli {
             .into_iter()
             .filter_map(|a| a.role_definition_name)
             .map(|name| name.to_lowercase())
+            .collect())
+    }
+
+    async fn locations(
+        &self,
+        dir: &AzDir,
+        subscription: &SubscriptionId,
+    ) -> Result<Vec<Location>, PluginError> {
+        let path = format!("/subscriptions/{subscription}/locations");
+        let url = format!("{path}?api-version=2022-12-01");
+        let args = ["rest", "--method", "get", "--url", &url];
+        let page: LocationPage = self
+            .run_json(dir, &format!("az rest {path}"), &args)
+            .await?;
+        Ok(page
+            .value
+            .into_iter()
+            .filter_map(RawLocation::region)
             .collect())
     }
 }
@@ -1503,21 +1599,31 @@ mod tests {
     }
 
     /// An error line that asks to run the command on the next line ends
-    /// before the ask, in any case: the message leaves that line out.
+    /// before the ask, in any case: the message leaves that line out. İ, a
+    /// byte longer in lower case, does not move the cut.
     #[test]
     fn an_error_line_ends_before_asking_to_run_a_command() {
-        for ask in ["Please run:", "please run:"] {
+        for (said, ask) in [
+            ("Interactive authentication is needed", "Please run:"),
+            ("Interactive authentication is needed", "please run:"),
+            (
+                "Interactive authentication is needed in İzmir",
+                "Please run:",
+            ),
+        ] {
             let error = failure(
                 "az account get-access-token",
                 &stderr(&[
-                    &format!("ERROR: Interactive authentication is needed. {ask}"),
+                    &format!("ERROR: {said}. {ask}"),
                     "az login --scope https://management.core.windows.net//.default",
                 ]),
             );
             assert_eq!(error.kind(), ErrorKind::Expired);
             assert_eq!(
                 error.message(),
-                "az account get-access-token failed: \"Interactive authentication is needed\". The Azure CLI sign-in has expired: sign in again."
+                format!(
+                    "az account get-access-token failed: \"{said}\". The Azure CLI sign-in has expired: sign in again."
+                )
             );
         }
     }
