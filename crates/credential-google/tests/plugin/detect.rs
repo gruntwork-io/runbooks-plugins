@@ -274,18 +274,24 @@ async fn missing_scopes_message(scopes: &[&str]) -> TestResult<String> {
         .to_owned())
 }
 
-/// A scope is named on one line of printable ASCII, whatever it holds.
+/// A scope is shown whole up to 256 characters, not bytes, and cut after.
+#[tokio::test]
+async fn a_scope_is_cut_after_its_256th_character() -> TestResult {
+    let (whole, long) = ("é".repeat(256), "é".repeat(257));
+    let message = missing_scopes_message(&[&whole, &long]).await?;
+    assert!(
+        message.ends_with(&format!("scopes: \"{whole}\", \"{whole}…\".")),
+        "{message}"
+    );
+    Ok(())
+}
+
+/// A scope is named quoted, with what a terminal would act on escaped.
 #[tokio::test]
 async fn a_missing_scope_is_named_escaped() -> TestResult {
     let message = missing_scopes_message(&["\u{1b}[2J", "a\u{202e}b", "\u{e9}", "a'b"]).await?;
     assert!(
-        message.ends_with(r"scopes: \u{1b}[2J, a\u{202e}b, \u{e9}, a\'b."),
-        "{message:?}"
-    );
-    assert!(
-        message
-            .bytes()
-            .all(|byte| byte == b' ' || byte.is_ascii_graphic()),
+        message.ends_with(r#"scopes: "\u{1b}[2J", "a\u{202e}b", "é", "a'b"."#),
         "{message:?}"
     );
     Ok(())
@@ -302,7 +308,7 @@ async fn a_refusal_for_a_megabyte_of_scopes_names_some_and_counts_the_rest() -> 
     let scopes: Vec<&str> = scopes.iter().map(String::as_str).collect();
     let message = missing_scopes_message(&scopes).await?;
     assert!(message.len() < 16 * 1024, "{}", message.len());
-    assert!(message.ends_with("…, and 2780 more."), "{message}");
+    assert!(message.ends_with("…\" and 2780 more."), "{message}");
     Ok(())
 }
 
@@ -346,7 +352,7 @@ async fn a_user_credential_missing_a_required_scope_is_passed_over() -> TestResu
     // to sign in.
     let message = at(&error, "/message");
     let message = message.as_str().unwrap_or_default();
-    let names = format!("missing required OAuth scopes: {admin}.");
+    let names = format!("missing required OAuth scopes: \"{admin}\".");
     assert!(message.ends_with(&names), "{message}");
 
     // A service account is exempt: its tokens are cloud-platform only.
