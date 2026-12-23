@@ -17,6 +17,8 @@ use std::time::Duration;
 use runbooks_credential_azure::host::Host;
 use tempfile::TempDir;
 
+use crate::warm_up;
+
 /// How long the script may take to start its child and say so.
 const START: Duration = Duration::from_secs(30);
 
@@ -72,13 +74,7 @@ impl HangingAz {
     /// way.
     pub(crate) fn with_script(contents: &str) -> Result<Self, Box<dyn Error>> {
         let script = tempfile::tempdir()?;
-        let program = script.path().join(SCRIPT.0);
-        fs::write(&program, contents)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&program, fs::Permissions::from_mode(0o755))?;
-        }
+        warm_up::fake_tool(&script.path().join(SCRIPT.0), contents)?;
         Ok(Self {
             script,
             home: tempfile::tempdir()?,
