@@ -7,13 +7,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use runbooks_plugin_protocol::PROTOCOL_VERSION;
 use runbooks_plugin_protocol::credential::{
-    ConfigureParams, ConfigureResult, ConfigureResultCloud, DetectParams, DetectResult, EnvResult,
-    ErrorKind, Field, FieldChoicesItem, Level, LevelChosen, LevelTyped, Method, MethodUnavailable,
-    RequirementKind, SelectParams, SelectResult, SignInParams, SignInResult, SignOutResult, Source,
-    Target, TargetsParams, TargetsResult,
+    Choice, ChoicesParams, ChoicesResult, ConfigureParams, ConfigureResult, ConfigureResultCloud,
+    DetectParams, DetectResult, EnvResult, ErrorKind, Field, Level, LevelChosen, LevelTyped,
+    Method, MethodUnavailable, RequirementKind, SelectParams, SelectResult, SignInParams,
+    SignInResult, SignOutResult, Source, TargetsParams, TargetsResult,
 };
+use runbooks_plugin_protocol::{MaxChars, PROTOCOL_VERSION};
 use runbooks_plugin_transport::{
     CredentialPlugin, MAX_QUOTED_CHARS, OwnerOnly, PluginError, Prompts, listed, quoted,
     read_ca_bundle, refused_proxy, shown_name, shown_path, unusable_ca_bundle,
@@ -24,17 +24,17 @@ use time::format_description::well_known::Rfc3339;
 use tokio::time::timeout;
 
 use crate::Secret;
-use crate::api::{ApiError, GoogleApi, Network, NetworkError, Project};
+use crate::api::{ApiError, GoogleApi, Network, NetworkError, Project, ProjectId, Zone};
 use crate::credential::{
     Credential, Document, DocumentError, MAX_DOCUMENT_BYTES, Origin, api_error, denies_project,
-    parse_document, parse_service_account_key,
+    parse_document, parse_service_account_key, zones_error,
 };
 use crate::files::{self, AbsolutePath, CREDENTIALS_FILE, REGION_FILE, ReadError};
-use crate::gcloud::{ADC_LOGIN, Configuration, ConfigurationName, Root};
+use crate::gcloud::{ADC_LOGIN, Configuration, ConfigurationError, ConfigurationName, Root};
 use crate::oauth::{self, ClientFields, DEFAULT_SCOPES, given_file};
 use crate::session::{
-    self, Candidate, ChosenConfiguration, ChosenProject, Constraints, PROJECT, ProjectChoice,
-    Prover, Session, invalid_params,
+    self, Candidate, ChosenConfiguration, ChosenProject, Constraints, PROJECT, PROJECT_ID,
+    ProjectChoice, Prover, Session, invalid_params,
 };
 use crate::settings::{
     DEFAULT_REGION, MAX_LISTED_ITEMS, MAX_NAME_BYTES, NotARegion, RegionChoice, Settings,
@@ -46,11 +46,16 @@ use crate::sources::{self, FoundVars, Prefix, VarCredential};
 pub const MAX_PROJECTS: usize = 500;
 /// A project ID, shown as an example of what to type.
 const EXAMPLE_PROJECT: &str = "my-project-123456";
-/// The largest page asked for.
-const PAGE_SIZE: usize = 1000;
+/// The page size asked for: gcloud's own.
+const PAGE_SIZE: u32 = 500;
 /// The most pages `targets` reads: a guard against a listing that never
 /// ends, since a page can hold no live project and still name another.
 pub const MAX_PAGES: usize = 1000;
+/// The most zones.list pages `choices` reads.
+pub const MAX_ZONE_PAGES: usize = 10;
+
+const REGION_LIST: &str = "region";
+const ZONE_LIST: &str = "zone";
 
 const SERVICE_ACCOUNT: &str = "service_account";
 const GCLOUD: &str = "gcloud";
@@ -112,26 +117,20 @@ struct State<A> {
     /// The region choice of the block's sign-in, as saved under `stateDir`.
     region: RegionChoice,
     /// Display names from the last `targets`, so `select` can name a project.
-    project_names: HashMap<String, String>,
+    project_names: HashMap<ProjectId, String>,
 }
 
 impl<A> State<A> {
     fn select(&mut self, params: SelectParams) -> Result<SelectResult, PluginError> {
         let mut targets = params.targets;
-        let chosen = match targets.remove(PROJECT) {
-            Some(Some(id)) if !id.is_empty() => Some(ChosenProject {
-                target: Target {
-                    name: self
-                        .project_names
-                        .get(&id)
-                        .cloned()
-                        .unwrap_or_else(|| id.clone()),
-                    id,
-                },
+        let chosen = match targets.remove(PROJECT).map(|id| id.map(ProjectId::new)) {
+            Some(Some(Some(id))) => Some(ChosenProject {
+                display_name: self.project_names.get(&id).cloned(),
+                id,
                 warning: None,
             }),
             Some(None) => None,
-            Some(Some(_)) | None => {
+            Some(Some(None)) | None => {
                 return Err(invalid_params(
                     "select needs targets.project: a project ID, or null for none",
                 ));
@@ -141,12 +140,12 @@ impl<A> State<A> {
             .session
             .as_mut()
             .ok_or_else(|| PluginError::new(ErrorKind::NotSignedIn, "Sign in first."))?;
-        let shown = |id: &str| quoted(id, MAX_QUOTED_CHARS);
+        let shown = |id: &ProjectId| quoted(id.as_str(), MAX_QUOTED_CHARS);
         let refused = match (&session.pinned_project, &chosen) {
-            (Some(pinned), Some(project)) if project.target.id != *pinned => Some(format!(
+            (Some(pinned), Some(project)) if project.id != *pinned => Some(format!(
                 "The block pins project {}, so {} can't be selected.",
                 shown(pinned),
-                shown(&project.target.id)
+                shown(&project.id)
             )),
             (Some(pinned), None) => Some(format!(
                 "The block pins project {}: choose it.",
@@ -265,7 +264,14 @@ impl<A: GoogleApi> GooglePlugin<A> {
         let choice = region_field(fields.take_given(DEFAULT_REGION))?;
         let key = fields.take("key").map(Secret::new);
         let key_file = fields.take("keyFile");
-        let project = fields.take("project");
+        let project = fields
+            .take("project")
+            .map(|id| {
+                ProjectId::new(id).ok_or_else(|| {
+                    invalid_params(format!("The project field must be {PROJECT_ID}."))
+                })
+            })
+            .transpose()?;
         let document = match (key, key_file) {
             (Some(key), None) => parse_service_account_key(key.expose().to_owned())
                 .map_err(|error| invalid_params(format!("The key field {error}")))?,
@@ -408,10 +414,7 @@ impl<A: GoogleApi> GooglePlugin<A> {
                     }
                     candidates
                 }
-                Err(var) => vec![Err(invalid_params(format!(
-                    "{var} must be {}.",
-                    ConfigurationName::rule()
-                )))],
+                Err(unusable) => vec![Err(invalid_params(unusable.to_string()))],
             },
             Lookup::Adc => unnamed(self.find_adc().await),
             Lookup::Gcloud => unnamed(self.find_gcloud().await),
@@ -442,8 +445,10 @@ impl<A: GoogleApi> GooglePlugin<A> {
         let name = active_configuration_name(&root, &self.host.env)
             .await?
             .unwrap_or_else(ConfigurationName::gcloud_default);
-        let Some(configuration) = read_configuration(&root, &name).await? else {
-            return Ok(None);
+        let configuration = match implicit_configuration(&root, &name).await {
+            Ok(Some(configuration)) => configuration,
+            Ok(None) => return Ok(None),
+            Err(error) => return Err(unusable_configuration(&root, &name, &error)),
         };
         Ok(root
             .adc()
@@ -477,10 +482,22 @@ async fn untouched_configuration(root: &Root, env: &HashMap<String, String>) -> 
     let name = active
         .clone()
         .unwrap_or_else(ConfigurationName::gcloud_default);
-    match (root.configuration(&name).await, active) {
+    match (implicit_configuration(root, &name).await, active) {
         (Ok(None), Some(active)) => Untouched::Missing(active),
         (Ok(None), None) => Untouched::Unset,
         (Ok(Some(_)) | Err(_), _) => Untouched::Held(name),
+    }
+}
+
+/// Configuration `name`, gcloud's active one or `default`: a link to nothing
+/// counts as absent.
+async fn implicit_configuration(
+    root: &Root,
+    name: &ConfigurationName,
+) -> Result<Option<Configuration>, ConfigurationError> {
+    match root.configuration(name).await {
+        Err(ConfigurationError::Dangling) => Ok(None),
+        read => read,
     }
 }
 
@@ -533,13 +550,21 @@ async fn read_configuration(
     root: &Root,
     name: &ConfigurationName,
 ) -> Result<Option<Configuration>, PluginError> {
-    root.configuration(name).await.map_err(|error| {
-        invalid_params(format!(
-            "gcloud's configuration {} in {}: the file {error}",
-            name.as_str(),
-            shown_path(root.path())
-        ))
-    })
+    root.configuration(name)
+        .await
+        .map_err(|error| unusable_configuration(root, name, &error))
+}
+
+fn unusable_configuration(
+    root: &Root,
+    name: &ConfigurationName,
+    error: &ConfigurationError,
+) -> PluginError {
+    invalid_params(format!(
+        "gcloud's configuration {} in {}: the file {error}",
+        name.as_str(),
+        shown_path(root.path())
+    ))
 }
 
 fn gcloud_candidate(document: Document, configuration: Option<Configuration>) -> Candidate {
@@ -751,15 +776,15 @@ async fn save_choice(
 
 /// The `configuration` field's choices: the configuration an absent field
 /// uses, then [`NO_CONFIGURATION`], then the rest of gcloud's
-/// configurations, each with its [`Configuration::detail`]. One set up for
-/// another account than the Application Default Credentials sign in as is
-/// unavailable. With more than it can list, none, so the field takes any name
-/// instead of hiding some.
+/// configurations, each with its [`Configuration::detail`]. One whose file
+/// can't be used, or set up for another account than the Application Default
+/// Credentials sign in as, is unavailable. With more than it can list, none,
+/// so the field takes any name instead of hiding some.
 async fn configuration_choices<A: GoogleApi>(
     env: &HashMap<String, String>,
     prover: &Prover<'_, A>,
-) -> Vec<FieldChoicesItem> {
-    let no_configuration = FieldChoicesItem {
+) -> Vec<Choice> {
+    let no_configuration = Choice {
         detail: None,
         label: "No configuration".to_owned(),
         unavailable: None,
@@ -785,19 +810,18 @@ async fn configuration_choices<A: GoogleApi>(
         .filter(|name| Some(name) != untouched.as_ref());
     let mut listed = Vec::new();
     for name in untouched.iter().cloned().chain(rest) {
-        let configuration = configuration_of(&root, &name).await;
+        let configuration = root.configuration(&name).await;
         listed.push((name, configuration));
     }
     let user = if listed
         .iter()
-        .flat_map(|(_, c)| c)
-        .any(|c| c.account.is_some())
+        .any(|(_, c)| matches!(c, Ok(Some(c)) if c.account.is_some()))
     {
         adc_user(&root, prover).await
     } else {
         None
     };
-    let mut choices: Vec<FieldChoicesItem> = listed
+    let mut choices: Vec<Choice> = listed
         .into_iter()
         .map(|(name, configuration)| {
             let value = name.as_str().to_owned();
@@ -806,11 +830,15 @@ async fn configuration_choices<A: GoogleApi>(
             } else {
                 value.clone()
             };
-            let configuration = configuration.as_ref();
-            FieldChoicesItem {
-                detail: configuration.and_then(Configuration::detail),
+            let (detail, unavailable) = match configuration {
+                Ok(Some(c)) => (c.detail(), unavailable(&c, user.as_deref())),
+                Ok(None) => (None, None),
+                Err(error) => (None, Some(format!("Its file {error}"))),
+            };
+            Choice {
+                detail,
                 label,
-                unavailable: configuration.and_then(|c| unavailable(c, user.as_deref())),
+                unavailable,
                 value,
             }
         })
@@ -856,17 +884,6 @@ async fn adc_user<A: GoogleApi>(root: &Root, prover: &Prover<'_, A>) -> Option<S
     None
 }
 
-/// gcloud's configuration `name`, when it can be read.
-async fn configuration_of(root: &Root, name: &ConfigurationName) -> Option<Configuration> {
-    match read_configuration(root, name).await {
-        Ok(configuration) => configuration,
-        Err(error) => {
-            log(format_args!("{}", error.message()));
-            None
-        }
-    }
-}
-
 /// Writes `message` to standard error, the protocol's log.
 fn log(message: fmt::Arguments<'_>) {
     match writeln!(io::stderr().lock(), "runbooks-credential-google: {message}") {
@@ -876,7 +893,7 @@ fn log(message: fmt::Arguments<'_>) {
 }
 
 fn methods(
-    configurations: Vec<FieldChoicesItem>,
+    configurations: Vec<Choice>,
     oauth_unavailable: Option<MethodUnavailable>,
 ) -> Vec<Method> {
     let field = |name: &str, label: &str, secret: bool| Field {
@@ -927,50 +944,39 @@ fn methods(
     ]
 }
 
-/// `project` as a target, unless it is pending deletion. Google lists those
-/// too; gcloud hides them.
-fn live_target(project: Project) -> Option<Target> {
+/// Whether `project` isn't pending deletion. Google lists those too; gcloud
+/// hides them.
+fn live(project: &Project) -> bool {
     project
         .state
         .as_deref()
         .is_none_or(|state| state == "ACTIVE")
-        .then(|| Target {
-            name: project.display_name.unwrap_or_else(|| project.id.clone()),
-            id: project.id,
-        })
 }
 
 /// The project whose ID or number was typed, checked as a pinned one is:
 /// refused when Google says `principal` can't read it or rejects it, taken as
-/// typed when Google can't say. Text that is `.` or `..`, which a URL path
-/// segment drops, or holds anything but visible ASCII, which no project ID
-/// holds, is refused before any call. The refusal doesn't repeat what was
-/// typed.
+/// typed when Google can't say. Text that isn't a [`ProjectId`] is refused
+/// before any call. The refusal doesn't repeat what was typed.
 async fn typed_project<A: GoogleApi>(
     api: &A,
     token: &Secret,
     typed: &str,
     principal: &str,
-) -> Result<Target, PluginError> {
+) -> Result<Project, PluginError> {
     let refused = || {
         invalid_params(format!(
             "Type the ID of a project {} can read, such as {EXAMPLE_PROJECT}.",
             quoted(principal, MAX_QUOTED_CHARS)
         ))
     };
-    let id = typed.trim();
-    if matches!(id, "" | "." | "..") || !id.chars().all(|c| c.is_ascii_graphic()) {
-        return Err(refused());
-    }
-    match api.get_project(token, id).await {
-        Ok(project) => Ok(Target {
-            name: project.display_name.unwrap_or_else(|| project.id.clone()),
-            id: project.id,
-        }),
+    let id = ProjectId::new(typed.trim().to_owned()).ok_or_else(refused)?;
+    match api.get_project(token, &id).await {
+        Ok(project) => Ok(project),
         Err(error) if denies_project(&error) || rejects_argument(&error) => Err(refused()),
-        Err(_unanswered) => Ok(Target {
-            id: id.to_owned(),
-            name: id.to_owned(),
+        Err(_unanswered) => Ok(Project {
+            id,
+            display_name: None,
+            state: None,
         }),
     }
 }
@@ -983,35 +989,104 @@ fn rejects_argument(error: &ApiError) -> bool {
 }
 
 /// Up to [`MAX_PROJECTS`] live projects the token can see, from at most
-/// [`MAX_PAGES`] pages.
+/// [`MAX_PAGES`] pages, and `Some(true)` when it left a live project out.
 async fn live_projects<A: GoogleApi>(
     api: &A,
     token: &Secret,
     origin: Origin,
-) -> Result<Vec<Target>, PluginError> {
-    let mut targets = Vec::new();
+) -> Result<(Vec<Project>, Option<bool>), PluginError> {
+    let mut projects = Vec::new();
     let mut page_token = None;
     for _page in 0..MAX_PAGES {
-        let size = (MAX_PROJECTS - targets.len()).min(PAGE_SIZE);
         let page = api
-            .search_projects(
-                token,
-                page_token.as_deref(),
-                u32::try_from(size).unwrap_or(1),
-            )
+            .search_projects(token, page_token.as_deref(), PAGE_SIZE)
             .await
             .map_err(|error| api_error(&error, origin))?;
-        targets.extend(page.projects.into_iter().filter_map(live_target));
+        projects.extend(page.projects.into_iter().filter(live));
         page_token = page.next_page_token;
-        if page_token.is_none() || targets.len() >= MAX_PROJECTS {
-            targets.truncate(MAX_PROJECTS);
-            return Ok(targets);
+        if page_token.is_none() || projects.len() > MAX_PROJECTS {
+            let more = (projects.len() > MAX_PROJECTS).then_some(true);
+            projects.truncate(MAX_PROJECTS);
+            return Ok((projects, more));
         }
     }
     Err(PluginError::new(
         ErrorKind::Internal,
         format!("searchProjects kept paging past {MAX_PAGES} pages"),
     ))
+}
+
+/// The zones of `project` that are up and not deprecated, from at most
+/// [`MAX_ZONE_PAGES`] pages.
+async fn open_zones<A: GoogleApi>(
+    api: &A,
+    token: &Secret,
+    project: &ProjectId,
+    origin: Origin,
+) -> Result<Vec<Zone>, PluginError> {
+    let mut zones = Vec::new();
+    let mut page_token = None;
+    for _page in 0..MAX_ZONE_PAGES {
+        let page = api
+            .list_zones(token, project, page_token.as_deref())
+            .await
+            .map_err(|error| zones_error(&error, origin, project.as_str()))?;
+        zones.extend(page.zones);
+        page_token = page.next_page_token;
+        if page_token.is_none() {
+            return Ok(zones);
+        }
+    }
+    Err(PluginError::new(
+        ErrorKind::Internal,
+        format!("zones.list kept paging past {MAX_ZONE_PAGES} pages"),
+    ))
+}
+
+/// A list `choices` reads from the selected project's zones.
+enum ZoneList {
+    /// Their regions.
+    Regions,
+    /// The zones, only the named region's if given one.
+    Zones(Option<String>),
+}
+
+impl ZoneList {
+    fn parse(params: ChoicesParams) -> Result<Self, PluginError> {
+        match (params.list.as_str(), params.parent) {
+            (REGION_LIST, None) => Ok(Self::Regions),
+            (REGION_LIST, Some(_)) => Err(invalid_params("The region list takes no parent.")),
+            (ZONE_LIST, region) => Ok(Self::Zones(region.map(String::from))),
+            (other, _) => Err(invalid_params(format!(
+                "this plugin has no choice list {}",
+                quoted(other, MAX_QUOTED_CHARS)
+            ))),
+        }
+    }
+
+    /// The names it lists from `zones`, each once, in order.
+    fn choices(&self, zones: Vec<Zone>) -> Vec<Choice> {
+        let names: BTreeSet<String> = zones
+            .into_iter()
+            .filter_map(|zone| match self {
+                Self::Regions => Some(zone.region),
+                Self::Zones(region) => region
+                    .as_ref()
+                    .is_none_or(|region| *region == zone.region.as_str())
+                    .then_some(zone.name),
+            })
+            .map(String::from)
+            .collect();
+        names
+            .into_iter()
+            .map(|name| Choice {
+                detail: None,
+                label: name.clone(),
+                unavailable: None,
+                value: name,
+            })
+            .collect()
+    }
 }
 
 /// A detection source, checked before any is read.
@@ -1067,6 +1142,16 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
             state.region = region;
         }
         Ok(ConfigureResult {
+            choice_lists: [REGION_LIST, ZONE_LIST]
+                .into_iter()
+                .map(|list| MaxChars::try_from(list.to_owned()))
+                .collect::<Result<_, _>>()
+                .map_err(|error| {
+                    PluginError::new(
+                        ErrorKind::Internal,
+                        format!("a choice list's name is {error}"),
+                    )
+                })?,
             cloud: Some(ConfigureResultCloud::Gcp),
             driver_version: env!("CARGO_PKG_VERSION").to_owned(),
             levels: vec![Level {
@@ -1182,19 +1267,28 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
         let session = self.session()?;
         let origin = Origin::of(&session.credential);
         let token = self.prover(&api).token(&session.credential).await?;
-        let targets = if let Some(typed) = params.typed {
-            vec![typed_project(&*api, &token, &String::from(typed), &session.principal).await?]
+        let (projects, more) = if let Some(typed) = params.typed {
+            (
+                vec![typed_project(&*api, &token, &String::from(typed), &session.principal).await?],
+                None,
+            )
         } else {
-            let targets = live_projects(&*api, &token, origin).await?;
+            let (projects, more) = live_projects(&*api, &token, origin).await?;
             self.state().project_names.clear();
-            targets
+            (projects, more)
         };
         self.state().project_names.extend(
-            targets
+            projects
                 .iter()
-                .map(|target| (target.id.clone(), target.name.clone())),
+                .filter_map(|project| Some((project.id.clone(), project.display_name.clone()?))),
         );
-        Ok(TargetsResult { targets })
+        Ok(TargetsResult {
+            more,
+            targets: projects
+                .into_iter()
+                .map(|project| session::target(&project.id, project.display_name.as_deref()))
+                .collect(),
+        })
     }
 
     fn select(
@@ -1202,6 +1296,24 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
         params: SelectParams,
     ) -> impl Future<Output = Result<SelectResult, PluginError>> + Send {
         future::ready(self.state().select(params))
+    }
+
+    async fn choices(&self, params: ChoicesParams) -> Result<ChoicesResult, PluginError> {
+        let list = ZoneList::parse(params)?;
+        let api = self.configured()?.api;
+        let session = self.session()?;
+        let ProjectChoice::Chosen(project) = session.project else {
+            return Err(PluginError::new(
+                ErrorKind::NotSignedIn,
+                "Choose a project first.",
+            ));
+        };
+        let token = self.prover(&api).token(&session.credential).await?;
+        let origin = Origin::of(&session.credential);
+        let zones = open_zones(&*api, &token, &project.id, origin).await?;
+        Ok(ChoicesResult {
+            choices: list.choices(zones),
+        })
     }
 
     async fn env(&self) -> Result<EnvResult, PluginError> {

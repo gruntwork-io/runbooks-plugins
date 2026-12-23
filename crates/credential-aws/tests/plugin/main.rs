@@ -42,6 +42,7 @@ const ACCOUNT: &str = "123456789012";
 const OTHER_ACCOUNT: &str = "210987654321";
 const ROLE_ARN: &str = "arn:aws:sts::123456789012:assumed-role/deploy/ci";
 const USER_ARN: &str = "arn:aws:iam::210987654321:user/alice";
+const ROOT_ARN: &str = "arn:aws:iam::210987654321:root";
 /// What the fixed clock reads.
 const NOW: &str = "2026-11-24T18:00:00Z";
 
@@ -129,6 +130,10 @@ struct FakeAws {
     regions: HashMap<String, Result<bool, AwsError>>,
     /// Every `GetRegionOptStatus`, as "<region> with <key> in <region>".
     region_checks: Arc<Mutex<Vec<String>>>,
+    /// `ListRegions`' answer. None listed when not named.
+    region_list: Option<Result<Vec<Region>, AwsError>>,
+    /// Every `ListRegions`, as "<key> in <region>".
+    region_lists: Arc<Mutex<Vec<String>>>,
     /// The network of the last `configure` the real client accepted.
     network: Arc<Mutex<Option<Network>>>,
     /// What each credential source answers. Unreachable when not named.
@@ -193,6 +198,14 @@ impl FakeAws {
         Ok(self)
     }
 
+    /// `access_key_id`'s caller has no IAM alias.
+    fn unaliased(mut self, access_key_id: &str) -> Self {
+        if let Some(Ok(caller)) = self.callers.get_mut(access_key_id) {
+            caller.alias = None;
+        }
+        self
+    }
+
     fn signed_with(mut self, access_key_id: &str, secret: &str) -> Self {
         self.secrets
             .insert(access_key_id.to_owned(), secret.to_owned());
@@ -234,13 +247,21 @@ impl FakeAws {
     fn account(mut self, id: &str, name: &str, roles: &[&str]) -> Result<Self, Box<dyn Error>> {
         self.sso.accounts.push(SsoAccount {
             id: AccountId::parse(id)?,
-            name: name.to_owned(),
+            name: Some(name.to_owned()),
         });
         self.sso.roles.insert(
             id.to_owned(),
             roles.iter().map(|r| (*r).to_owned()).collect(),
         );
         Ok(self)
+    }
+
+    /// The listed account `id` has no name.
+    fn unnamed(mut self, id: &str) -> Self {
+        if let Some(account) = self.sso.accounts.iter_mut().find(|a| a.id.as_str() == id) {
+            account.name = None;
+        }
+        self
     }
 
     /// `GetRoleCredentials` for `role` in `account` answers these, in order.
@@ -272,6 +293,22 @@ impl FakeAws {
 
     fn region_checks(&self) -> Vec<String> {
         lock(&self.region_checks).clone()
+    }
+
+    /// `ListRegions` answers these regions, or fails.
+    fn lists_regions(mut self, answer: Result<&[&str], AwsError>) -> Result<Self, Box<dyn Error>> {
+        self.region_list = Some(match answer {
+            Ok(names) => Ok(names
+                .iter()
+                .map(|name| Region::parse(name))
+                .collect::<Result<_, _>>()?),
+            Err(error) => Err(error),
+        });
+        Ok(self)
+    }
+
+    fn region_lists(&self) -> Vec<String> {
+        lock(&self.region_lists).clone()
     }
 
     fn record(&self, entry: String) {
@@ -526,6 +563,15 @@ impl Aws for FakeAws {
         )
     }
 
+    fn enabled_regions(
+        &self,
+        credentials: &AwsCredentials,
+        region: &Region,
+    ) -> impl Future<Output = Result<Vec<Region>, AwsError>> + Send {
+        lock(&self.region_lists).push(format!("{} in {region}", credentials.access_key_id));
+        future::ready(self.region_list.clone().unwrap_or(Ok(Vec::new())))
+    }
+
     fn source_credentials(
         &self,
         source: CredentialSource,
@@ -646,6 +692,7 @@ impl App {
                 .map_err(|e| format!("{line}: {e}"))?;
             if let Some(answered) = message.get("id").and_then(Value::as_i64) {
                 let method = self.methods.get(&answered).cloned().unwrap_or_default();
+                assert_identity_names(&method, &message)?;
                 self.written.push((method, line));
                 self.early.insert(answered, message);
             } else {
@@ -752,6 +799,57 @@ fn values_of(env: &Value) -> Result<HashMap<String, Delivered>, Box<dyn Error>> 
     Ok(out)
 }
 
+/// Every `env` result has each identity name, not sensitive, even when empty,
+/// and one of the four auth types.
+fn assert_identity_names(method: &str, response: &Value) -> TestResult {
+    let Some(env) = response.get("result").filter(|_| method == "env") else {
+        return Ok(());
+    };
+    let values = values_of(env)?;
+    for name in [
+        "AWS_ACCOUNT_ID",
+        "AWS_ACCOUNT_NAME",
+        "AWS_PRINCIPAL_ARN",
+        "AWS_ROLE_NAME",
+        "AWS_AUTH_TYPE",
+    ] {
+        let sensitive = values.get(name).map(|(_, sensitive, _)| *sensitive);
+        assert_eq!(sensitive, Some(false), "{name}");
+    }
+    let auth = values.get("AWS_AUTH_TYPE").map(|(auth, ..)| auth.as_str());
+    assert!(
+        matches!(
+            auth,
+            Some("credentials" | "sso" | "profile" | "web_identity")
+        ),
+        "{auth:?}"
+    );
+    Ok(())
+}
+
+/// `env`'s identity values, none sensitive: the account id as env and
+/// output, then the account name, principal ARN, role name and auth type as
+/// outputs only.
+fn assert_identity_values(env: &Value, [account, name, arn, role, auth]: [&str; 5]) -> TestResult {
+    let values = values_of(env)?;
+    let both = || vec!["env".to_owned(), "output".to_owned()];
+    let output = || vec!["output".to_owned()];
+    for (variable, value, to) in [
+        ("AWS_ACCOUNT_ID", account, both()),
+        ("AWS_ACCOUNT_NAME", name, output()),
+        ("AWS_PRINCIPAL_ARN", arn, output()),
+        ("AWS_ROLE_NAME", role, output()),
+        ("AWS_AUTH_TYPE", auth, output()),
+    ] {
+        assert_eq!(
+            values.get(variable),
+            Some(&(value.to_owned(), false, to)),
+            "{variable}"
+        );
+    }
+    Ok(())
+}
+
 // configure.
 
 #[tokio::test]
@@ -776,11 +874,15 @@ async fn configure_offers_static_keys_the_levels_and_every_name_it_sets_or_keeps
             "AWS_REGION",
             "AWS_DEFAULT_REGION",
             "AWS_CREDENTIAL_EXPIRATION",
+            "AWS_ACCOUNT_ID",
+            "AWS_ACCOUNT_NAME",
+            "AWS_PRINCIPAL_ARN",
+            "AWS_ROLE_NAME",
+            "AWS_AUTH_TYPE",
             // Declared, never returned by env.
             "AWS_PROFILE",
             "AWS_DEFAULT_PROFILE",
-            "AWS_SECURITY_TOKEN",
-            "AWS_ACCOUNT_ID"
+            "AWS_SECURITY_TOKEN"
         ])
     );
     let levels: Vec<&str> = result
@@ -791,6 +893,7 @@ async fn configure_offers_static_keys_the_levels_and_every_name_it_sets_or_keeps
         .filter_map(|l| l["name"].as_str())
         .collect();
     assert_eq!(levels, ["account", "role"]);
+    assert_eq!(at(&result, "/choiceLists"), json!(["region"]));
 
     let credentials = result
         .get("methods")
@@ -1080,6 +1183,7 @@ async fn detect_finds_env_keys_and_checks_them_in_the_partition_of_their_region(
     assert_valid("detectResult", result)?;
     assert_eq!(result["found"], true, "{response}");
     assert_eq!(result["source"], "env");
+    assert_eq!(at(result, "/identity/method"), "env");
     assert_eq!(at(result, "/identity/principal"), ROLE_ARN);
     assert_eq!(at(result, "/identity/kind"), "role");
     assert_eq!(at(result, "/identity/targets/account/id"), ACCOUNT);
@@ -1112,13 +1216,17 @@ async fn detect_finds_env_keys_and_checks_them_in_the_partition_of_their_region(
     );
     assert_eq!(
         values.get("AWS_REGION"),
-        Some(&("us-gov-east-1".to_owned(), false, both))
+        Some(&("us-gov-east-1".to_owned(), false, both.clone()))
     );
     assert_eq!(
         values.get("AWS_DEFAULT_REGION"),
-        Some(&("us-gov-east-1".to_owned(), false, vec!["env".to_owned()]))
+        Some(&("us-gov-east-1".to_owned(), false, both))
     );
-    assert_eq!(values.len(), 5);
+    assert_identity_values(
+        &env,
+        [ACCOUNT, "sandbox", ROLE_ARN, "deploy", "credentials"],
+    )?;
+    assert_eq!(values.len(), 10);
     Ok(())
 }
 
@@ -1198,6 +1306,10 @@ async fn a_prefixed_source_reads_only_its_own_names_and_an_unset_region_is_us_ea
         "AKIAPROD"
     );
     assert_eq!(values.get("AWS_REGION").ok_or("no region")?.0, "us-east-1");
+    assert_eq!(
+        values.get("AWS_AUTH_TYPE").ok_or("no auth type")?.0,
+        "credentials"
+    );
     // No session token: the output is empty and the variable unset.
     assert_eq!(
         values.get("AWS_SESSION_TOKEN"),
@@ -1231,9 +1343,11 @@ async fn detect_reads_an_earlier_blocks_values() -> TestResult {
     );
     let env = app.ok("env", json!({}), "envResult").await?;
     assert_eq!(at(&env, "/expiresAt"), "2026-11-24T19:00:00Z");
+    let values = values_of(&env)?;
+    assert_eq!(values.get("AWS_REGION").ok_or("no region")?.0, "eu-west-1");
     assert_eq!(
-        values_of(&env)?.get("AWS_REGION").ok_or("no region")?.0,
-        "eu-west-1"
+        values.get("AWS_AUTH_TYPE").ok_or("no auth type")?.0,
+        "credentials"
     );
     Ok(())
 }
@@ -1419,7 +1533,9 @@ async fn a_region_that_is_not_one_names_its_variable() -> TestResult {
 
 #[tokio::test]
 async fn static_keys_sign_in_and_a_run_gets_them_with_the_chosen_region() -> TestResult {
-    let aws = FakeAws::default().caller("AKIAKEYS", OTHER_ACCOUNT, USER_ARN)?;
+    let aws = FakeAws::default()
+        .caller("AKIAKEYS", OTHER_ACCOUNT, USER_ARN)?
+        .unaliased("AKIAKEYS");
     let mut app = App::start(aws.clone(), Environment::default()).await?;
     let identity = app
         .ok(
@@ -1450,11 +1566,11 @@ async fn static_keys_sign_in_and_a_run_gets_them_with_the_chosen_region() -> Tes
     );
     assert_eq!(
         values.get("AWS_REGION"),
-        Some(&("ca-central-1".to_owned(), false, both))
+        Some(&("ca-central-1".to_owned(), false, both.clone()))
     );
     assert_eq!(
         values.get("AWS_DEFAULT_REGION"),
-        Some(&("ca-central-1".to_owned(), false, vec!["env".to_owned()]))
+        Some(&("ca-central-1".to_owned(), false, both))
     );
     // No session token: the output is empty and the variable unset.
     assert_eq!(
@@ -1466,6 +1582,22 @@ async fn static_keys_sign_in_and_a_run_gets_them_with_the_chosen_region() -> Tes
         None,
         "keys that never expire"
     );
+    // An IAM user with no alias: no role and no account name.
+    assert_identity_values(&env, [OTHER_ACCOUNT, "", USER_ARN, "", "credentials"])?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn root_keys_give_a_run_an_empty_role_name() -> TestResult {
+    let aws = FakeAws::default().caller("AKIAROOT", OTHER_ACCOUNT, ROOT_ARN)?;
+    let mut app = App::start(aws, Environment::default()).await?;
+    app.ok("signIn", keys_sign_in("AKIAROOT", &[])?, "signInResult")
+        .await?;
+    let env = app.ok("env", json!({}), "envResult").await?;
+    assert_identity_values(
+        &env,
+        [OTHER_ACCOUNT, "sandbox", ROOT_ARN, "", "credentials"],
+    )?;
     Ok(())
 }
 
@@ -1618,6 +1750,98 @@ async fn detected_keys_in_a_region_not_enabled_warn() -> TestResult {
         at(&response, "/result/identity/warnings"),
         json!([{"message": "Region ap-east-1 is not enabled for this AWS account"}]),
         "{response}"
+    );
+    Ok(())
+}
+
+// choices.
+
+/// Asked in the partition's home region with the run's keys.
+#[tokio::test]
+async fn the_region_list_is_the_regions_aws_lists_for_the_runs_keys_by_label() -> TestResult {
+    let aws = FakeAws::default()
+        .caller("AKIAKEYS", ACCOUNT, ROLE_ARN)?
+        .lists_regions(Ok(&["us-gov-west-1", "us-gov-east-1"]))?;
+    let mut app = App::start(aws.clone(), Environment::default()).await?;
+    app.ok(
+        "signIn",
+        keys_sign_in("AKIAKEYS", &[("defaultRegion", "us-gov-east-1")])?,
+        "signInResult",
+    )
+    .await?;
+    let listed = app
+        .ok("choices", json!({"list": "region"}), "choicesResult")
+        .await?;
+    assert_eq!(
+        listed,
+        json!({"choices": [
+            {"value": "us-gov-east-1", "label": "us-gov-east-1"},
+            {"value": "us-gov-west-1", "label": "us-gov-west-1"},
+        ]})
+    );
+    assert_eq!(aws.region_lists(), ["AKIAKEYS in us-gov-west-1"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_region_list_needs_a_live_sign_in() -> TestResult {
+    let aws = FakeAws::default().caller("ASIA", ACCOUNT, ROLE_ARN)?;
+    let env = environment(&[
+        ("AWS_ACCESS_KEY_ID", "ASIA"),
+        ("AWS_SECRET_ACCESS_KEY", SECRET),
+        ("AWS_CREDENTIAL_EXPIRATION", "2026-11-24T17:59:59Z"),
+    ]);
+    let mut app = App::start(aws.clone(), env).await?;
+    app.fails("choices", json!({"list": "region"}), "notSignedIn")
+        .await?;
+    let response = app.detect(json!([{"kind": "env"}]), json!({})).await?;
+    assert_eq!(at(&response, "/result/found"), true, "{response}");
+    app.fails("choices", json!({"list": "region"}), "expired")
+        .await?;
+    assert_eq!(aws.region_lists(), Vec::<String>::new());
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_region_list_takes_no_parent() -> TestResult {
+    let mut app = App::start(FakeAws::default(), Environment::default()).await?;
+    let error = app
+        .fails(
+            "choices",
+            json!({"list": "region", "parent": "us-east-1"}),
+            "invalidParams",
+        )
+        .await?;
+    assert!(
+        at(&error, "/message")
+            .as_str()
+            .ok_or("message")?
+            .contains("takes no parent"),
+        "{error}"
+    );
+    Ok(())
+}
+
+/// The keys work: AWS denies only the list.
+#[tokio::test]
+async fn a_region_list_aws_denies_is_access_denied() -> TestResult {
+    let aws = FakeAws::default()
+        .caller("AKIAKEYS", ACCOUNT, ROLE_ARN)?
+        .lists_regions(Err(AwsError::new(
+            Service::Account,
+            AwsErrorKind::Denied,
+            "AccessDeniedException",
+        )))?;
+    let mut app = App::start(aws, Environment::default()).await?;
+    app.ok("signIn", keys_sign_in("AKIAKEYS", &[])?, "signInResult")
+        .await?;
+    let error = app
+        .fails("choices", json!({"list": "region"}), "accessDenied")
+        .await?;
+    assert_eq!(
+        at(&error, "/message"),
+        "AWS denied account:ListRegions (AccessDeniedException): a region typed in still works",
+        "{error}"
     );
     Ok(())
 }

@@ -28,6 +28,10 @@ pub(crate) fn aws(error: &AwsError, doing: &str) -> PluginError {
                 "AWS {service} refused the credentials while {doing} ({detail}): check them, or sign in again"
             ),
         ),
+        AwsErrorKind::Denied => (
+            ErrorKind::AccessDenied,
+            format!("AWS {service} denied the call while {doing} ({detail})"),
+        ),
         AwsErrorKind::Expired => (
             ErrorKind::Expired,
             format!("the credentials have expired ({detail}): sign in again"),
@@ -88,7 +92,8 @@ pub(crate) fn web_identity(error: &AwsError, web: &WebIdentity, doing: &str) -> 
                 "{file}: AWS STS refused the token while {doing} ({detail}): write a new token there, or check that the role's trust policy accepts its claims"
             ),
         ),
-        AwsErrorKind::NotFound
+        AwsErrorKind::Denied
+        | AwsErrorKind::NotFound
         | AwsErrorKind::Unavailable
         | AwsErrorKind::Network
         | AwsErrorKind::TimedOut

@@ -25,10 +25,10 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use runbooks_plugin_protocol::credential::{
-    ConfigureParams, ConfigureResult, DetectParams, DetectResult, EnvResult, ErrorKind,
-    ReachParams, ReachResult, ReachStatus, ReachTarget, SelectParams, SelectResult, SignInParams,
-    SignInResult, SignInToParams, SignInToResult, SignOutResult, Source, TargetsParams,
-    TargetsResult,
+    self, ChoicesParams, ChoicesResult, ConfigureParams, ConfigureResult, DetectParams,
+    DetectResult, EnvResult, ErrorKind, ReachParams, ReachResult, ReachStatus, ReachTarget,
+    SelectParams, SelectResult, SignInParams, SignInResult, SignInToParams, SignInToResult,
+    SignOutResult, Source, TargetsParams, TargetsResult,
 };
 use runbooks_plugin_transport::{CredentialPlugin, PluginError, Prompts, quoted};
 use serde_json::Map;
@@ -37,18 +37,20 @@ use time::format_description::well_known::Rfc3339;
 use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinSet;
 
-use crate::az::{Az, AzDir, Interactive, Listing, Refusal, Tenant, TenantList, Token, TokenError};
+use crate::az::{
+    Az, AzDir, Interactive, Listing, Location, Refusal, Tenant, TenantList, Token, TokenError,
+};
 use crate::choose::{self, Choice, Pins, Resolution, TenantPin};
 use crate::claims::{Principal, PrincipalKind};
 use crate::cloud::Cloud;
-use crate::describe::{self, CLI_SOURCE, SUBSCRIPTION_LEVEL, TENANT_LEVEL};
+use crate::describe::{self, CLI_SOURCE, LOCATION_LIST, SUBSCRIPTION_LEVEL, TENANT_LEVEL};
 use crate::host::Host;
 use crate::ids::{SubscriptionId, TenantId, TenantRef};
 use crate::log;
 use crate::params::{self, Constraints};
 use crate::roles::{self, MissingRole, RoleRequirement};
 use crate::service_principal::{self, Credential, Found, ServicePrincipal};
-use crate::session::{AzDefault, Chosen, Session, SignInMethod, Stage};
+use crate::session::{AzDefault, Chosen, Session, SignInMethod, Stage, Tenants};
 use crate::shown::QUOTED_CHARS;
 use crate::state_dir::StateDir;
 
@@ -521,8 +523,12 @@ async fn establish<A: Az>(
     };
     let cloud = az.cloud(&dir).await?;
     let listed = listed_tenants(az, &dir, cloud).await;
-    let tenants = choose::visible_tenants(listed, &accounts, &home.tenant_id);
-    let home_warning = (from == TokenFrom::Another).then(|| read_elsewhere(&mut home, &tenants));
+    let tenants = Tenants {
+        list: choose::visible_tenants(listed.list, &accounts, &home.tenant_id),
+        ..listed
+    };
+    let home_warning =
+        (from == TokenFrom::Another).then(|| read_elsewhere(&mut home, &tenants.list));
     let pins = Pins {
         tenant,
         subscription: constraints.subscription.clone(),
@@ -547,7 +553,7 @@ async fn establish<A: Az>(
             tenant,
             subscription,
         }) if choose::check_choice(
-            &session.tenants,
+            &session.tenants.list,
             &session.subscriptions,
             &session.pins,
             tenant,
@@ -563,8 +569,10 @@ async fn establish<A: Az>(
                 subscription: subscription.clone(),
             }
         }
-        Some(_) | None => choose::resolve(&session.tenants, &session.subscriptions, &session.pins)
-            .map_err(|error| error.context(&session.home.name))?,
+        Some(_) | None => {
+            choose::resolve(&session.tenants.list, &session.subscriptions, &session.pins)
+                .map_err(|error| error.context(&session.home.name))?
+        }
     };
     session.stage = match resolution {
         Resolution::Chosen {
@@ -629,20 +637,23 @@ async fn first_token<A: Az>(az: &A, dir: &AzDir) -> Result<(Token, TokenFrom), P
 /// Azure's tenant list in `cloud`, as far as it was read, or none. It adds
 /// only names and tenants with no subscription, so a sign-in works without
 /// it, and logs why.
-async fn listed_tenants<A: Az>(az: &A, dir: &AzDir, cloud: Option<Cloud>) -> Vec<Tenant> {
+async fn listed_tenants<A: Az>(az: &A, dir: &AzDir, cloud: Option<Cloud>) -> Tenants {
     match az.tenants(dir, cloud).await {
-        Ok(TenantList::Complete(tenants)) => tenants,
-        Ok(TenantList::Partial { tenants, why }) => {
+        Ok(TenantList::Complete(list)) => Tenants { list, cut: false },
+        Ok(TenantList::Partial { tenants: list, why }) => {
             log(format_args!(
                 "using the start of Azure's tenant list: {why}"
             ));
-            tenants
+            Tenants { list, cut: true }
         }
         Err(error) => {
             log(format_args!(
                 "signing in without Azure's tenant list: {error}"
             ));
-            Vec::new()
+            Tenants {
+                list: Vec::new(),
+                cut: false,
+            }
         }
     }
 }
@@ -672,6 +683,60 @@ async fn renew<A: Az>(
 ) -> Result<Option<OffsetDateTime>, PluginError> {
     az.login_service_principal(dir, principal).await?;
     Ok(az.token(dir, None).await?.expires_at)
+}
+
+/// `session`'s access token expiry, once its federated sign-in is renewed
+/// if [`Session::renewal`] says so at `now`.
+async fn renewed<A: Az>(
+    az: &A,
+    session: &Session,
+    now: OffsetDateTime,
+) -> Result<Option<OffsetDateTime>, PluginError> {
+    match session.renewal(now) {
+        Some(principal) => renew(az, &session.dir, principal)
+            .await
+            .map_err(|error| error.context("renewing the federated sign-in")),
+        None => Ok(session.token_expires_at),
+    }
+}
+
+/// When `session`'s sign-in expires.
+///
+/// # Errors
+///
+/// `expired` once it has at `now`.
+fn unexpired(
+    session: &Session,
+    now: OffsetDateTime,
+) -> Result<Option<OffsetDateTime>, PluginError> {
+    let expires_at = session.expires_at();
+    if let Some(expired) = expires_at.filter(|at| *at <= now) {
+        let at = expired
+            .format(&Rfc3339)
+            .unwrap_or_else(|_| expired.to_string());
+        return Err(PluginError::new(
+            ErrorKind::Expired,
+            format!(
+                "The federated sign-in expired at {at}. Sign in again with a new federated token."
+            ),
+        ));
+    }
+    Ok(expires_at)
+}
+
+/// `locations` as choices, by label.
+fn location_choices(locations: Vec<Location>) -> Vec<credential::Choice> {
+    let mut choices: Vec<credential::Choice> = locations
+        .into_iter()
+        .map(|location| credential::Choice {
+            detail: location.regional_display_name.map(|name| name.to_string()),
+            label: location.display_name.to_string(),
+            unavailable: None,
+            value: location.name.to_string(),
+        })
+        .collect();
+    choices.sort_by(|a, b| a.label.cmp(&b.label));
+    choices
 }
 
 /// Most token requests one `reach` runs at once.
@@ -959,6 +1024,13 @@ fn not_signed_in() -> PluginError {
     )
 }
 
+fn still_choosing() -> PluginError {
+    PluginError::new(
+        ErrorKind::NotSignedIn,
+        "Choose a tenant and subscription first.",
+    )
+}
+
 impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
     async fn configure(&self, params: ConfigureParams) -> Result<ConfigureResult, PluginError> {
         let cloud = Cloud::of_settings(&params.settings)?;
@@ -976,7 +1048,7 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
                 cloud,
             })
         };
-        Ok(describe::configure_result(&configured.az))
+        describe::configure_result(&configured.az)
     }
 
     async fn detect(&self, params: DetectParams) -> Result<DetectResult, PluginError> {
@@ -1089,8 +1161,12 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
     async fn targets(&self, params: TargetsParams) -> Result<TargetsResult, PluginError> {
         let held = self.session.lock().await;
         let session = held.as_ref().ok_or_else(not_signed_in)?;
-        let targets = match params.level.as_str() {
-            TENANT_LEVEL => choose::tenant_targets(&session.tenants, &session.pins),
+        let (targets, more) = match params.level.as_str() {
+            TENANT_LEVEL => (
+                choose::tenant_targets(&session.tenants.list, &session.pins),
+                // A sign-in sees its pinned tenant, the only one listed.
+                (session.tenants.cut && session.pins.tenant.is_none()).then_some(true),
+            ),
             SUBSCRIPTION_LEVEL => {
                 let parent = params.parent.as_deref().unwrap_or_default();
                 let tenant = TenantId::parse(parent).ok_or_else(|| {
@@ -1104,7 +1180,10 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
                 })?;
                 // A tenant with no account in the login lists nothing until a sign-in to it.
                 session.default_account(&tenant, None)?;
-                choose::subscription_targets(&session.subscriptions, &tenant, &session.pins)
+                (
+                    choose::subscription_targets(&session.subscriptions, &tenant, &session.pins),
+                    None,
+                )
             }
             other => {
                 return Err(PluginError::new(
@@ -1116,7 +1195,7 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
             }
         };
         drop(held);
-        Ok(TargetsResult { targets })
+        Ok(TargetsResult { more, targets })
     }
 
     async fn select(&self, params: SelectParams) -> Result<SelectResult, PluginError> {
@@ -1125,7 +1204,7 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
         let session = held.as_mut().ok_or_else(not_signed_in)?;
         let (tenant, subscription) = params::choice(&params.targets)?;
         choose::check_choice(
-            &session.tenants,
+            &session.tenants.list,
             &session.subscriptions,
             &session.pins,
             &tenant,
@@ -1143,34 +1222,48 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
         let session = held.as_mut().ok_or_else(not_signed_in)?;
         put_back_default(&self.configured()?.az, session).await?;
         let Stage::Ready(chosen) = &session.stage else {
-            return Err(PluginError::new(
-                ErrorKind::NotSignedIn,
-                "Choose a tenant and subscription first.",
-            ));
+            return Err(still_choosing());
         };
         let now = (self.now)();
-        if let Some(principal) = session.renewal(now) {
-            session.token_expires_at = renew(&self.configured()?.az, &session.dir, principal)
-                .await
-                .map_err(|error| error.context("renewing the federated sign-in"))?;
-        }
-        let expires_at = session.expires_at();
-        if let Some(expired) = expires_at.filter(|at| *at <= now) {
-            let at = expired
-                .format(&Rfc3339)
-                .unwrap_or_else(|_| expired.to_string());
-            return Err(PluginError::new(
-                ErrorKind::Expired,
-                format!(
-                    "The federated sign-in expired at {at}. Sign in again with a new federated token."
-                ),
-            ));
-        }
+        session.token_expires_at = renewed(&self.configured()?.az, session, now).await?;
+        let expires_at = unexpired(session, now)?;
         let values = session.env(chosen);
         drop(held);
         Ok(EnvResult {
             expires_at: expires_at.map(Into::into),
             values,
+        })
+    }
+
+    /// `location`, the one list `configure` names.
+    async fn choices(&self, params: ChoicesParams) -> Result<ChoicesResult, PluginError> {
+        let az = &self.configured()?.az;
+        if params.parent.is_some() {
+            return Err(PluginError::new(
+                ErrorKind::InvalidParams,
+                format!("choices: list {LOCATION_LIST} takes no parent"),
+            ));
+        }
+        let mut held = self.session.lock().await;
+        let session = held.as_mut().ok_or_else(not_signed_in)?;
+        let Stage::Ready(chosen) = &session.stage else {
+            return Err(still_choosing());
+        };
+        let Some(subscription) = &chosen.subscription else {
+            return Err(PluginError::new(
+                ErrorKind::InvalidParams,
+                format!(
+                    "choices: list {LOCATION_LIST} needs a subscription, and this sign-in has none"
+                ),
+            ));
+        };
+        let now = (self.now)();
+        session.token_expires_at = renewed(az, session, now).await?;
+        unexpired(session, now)?;
+        let locations = az.locations(&session.dir, &subscription.id).await?;
+        drop(held);
+        Ok(ChoicesResult {
+            choices: location_choices(locations),
         })
     }
 
@@ -1254,7 +1347,7 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
         signed_in?;
         let accounts = az.accounts(&session.dir, Listing::Saved).await?;
         let listed = match az.tenants(&session.dir, session.cloud).await {
-            Ok(TenantList::Complete(tenants)) => tenants,
+            Ok(TenantList::Complete(list)) => Tenants { list, cut: false },
             Ok(TenantList::Partial { why, .. }) => {
                 log(format_args!(
                     "keeping the tenant list from before signInTo: {why}"
@@ -1268,7 +1361,10 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
                 session.tenants.clone()
             }
         };
-        session.tenants = choose::visible_tenants(listed, &accounts, &session.home.tenant_id);
+        session.tenants = Tenants {
+            list: choose::visible_tenants(listed.list, &accounts, &session.home.tenant_id),
+            ..listed
+        };
         session.subscriptions = accounts.subscriptions;
         session.defaults = accounts.defaults;
         drop(held);

@@ -106,9 +106,50 @@ fn is_domain(text: &str) -> bool {
         })
 }
 
+/// The longest [`LocationName`]: room for names Azure adds, and a bound on
+/// what `az` hands back.
+pub const MAX_LOCATION_NAME: usize = 64;
+
+/// An Azure location's name, such as `eastus`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocationName(String);
+
+impl LocationName {
+    /// `None` unless `text` is 1 to [`MAX_LOCATION_NAME`] lower-case ASCII
+    /// letters and digits.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let fits = (1..=MAX_LOCATION_NAME).contains(&text.len())
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+        fits.then(|| Self(text.to_owned()))
+    }
+}
+
+impl fmt::Display for LocationName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{SubscriptionId, TenantId, TenantRef};
+    use super::{LocationName, MAX_LOCATION_NAME, SubscriptionId, TenantId, TenantRef};
+
+    #[test]
+    fn a_location_name_is_a_bounded_run_of_lower_case_letters_and_digits() {
+        let longest = "a".repeat(MAX_LOCATION_NAME);
+        for good in ["eastus2", &longest] {
+            assert_eq!(
+                LocationName::parse(good).map(|name| name.to_string()),
+                Some(good.to_owned())
+            );
+        }
+        for bad in ["", &format!("{longest}a"), "eastús"] {
+            assert_eq!(LocationName::parse(bad), None, "{bad:?}");
+        }
+    }
 
     #[test]
     fn a_guid_parses_in_either_case_and_compares_in_lower_case() {

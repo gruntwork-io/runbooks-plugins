@@ -94,16 +94,13 @@ fn settings() -> Result<TypeSpaceSettings, serde_json::Error> {
     );
     // typify's own newtype for a maxLength string fails the workspace's lints.
     // Every string schema with one of these shapes becomes the type named.
-    settings.with_conversion(
-        serde_json::from_value(json!({ "type": "string", "maxLength": 1024 }))?,
-        "crate::TypedTarget",
-        iter::empty(),
-    );
-    settings.with_conversion(
-        serde_json::from_value(json!({ "type": "string", "maxLength": 256 }))?,
-        "crate::ReachId",
-        iter::empty(),
-    );
+    for max in [64, 256, 1024] {
+        settings.with_conversion(
+            serde_json::from_value(json!({ "type": "string", "maxLength": max }))?,
+            format!("crate::MaxChars<{max}>"),
+            iter::empty(),
+        );
+    }
     Ok(settings)
 }
 

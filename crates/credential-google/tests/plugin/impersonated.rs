@@ -6,8 +6,8 @@
 use serde_json::{Map, Value, json};
 
 use crate::support::{
-    App, CLOUD_PLATFORM, Google, Grant, NOW, TestResult, USER_ACCESS_TOKEN, USER_ADC, at,
-    env_value, gcloud_root, google, rsa_key, sa_key,
+    App, CLOUD_PLATFORM, Google, Grant, NOW, TestResult, USER_ACCESS_TOKEN, USER_ADC, at, detect,
+    env_value, gcloud_root, google, rsa_key, sa_key, takes_project,
 };
 use crate::workforce::{WORKFORCE_TOKEN, pool, workforce_adc};
 
@@ -74,6 +74,29 @@ fn detect_params() -> Value {
         "pins": {},
         "requirements": [{"kind": "scopes", "scopes": [admin]}],
     })
+}
+
+/// An impersonating or workforce document whose `quota_project_id` a URL
+/// path drops is refused, the ID unshown, before Google is asked.
+#[tokio::test]
+async fn a_quota_project_id_a_url_path_drops_refuses_the_document() -> TestResult {
+    let source = "quota_project_id";
+    for id in ["..", "SENTINEL 1"] {
+        for document in [impersonated(USER_ADC)?, workforce_adc()] {
+            let mut document: Map<String, Value> = serde_json::from_str(&document)?;
+            document.insert(source.to_owned(), json!(id));
+            let google = google();
+            let (mut app, _dir) = detect_adc(&Value::Object(document).to_string(), &google).await?;
+            let adc = json!([{"kind": "named", "name": "adc"}]);
+            let response = app.call("detect", detect(&adc)).await?;
+            assert!(
+                takes_project(&response, "", id, &[], source),
+                "{id}: {response}"
+            );
+            assert_eq!(google.project_gets(), Vec::<String>::new());
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]

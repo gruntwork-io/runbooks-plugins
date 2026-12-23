@@ -58,7 +58,7 @@ CN = oauth2.googleapis.com
 basicConstraints = critical,CA:FALSE
 keyUsage = critical,digitalSignature
 extendedKeyUsage = serverAuth
-subjectAltName = DNS:oauth2.googleapis.com,DNS:cloudresourcemanager.googleapis.com,DNS:sts.googleapis.com,DNS:sts.us-east1.rep.googleapis.com,DNS:iamcredentials.googleapis.com,DNS:token.actions.example.invalid
+subjectAltName = DNS:oauth2.googleapis.com,DNS:cloudresourcemanager.googleapis.com,DNS:compute.googleapis.com,DNS:sts.googleapis.com,DNS:sts.us-east1.rep.googleapis.com,DNS:iamcredentials.googleapis.com,DNS:token.actions.example.invalid
 ";
 
 /// An OIDC token request URL, as GitHub Actions gives one.
@@ -87,6 +87,160 @@ const WORKFORCE_TOKEN: &str = "ya29.workforce";
 const WORKFORCE_CLIENT: &str = "Basic Y2xpZW50OnNlY3JldA==";
 const WORKFORCE_PRINCIPAL: &str =
     "principal://iam.googleapis.com/locations/global/workforcePools/pool/subject/ana";
+
+/// zones.list's two pages, in the shape of
+/// <https://docs.cloud.google.com/compute/docs/reference/rest/v1/zones/list>
+/// and <https://docs.cloud.google.com/compute/docs/reference/rest/v1/zones>.
+const ZONES_PAGE_1: &str = r#"{
+  "kind": "compute#zoneList",
+  "id": "projects/sandbox-1234/zones",
+  "items": [
+    {
+      "kind": "compute#zone",
+      "id": "2000",
+      "creationTimestamp": "1969-12-31T16:00:00.000-08:00",
+      "name": "us-central1-a",
+      "description": "us-central1-a",
+      "status": "UP",
+      "region": "https://www.googleapis.com/compute/v1/projects/sandbox-1234/regions/us-central1",
+      "selfLink": "https://www.googleapis.com/compute/v1/projects/sandbox-1234/zones/us-central1-a",
+      "availableCpuPlatforms": ["Intel Cascade Lake", "AMD Milan"],
+      "supportsPzs": false
+    },
+    {
+      "kind": "compute#zone",
+      "id": "2001",
+      "creationTimestamp": "1969-12-31T16:00:00.000-08:00",
+      "name": "us-central1-b",
+      "description": "us-central1-b",
+      "status": "DOWN",
+      "region": "https://www.googleapis.com/compute/v1/projects/sandbox-1234/regions/us-central1",
+      "selfLink": "https://www.googleapis.com/compute/v1/projects/sandbox-1234/zones/us-central1-b",
+      "supportsPzs": false
+    },
+    {
+      "kind": "compute#zone",
+      "id": "2002",
+      "creationTimestamp": "1969-12-31T16:00:00.000-08:00",
+      "name": "europe-west9-a",
+      "description": "europe-west9-a",
+      "status": "DOWN",
+      "region": "https://www.googleapis.com/compute/v1/projects/sandbox-1234/regions/europe-west9",
+      "selfLink": "https://www.googleapis.com/compute/v1/projects/sandbox-1234/zones/europe-west9-a",
+      "supportsPzs": false
+    },
+    {
+      "kind": "compute#zone",
+      "id": "2003",
+      "creationTimestamp": "1969-12-31T16:00:00.000-08:00",
+      "name": "us-east1-a",
+      "description": "us-east1-a",
+      "status": "UP",
+      "deprecated": {
+        "state": "DELETED",
+        "replacement": "https://www.googleapis.com/compute/v1/projects/sandbox-1234/zones/us-east1-b",
+        "deleted": "2025-01-01T00:00:00.000-08:00"
+      },
+      "region": "https://www.googleapis.com/compute/v1/projects/sandbox-1234/regions/us-east1",
+      "selfLink": "https://www.googleapis.com/compute/v1/projects/sandbox-1234/zones/us-east1-a",
+      "supportsPzs": false
+    }
+  ],
+  "nextPageToken": "page-2",
+  "selfLink": "https://www.googleapis.com/compute/v1/projects/sandbox-1234/zones"
+}"#;
+
+const ZONES_PAGE_2: &str = r#"{
+  "kind": "compute#zoneList",
+  "id": "projects/sandbox-1234/zones",
+  "items": [
+    {
+      "kind": "compute#zone",
+      "id": "2004",
+      "creationTimestamp": "1969-12-31T16:00:00.000-08:00",
+      "name": "us-east1-b",
+      "description": "us-east1-b",
+      "status": "UP",
+      "deprecated": {"state": "DEPRECATED"},
+      "region": "https://www.googleapis.com/compute/v1/projects/sandbox-1234/regions/us-east1",
+      "selfLink": "https://www.googleapis.com/compute/v1/projects/sandbox-1234/zones/us-east1-b",
+      "supportsPzs": false
+    },
+    {
+      "kind": "compute#zone",
+      "id": "2005",
+      "creationTimestamp": "1969-12-31T16:00:00.000-08:00",
+      "name": "us-east1-c",
+      "description": "us-east1-c",
+      "status": "UP",
+      "deprecated": {"state": "OBSOLETE"},
+      "region": "https://www.googleapis.com/compute/v1/projects/sandbox-1234/regions/us-east1",
+      "selfLink": "https://www.googleapis.com/compute/v1/projects/sandbox-1234/zones/us-east1-c",
+      "supportsPzs": false
+    },
+    {
+      "kind": "compute#zone",
+      "id": "2006",
+      "creationTimestamp": "1969-12-31T16:00:00.000-08:00",
+      "name": "asia-east1-a",
+      "description": "asia-east1-a",
+      "status": "UP",
+      "deprecated": {"state": "ACTIVE"},
+      "region": "https://www.googleapis.com/compute/v1/projects/sandbox-1234/regions/asia-east1",
+      "selfLink": "https://www.googleapis.com/compute/v1/projects/sandbox-1234/zones/asia-east1-a",
+      "availableCpuPlatforms": ["Intel Broadwell"],
+      "supportsPzs": true
+    },
+    {
+      "kind": "compute#zone",
+      "id": "2007",
+      "creationTimestamp": "1969-12-31T16:00:00.000-08:00",
+      "name": "me-west1-a\u001b",
+      "description": "me-west1-a",
+      "status": "UP",
+      "region": "https://www.googleapis.com/compute/v1/projects/sandbox-1234/regions/me-west1",
+      "selfLink": "https://www.googleapis.com/compute/v1/projects/sandbox-1234/zones/me-west1-a",
+      "supportsPzs": false
+    },
+    {
+      "kind": "compute#zone",
+      "id": "2008",
+      "creationTimestamp": "1969-12-31T16:00:00.000-08:00",
+      "name": "me-central1-a",
+      "description": "me-central1-a",
+      "status": "UP",
+      "region": "https://www.googleapis.com/compute/v1/projects/sandbox-1234/regions/me-central1\u001b",
+      "selfLink": "https://www.googleapis.com/compute/v1/projects/sandbox-1234/zones/me-central1-a",
+      "supportsPzs": false
+    },
+    {
+      "kind": "compute#zone",
+      "id": "2009",
+      "creationTimestamp": "1969-12-31T16:00:00.000-08:00",
+      "name": "us-west1-a",
+      "description": "us-west1-a",
+      "status": "UP",
+      "region": "https://www.googleapis.com/compute/v1/projects/sandbox-1234/regions/us-west1/",
+      "selfLink": "https://www.googleapis.com/compute/v1/projects/sandbox-1234/zones/us-west1-a",
+      "supportsPzs": false
+    },
+    {
+      "kind": "compute#zone",
+      "id": "2010",
+      "creationTimestamp": "1969-12-31T16:00:00.000-08:00",
+      "name": "us-south1-a",
+      "description": "us-south1-a",
+      "status": "UP",
+      "region": "us-south1",
+      "selfLink": "https://www.googleapis.com/compute/v1/projects/sandbox-1234/zones/us-south1-a",
+      "supportsPzs": false
+    }
+  ],
+  "selfLink": "https://www.googleapis.com/compute/v1/projects/sandbox-1234/zones"
+}"#;
+
+/// zones.list's 403 in Compute Engine's older format, with no `ErrorInfo`.
+const ZONES_REFUSED: &str = r#"{"error":{"code":403,"message":"Required 'compute.zones.list' permission for 'projects/sandbox-1234'","errors":[{"message":"Required 'compute.zones.list' permission for 'projects/sandbox-1234'","domain":"global","reason":"forbidden"}]}}"#;
 
 fn global_sts() -> Result<StsHost, &'static str> {
     StsHost::of_token_url("https://sts.googleapis.com/v1/oauthtoken").ok_or("not an STS token URL")
@@ -257,15 +411,30 @@ fn tunnel(
 }
 
 /// What Google answers `request`: STS's token exchange, IAM Credentials'
-/// `generateAccessToken` for the federated token, or tokeninfo. Or, for the
-/// token request URL, GitHub's answer to its request token, and for
-/// `GET /bytes/N`, N bytes.
+/// `generateAccessToken` for the federated token, Resource Manager's
+/// `searchProjects`, its first project's ID `..`, a page of zones.list (a 403
+/// for project `sandbox-1234`), or tokeninfo. Or, for the token request URL,
+/// GitHub's answer to its request token, and for `GET /bytes/N`, N bytes.
 fn answer(request: &Head) -> (&'static str, String) {
     if request.lacks_length() {
         return (
             "411 Length Required",
             "POST requests require a Content-length header.".to_owned(),
         );
+    }
+    if request
+        .line
+        .starts_with("GET /compute/v1/projects/sandbox-1234/zones?")
+    {
+        return ("403 Forbidden", ZONES_REFUSED.to_owned());
+    }
+    if request.line.starts_with("GET /compute/v1/projects/") {
+        let page = if request.line.contains("&pageToken=page-2 ") {
+            ZONES_PAGE_2
+        } else {
+            ZONES_PAGE_1
+        };
+        return ("200 OK", page.to_owned());
     }
     if let Some(bytes) = request
         .line
@@ -311,6 +480,25 @@ fn answer(request: &Head) -> (&'static str, String) {
         let token =
             json!({"accessToken": IMPERSONATED_TOKEN, "expireTime": "2027-01-15T09:00:00Z"});
         return ("200 OK", token.to_string());
+    }
+    if request.line.starts_with("GET /v3/projects:search?") {
+        let project = |number: u64, id: &str, name: &str| {
+            json!({
+                "name": format!("projects/{number}"),
+                "parent": "organizations/123456789012",
+                "projectId": id,
+                "state": "ACTIVE",
+                "displayName": name,
+                "createTime": "2026-01-15T09:00:00.000Z",
+                "updateTime": "2026-01-15T09:00:00.000Z",
+                "etag": "W/\"9c3e7f12a4d8\"",
+            })
+        };
+        let page = json!({"projects": [
+            project(415_104_041_261, "..", "Dot segment"),
+            project(415_104_041_262, "sandbox-1234", "Sandbox"),
+        ]});
+        return ("200 OK", page.to_string());
     }
     let mut info = json!({
         "email": USER_EMAIL,
@@ -509,6 +697,110 @@ async fn with_its_ca_in_ca_bundle_file_the_plugin_reaches_google_through_it() ->
             "CONNECT oauth2.googleapis.com:443 HTTP/1.1",
             "POST /tokeninfo HTTP/1.1"
         ]
+    );
+    Ok(())
+}
+
+/// Both lists read every page of the selected project's zones.list, keeping
+/// the zones that are up, not deprecated, and whose name and region's are
+/// Compute Engine names. A region's name is its URL's last segment, empty
+/// after a trailing slash. A project ID holding `/`, `?` and `#` stays one
+/// path segment.
+#[tokio::test]
+async fn the_zone_lists_read_every_page_of_compute_engines_zones() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    make_certificates(dir.path())?;
+    let (proxy, seen) = inspecting_proxy(dir.path())?;
+    let bundle = dir.path().join("ca.pem");
+    let bundle = bundle.to_str().ok_or("a temp dir is UTF-8")?;
+    let mut app = start(dir.path(), &[("proxy", &proxy), ("caBundleFile", bundle)]).await?;
+    app.ok("detect", "detectResult", detect(&json!([{"kind": "env"}])))
+        .await?;
+    let project = json!({"targets": {"project": "sandbox-1234/x?y#z"}});
+    app.ok("select", "selectResult", project).await?;
+
+    let zones = app
+        .ok("choices", "choicesResult", json!({"list": "zone"}))
+        .await?;
+    assert_eq!(
+        zones,
+        json!({"choices": [
+            {"value": "asia-east1-a", "label": "asia-east1-a"},
+            {"value": "us-central1-a", "label": "us-central1-a"},
+            {"value": "us-south1-a", "label": "us-south1-a"},
+        ]})
+    );
+    let regions = app
+        .ok("choices", "choicesResult", json!({"list": "region"}))
+        .await?;
+    assert_eq!(
+        regions,
+        json!({"choices": [
+            {"value": "asia-east1", "label": "asia-east1"},
+            {"value": "us-central1", "label": "us-central1"},
+            {"value": "us-south1", "label": "us-south1"},
+        ]})
+    );
+    let connect = "CONNECT compute.googleapis.com:443 HTTP/1.1";
+    let path = "GET /compute/v1/projects/sandbox-1234%2Fx%3Fy%23z/zones?maxResults=500";
+    let pages = [
+        connect.to_owned(),
+        format!("{path} HTTP/1.1"),
+        connect.to_owned(),
+        format!("{path}&pageToken=page-2 HTTP/1.1"),
+    ];
+    let detected = [
+        "CONNECT oauth2.googleapis.com:443 HTTP/1.1".to_owned(),
+        "POST /tokeninfo HTTP/1.1".to_owned(),
+    ];
+    assert_eq!(
+        *seen.lock().unwrap_or_else(PoisonError::into_inner),
+        [&detected[..], &pages, &pages].concat()
+    );
+    Ok(())
+}
+
+/// A 403 that names no reason lists everything zones.list needs.
+#[tokio::test]
+async fn a_zones_list_refused_without_a_reason_names_all_it_needs() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    make_certificates(dir.path())?;
+    let (proxy, _seen) = inspecting_proxy(dir.path())?;
+    let bundle = dir.path().join("ca.pem");
+    let bundle = bundle.to_str().ok_or("a temp dir is UTF-8")?;
+    let mut app = start(dir.path(), &[("proxy", &proxy), ("caBundleFile", bundle)]).await?;
+    app.ok("detect", "detectResult", detect(&json!([{"kind": "env"}])))
+        .await?;
+    let project = json!({"targets": {"project": "sandbox-1234"}});
+    app.ok("select", "selectResult", project).await?;
+
+    let error = app
+        .error("choices", json!({"list": "zone"}), "accessDenied")
+        .await?;
+    assert_eq!(
+        at(&error, "/message"),
+        "Google refused to list Compute Engine zones in project \"sandbox-1234\". That needs the Compute Engine API enabled there, a compute or cloud-platform scope, and compute.zones.list on the project."
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_project_google_lists_with_an_id_a_url_path_drops_is_left_out() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    make_certificates(dir.path())?;
+    let (proxy, _seen) = inspecting_proxy(dir.path())?;
+    let bundle = dir.path().join("ca.pem");
+    let bundle = bundle.to_str().ok_or("a temp dir is UTF-8")?;
+    let mut app = start(dir.path(), &[("proxy", &proxy), ("caBundleFile", bundle)]).await?;
+    app.ok("detect", "detectResult", detect(&json!([{"kind": "env"}])))
+        .await?;
+
+    let listed = app
+        .ok("targets", "targetsResult", json!({"level": "project"}))
+        .await?;
+    assert_eq!(
+        listed,
+        json!({"targets": [{"id": "sandbox-1234", "name": "Sandbox"}]})
     );
     Ok(())
 }
