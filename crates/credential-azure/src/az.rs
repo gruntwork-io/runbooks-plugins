@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use runbooks_plugin_protocol::credential::ErrorKind;
-use runbooks_plugin_transport::{DisplayName, MAX_QUOTED_CHARS, PluginError, quoted};
+use runbooks_plugin_transport::{DisplayName, MAX_QUOTED_CHARS, PluginError, quoted, shown_path};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use time::OffsetDateTime;
@@ -26,7 +26,7 @@ use crate::id_token::IdTokens;
 use crate::ids::{ObjectId, SubscriptionId, TenantId, TenantRef};
 use crate::process_tree::{Killer, ProcessTree, STOP_GRACE};
 use crate::service_principal::{Credential, FederatedToken, Secret, ServicePrincipal};
-use crate::shown::{QUOTED_CHARS, shown_path};
+use crate::shown::QUOTED_CHARS;
 
 /// Where the error for a missing `az` sends the person to install it.
 pub const AZ_INSTALL_URL: &str = "https://learn.microsoft.com/cli/azure/install-azure-cli";

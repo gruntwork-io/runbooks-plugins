@@ -9,9 +9,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use runbooks_plugin_protocol::credential::ErrorKind;
-use runbooks_plugin_transport::{OwnerOnly, PathKind, PluginError};
-
-use crate::shown::shown_path;
+use runbooks_plugin_transport::{OwnerOnly, PathKind, PluginError, shown_path};
 
 /// Every sign-in directory's name starts with this, so `signOut` can find
 /// them all, including any an earlier process left behind.
