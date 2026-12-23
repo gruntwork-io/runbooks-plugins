@@ -8,4 +8,5 @@ disallowed-methods = [
   { path = "core::result::Result::unwrap_or_default", reason = "return the error or log it; never hide it" },
   { path = "core::any::Any::downcast_ref", reason = "add the behavior to the trait instead of downcasting" },
   { path = "std::boxed::Box::downcast", reason = "add the behavior to the trait instead of downcasting" },
+  { path = "aws_runtime::fs_util::Os::real", reason = "use the Os main passes in" },
 ]
