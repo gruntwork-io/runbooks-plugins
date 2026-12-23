@@ -12,7 +12,7 @@ The first are the credential plugins, which sign in to a cloud and hand a run it
 
 ## Status
 
-Being built as track A of the Runbooks rebuild (gruntwork-io/runbooks, PR stack #519). Nothing is released yet.
+Being built as track A of the Runbooks rebuild (gruntwork-io/runbooks, PR stack #519).
 
 ## Development
 
