@@ -15,8 +15,8 @@ use runbooks_plugin_protocol::credential::{
     Target, TargetsParams, TargetsResult,
 };
 use runbooks_plugin_transport::{
-    CredentialPlugin, MAX_QUOTED_CHARS, OwnerOnly, PluginError, Prompts, quoted, read_ca_bundle,
-    refused_proxy, unusable_ca_bundle,
+    CredentialPlugin, MAX_QUOTED_CHARS, OwnerOnly, PluginError, Prompts, listed, quoted,
+    read_ca_bundle, refused_proxy, shown_name, shown_path, unusable_ca_bundle,
 };
 use serde_json::Map;
 use time::OffsetDateTime;
@@ -28,15 +28,16 @@ use crate::credential::{
     Credential, Document, DocumentError, MAX_DOCUMENT_BYTES, Origin, api_error, parse_document,
     parse_service_account_key,
 };
-use crate::files::{self, CREDENTIALS_FILE, REGION_FILE, ReadError};
+use crate::files::{self, AbsolutePath, CREDENTIALS_FILE, REGION_FILE, ReadError};
 use crate::gcloud::{ADC_LOGIN, Configuration, ConfigurationName, Root};
-use crate::oauth::{self, ClientFields, DEFAULT_SCOPES, expand_home};
+use crate::oauth::{self, ClientFields, DEFAULT_SCOPES, given_file};
 use crate::session::{
     self, Candidate, ChosenConfiguration, ChosenProject, Constraints, PROJECT, Prover, Session,
     invalid_params,
 };
 use crate::settings::{
-    DEFAULT_REGION, MAX_NAME_BYTES, NotARegion, RegionChoice, Settings, region_field,
+    DEFAULT_REGION, MAX_LISTED_ITEMS, MAX_NAME_BYTES, NotARegion, RegionChoice, Settings,
+    region_field,
 };
 use crate::sources::{self, FoundVars, Prefix, VarCredential};
 
@@ -130,7 +131,11 @@ impl<A> State<A> {
         {
             return Err(PluginError::new(
                 ErrorKind::PinMismatch,
-                format!("The block pins project {pinned}, so {project} can't be selected."),
+                format!(
+                    "The block pins project {}, so {} can't be selected.",
+                    quoted(pinned, MAX_QUOTED_CHARS),
+                    quoted(&project, MAX_QUOTED_CHARS)
+                ),
             ));
         }
         session.project = Some(ChosenProject {
@@ -252,17 +257,7 @@ impl<A: GoogleApi> GooglePlugin<A> {
             (Some(key), None) => parse_service_account_key(key.expose().to_owned())
                 .map_err(|error| invalid_params(format!("The key field {error}")))?,
             (None, Some(path)) => {
-                let path = expand_home(&path, &self.host.env).ok_or_else(|| {
-                    invalid_params(
-                        "keyFile starts with ~, but no home directory is set to expand it",
-                    )
-                })?;
-                if !path.is_absolute() {
-                    return Err(invalid_params(format!(
-                        "keyFile must be an absolute path, not {}",
-                        path.display()
-                    )));
-                }
+                let path = given_file(&path, "keyFile", &self.host.env)?;
                 read_document(&path, "keyFile", parse_service_account_key).await?
             }
             (Some(_), Some(_)) => {
@@ -333,7 +328,7 @@ impl<A: GoogleApi> GooglePlugin<A> {
         let mut fields = MethodFields(fields);
         let choice = region_field(fields.take_given(DEFAULT_REGION))?;
         let requested = fields.take_given("configuration");
-        let root = Root::resolve(&self.host.env).ok_or_else(|| {
+        let root = Root::resolve(&self.host.env)?.ok_or_else(|| {
             PluginError::new(
                 ErrorKind::NotSignedIn,
                 "There is no gcloud configuration directory: CLOUDSDK_CONFIG is set to nothing, or no home directory is set. Run: gcloud init",
@@ -341,7 +336,8 @@ impl<A: GoogleApi> GooglePlugin<A> {
         })?;
         let untouched = untouched_configuration(&root, &self.host.env).await;
         let configuration = match (requested.as_deref(), &untouched) {
-            (Some(NO_CONFIGURATION), _) | (None, Untouched::Missing(_) | Untouched::Unset) => None,
+            (Some(NO_CONFIGURATION), _)
+            | (None, Untouched::Missing(_) | Untouched::Invalid | Untouched::Unset) => None,
             (Some(name), _) => {
                 let name = ConfigurationName::parse(name.to_owned()).map_err(|_name| {
                     invalid_params(format!(
@@ -353,10 +349,17 @@ impl<A: GoogleApi> GooglePlugin<A> {
             }
             (None, Untouched::Held(name)) => read_configuration(&root, name).await?,
         };
+        let fallback =
+            "so this sign-in uses the Application Default Credentials with no configuration";
         let warning = match (&configuration, untouched) {
-            (None, Untouched::Missing(given)) => Some(format!(
-                "gcloud's active configuration {} doesn't exist, so this sign-in uses the Application Default Credentials with no configuration.",
-                quoted(&given, MAX_QUOTED_CHARS)
+            (None, Untouched::Missing(name)) => Some(format!(
+                "gcloud's active configuration {} doesn't exist, {fallback}.",
+                quoted(name.as_str(), MAX_QUOTED_CHARS)
+            )),
+            (None, Untouched::Invalid) => Some(format!(
+                "gcloud's active configuration, from CLOUDSDK_ACTIVE_CONFIG_NAME or {}, isn't {}, {fallback}.",
+                shown_path(&root.path().join("active_config")),
+                ConfigurationName::rule()
             )),
             (Some(_), _) | (None, Untouched::Held(_) | Untouched::Unset) => None,
         };
@@ -365,7 +368,7 @@ impl<A: GoogleApi> GooglePlugin<A> {
                 ErrorKind::NotSignedIn,
                 format!(
                     "There are no Application Default Credentials in {}. Run: {ADC_LOGIN}",
-                    root.path().display()
+                    shown_path(root.path())
                 ),
             )
         })?;
@@ -403,7 +406,7 @@ impl<A: GoogleApi> GooglePlugin<A> {
     }
 
     async fn find_adc(&self) -> Result<Option<Candidate>, PluginError> {
-        let Some(root) = Root::resolve(&self.host.env) else {
+        let Some(root) = Root::resolve(&self.host.env)? else {
             return Ok(None);
         };
         Ok(root.adc().await?.map(|document| Candidate {
@@ -420,7 +423,7 @@ impl<A: GoogleApi> GooglePlugin<A> {
     /// A configuration without Application Default Credentials has nothing
     /// to sign in with, however complete it looks.
     async fn find_gcloud(&self) -> Result<Option<Candidate>, PluginError> {
-        let Some(root) = Root::resolve(&self.host.env) else {
+        let Some(root) = Root::resolve(&self.host.env)? else {
             return Ok(None);
         };
         let name = active_configuration_name(&root, &self.host.env)
@@ -441,21 +444,28 @@ impl<A: GoogleApi> GooglePlugin<A> {
 enum Untouched {
     /// The active one, else `default`, which a file holds.
     Held(ConfigurationName),
-    /// None: gcloud's active one, as given, names none a file holds.
-    Missing(String),
+    /// None: gcloud's active one names none a file holds.
+    Missing(ConfigurationName),
+    /// None: gcloud's active one isn't a name gcloud accepts.
+    Invalid,
     /// None: no configuration is active, and `default` doesn't exist.
     Unset,
 }
 
 async fn untouched_configuration(root: &Root, env: &HashMap<String, String>) -> Untouched {
-    let active = root.active_name(env).await;
-    let name = match active.clone().map(ConfigurationName::parse) {
-        Some(Ok(name)) => name,
-        Some(Err(given)) => return Untouched::Missing(given),
-        None => ConfigurationName::gcloud_default(),
+    let Ok(active) = root
+        .active_name(env)
+        .await
+        .map(ConfigurationName::parse)
+        .transpose()
+    else {
+        return Untouched::Invalid;
     };
+    let name = active
+        .clone()
+        .unwrap_or_else(ConfigurationName::gcloud_default);
     match (root.configuration(&name).await, active) {
-        (Ok(None), Some(given)) => Untouched::Missing(given),
+        (Ok(None), Some(active)) => Untouched::Missing(active),
         (Ok(None), None) => Untouched::Unset,
         (Ok(Some(_)) | Err(_), _) => Untouched::Held(name),
     }
@@ -472,7 +482,7 @@ async fn active_configuration_name(
         .map_err(|_name| {
             invalid_params(format!(
                 "gcloud's active configuration, from CLOUDSDK_ACTIVE_CONFIG_NAME or {}, must be {}.",
-                root.path().join("active_config").display(),
+                shown_path(&root.path().join("active_config")),
                 ConfigurationName::rule()
             ))
         })
@@ -495,7 +505,7 @@ async fn missing_configuration(root: &Root, name: &ConfigurationName) -> PluginE
     let listed = if names.is_empty() {
         format!(
             "there are none in {}. Run: gcloud init",
-            root.path().display()
+            shown_path(root.path())
         )
     } else {
         format!("its configurations are {}", names.join(", "))
@@ -514,7 +524,7 @@ async fn read_configuration(
         invalid_params(format!(
             "gcloud's configuration {} in {}: the file {error}",
             name.as_str(),
-            root.path().display()
+            shown_path(root.path())
         ))
     })
 }
@@ -550,7 +560,9 @@ async fn candidate_from_vars(found: FoundVars, source: &str) -> Result<Candidate
                 .map_err(|error| invalid_params(format!("{} {error}", found.var)))?,
         ),
         VarCredential::Path(path) => {
-            Credential::Document(read_document(Path::new(&path), &found.var, parse_document).await?)
+            let path = AbsolutePath::parse(PathBuf::from(path))
+                .map_err(|error| invalid_params(format!("{} {error}", found.var)))?;
+            Credential::Document(read_document(&path, &found.var, parse_document).await?)
         }
     };
     Ok(Candidate {
@@ -650,7 +662,7 @@ impl MethodFields {
 
 /// Reads the credentials document at `path`, which `what` names, and parses it with `parse`.
 async fn read_document(
-    path: &Path,
+    path: &AbsolutePath,
     what: &str,
     parse: fn(String) -> Result<Document, DocumentError>,
 ) -> Result<Document, PluginError> {
@@ -664,9 +676,12 @@ async fn read_document(
                 | ReadError::NotAFile
                 | ReadError::Io(_) => ErrorKind::InvalidParams,
             };
-            PluginError::new(kind, format!("{what} {}: the file {error}", path.display()))
+            PluginError::new(
+                kind,
+                format!("{what} {}: the file {error}", shown_path(path)),
+            )
         })?;
-    parse(text).map_err(|error| invalid_params(format!("{what} {} {error}", path.display())))
+    parse(text).map_err(|error| invalid_params(format!("{what} {} {error}", shown_path(path))))
 }
 
 /// The region choice a sign-in saved under `state_dir`, or none.
@@ -678,7 +693,7 @@ async fn saved_choice(state_dir: &Path) -> Result<RegionChoice, PluginError> {
         Err(error) => {
             return Err(PluginError::new(
                 ErrorKind::Internal,
-                format!("The saved region {}: the file {error}", path.display()),
+                format!("The saved region {}: the file {error}", shown_path(&path)),
             ));
         }
     };
@@ -687,7 +702,7 @@ async fn saved_choice(state_dir: &Path) -> Result<RegionChoice, PluginError> {
             ErrorKind::Internal,
             format!(
                 "The saved region {} is not a region name. Delete it and sign in again.",
-                path.display()
+                shown_path(&path)
             ),
         )
     })
@@ -715,7 +730,7 @@ async fn save_choice(
             ErrorKind::Internal,
             format!(
                 "The region choice {} could not be {failed}: {error}",
-                path.display()
+                shown_path(&path)
             ),
         )
     })
@@ -734,15 +749,20 @@ async fn configuration_choices<A: GoogleApi>(
         label: "No configuration".to_owned(),
         value: NO_CONFIGURATION.to_owned(),
     };
-    let Some(root) = Root::resolve(env) else {
-        return vec![no_configuration];
+    let root = match Root::resolve(env) {
+        Ok(Some(root)) => root,
+        Ok(None) => return vec![no_configuration],
+        Err(error) => {
+            log(format_args!("{}", error.message()));
+            return vec![no_configuration];
+        }
     };
     let Some(names) = root.all_configuration_names().await else {
         return Vec::new();
     };
     let untouched = match untouched_configuration(&root, env).await {
         Untouched::Held(name) => Some(name),
-        Untouched::Missing(_) | Untouched::Unset => None,
+        Untouched::Missing(_) | Untouched::Invalid | Untouched::Unset => None,
     };
     let rest = names
         .into_iter()
@@ -1011,7 +1031,8 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
                         from: None,
                     }),
                     Err(prefix) => problems.push(format!(
-                        "env prefix {prefix:?} must match ^[A-Z][A-Z0-9_]*_$"
+                        "env prefix {} must match ^[A-Z][A-Z0-9_]*_$",
+                        shown_name(&prefix)
                     )),
                 },
                 Source::Values { values, from } => lookups.push(Lookup::Vars {
@@ -1024,13 +1045,14 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
                     ADC => lookups.push(Lookup::Adc),
                     GCLOUD => lookups.push(Lookup::Gcloud),
                     _ => problems.push(format!(
-                        "this plugin has no detection source named {name:?}; its named sources are {ADC} and {GCLOUD}"
+                        "this plugin has no detection source named {}; its named sources are {ADC} and {GCLOUD}",
+                        shown_name(&name)
                     )),
                 },
             }
         }
         if !problems.is_empty() {
-            return Err(invalid_params(problems.join("; ")));
+            return Err(invalid_params(listed(&problems, "; ", MAX_LISTED_ITEMS)));
         }
 
         // A credential that fails, or lacks a required scope, is skipped for
@@ -1151,7 +1173,7 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
         let mut failed = Vec::new();
         for name in [CREDENTIALS_FILE, REGION_FILE] {
             if let Err(error) = files::remove(&state_dir, name).await {
-                failed.push(format!("{}: {error}", state_dir.join(name).display()));
+                failed.push(format!("{}: {error}", shown_path(&state_dir.join(name))));
             }
         }
         if failed.is_empty() {

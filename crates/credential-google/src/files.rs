@@ -2,6 +2,7 @@
 //! limit, and writing the credential a run reads.
 
 use std::io;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,6 +17,34 @@ pub(crate) const CREDENTIALS_FILE: &str = "credentials.json";
 /// The file under `stateDir` that holds the region choice of this block's
 /// sign-in, so a resumed session keeps it. Empty, it holds a choice of none.
 pub(crate) const REGION_FILE: &str = "default-region";
+
+/// A path the plugin was given, absolute because the plugin's working
+/// directory is not the person's. A refused one is never shown: it may be a
+/// key typed where its file's path belongs.
+#[derive(Clone, Debug)]
+pub(crate) struct AbsolutePath(PathBuf);
+
+#[derive(Debug, thiserror::Error)]
+#[error("must be an absolute path")]
+pub(crate) struct NotAbsolute;
+
+impl AbsolutePath {
+    pub(crate) fn parse(path: PathBuf) -> Result<Self, NotAbsolute> {
+        if path.is_absolute() {
+            Ok(Self(path))
+        } else {
+            Err(NotAbsolute)
+        }
+    }
+}
+
+impl Deref for AbsolutePath {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ReadError {

@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use runbooks_plugin_protocol::credential::ErrorKind;
-use runbooks_plugin_transport::PluginError;
+use runbooks_plugin_transport::{MAX_QUOTED_CHARS, PluginError, quoted, shown_path};
 use serde_json::{Map, Value};
 
 use crate::Secret;
@@ -62,7 +62,7 @@ enum SubjectError {
     Empty,
     #[error("is not UTF-8 text")]
     NotText,
-    #[error("is not a JSON object with a string {0:?}")]
+    #[error("is not a JSON object with a string {}", quoted(.0, MAX_QUOTED_CHARS))]
     NoField(String),
 }
 
@@ -203,7 +203,7 @@ pub(crate) async fn access_token<A: GoogleApi>(
 ) -> Result<Secret, PluginError> {
     let (source, text) = match &account.subject.source {
         Source::File(path) => (
-            format!("credential_source.file {}", path.display()),
+            format!("credential_source.file {}", shown_path(path)),
             files::read_text(path, MAX_SUBJECT_TOKEN_BYTES)
                 .await
                 .map_err(SubjectError::from),
