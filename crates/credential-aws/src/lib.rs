@@ -39,7 +39,10 @@
 //!   account has enabled the run's region: if not, the identity warns. A
 //!   check that fails warns of nothing. Fresh keys `env` gets for an IAM
 //!   Identity Center role are not checked: they are for the account and
-//!   role already checked.
+//!   role already checked. Fresh keys a profile gives for another account
+//!   or role are refused: `env` gives the old keys until they expire, then
+//!   fails with `expired`, or with `pinMismatch` if the fresh keys don't
+//!   match a pin.
 //! - **Pins** are keyed by level: `account` (`ssoAccountId`) and `role`
 //!   (`ssoRoleName`). A credential that does not match fails a sign-in
 //!   with `pinMismatch`, and detection passes over it for the next source.

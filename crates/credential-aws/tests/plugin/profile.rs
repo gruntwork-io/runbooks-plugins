@@ -10,6 +10,10 @@ use super::*;
 const OPS_ROLE: &str = "arn:aws-us-gov:iam::123456789012:role/ops";
 const DEPLOY_ROLE: &str = "arn:aws-us-gov:iam::123456789012:role/deploy";
 const DEPLOY_ARN: &str = "arn:aws-us-gov:sts::123456789012:assumed-role/deploy/alice";
+/// `DEPLOY_ARN`'s role in its next session.
+const RENEWED_ARN: &str = "arn:aws-us-gov:sts::123456789012:assumed-role/deploy/bob";
+const OTHER_DEPLOY_ROLE: &str = "arn:aws-us-gov:iam::210987654321:role/deploy";
+const ADMIN_ROLE: &str = "arn:aws-us-gov:iam::123456789012:role/admin";
 /// An assumed role's keys: they may leave the plugin only in `env`'s result.
 const ASSUMED_SECRET: &str = "test-assumed-secret-access-key";
 const ASSUMED_TOKEN: &str = "test-assumed-session-token";
@@ -908,7 +912,8 @@ region = us-gov-east-1
             ],
         )
         .caller("ASIAOLD", ACCOUNT, DEPLOY_ARN)?
-        .caller("ASIANEW", ACCOUNT, DEPLOY_ARN)?;
+        .caller("ASIANEW", ACCOUNT, RENEWED_ARN)?
+        .unaliased("ASIANEW");
     let mut app = App::start(aws.clone(), env).await?;
     app.ok("signIn", profile_sign_in("deploy", &[])?, "signInResult")
         .await?;
@@ -922,9 +927,13 @@ region = us-gov-east-1
         values.get("AWS_AUTH_TYPE").ok_or("no auth type")?.0,
         "profile"
     );
+    assert_eq!(
+        values.get("AWS_PRINCIPAL_ARN").ok_or("no principal")?.0,
+        RENEWED_ARN
+    );
     assert_eq!(at(&env, "/expiresAt"), IN_AN_HOUR);
     assert_eq!(aws.sso_log().len(), 2);
-    // The fresh keys were checked against the pins like the first.
+    // AWS was asked whose the fresh keys are, as it was for the first.
     assert_eq!(aws.calls().len(), 2);
     Ok(())
 }
@@ -962,6 +971,254 @@ region = us-gov-east-1
         "{error}"
     );
     assert_eq!(aws.sso_log().len(), 2);
+    Ok(())
+}
+
+/// What the deploy profile is edited to while its session is held.
+struct Edit {
+    config: String,
+    /// The keys the profile then gives.
+    access_key_id: &'static str,
+    /// Whose those keys are, as `assert_identity_values` takes it.
+    identity: [&'static str; 5],
+    /// The same identity, as an error names it: control and bidi characters
+    /// escaped.
+    named: &'static str,
+}
+
+fn deploy_profile(role_arn: &str) -> String {
+    format!(
+        "[profile deploy]\nrole_arn = {role_arn}\nsource_profile = default\nregion = us-gov-east-1\n"
+    )
+}
+
+/// The same role name in another account with the same alias, then in the same
+/// account: another role, a user's fixed keys, and the pasted keys of the
+/// Identity Center role for a permission set with the first role's name.
+fn edits() -> [Edit; 4] {
+    [
+        Edit {
+            config: deploy_profile(OTHER_DEPLOY_ROLE),
+            access_key_id: "ASIAOTHER",
+            identity: [
+                OTHER_ACCOUNT,
+                "sandbox",
+                "arn:aws-us-gov:sts::210987654321:assumed-role/deploy/alice",
+                "deploy",
+                "profile",
+            ],
+            named: "role \"deploy\" in account 210987654321",
+        },
+        Edit {
+            config: deploy_profile(ADMIN_ROLE),
+            access_key_id: "ASIAOTHER",
+            identity: [
+                ACCOUNT,
+                "",
+                "arn:aws-us-gov:sts::123456789012:assumed-role/\u{1b}\u{202e}admin/alice",
+                "\u{1b}\u{202e}admin",
+                "profile",
+            ],
+            named: r#"role "\u{1b}\u{202e}admin" in account 123456789012"#,
+        },
+        Edit {
+            config: format!(
+                "[profile deploy]\naws_access_key_id = AKIAOTHER\naws_secret_access_key = {SECRET}\nregion = us-gov-east-1\n"
+            ),
+            access_key_id: "AKIAOTHER",
+            identity: [
+                ACCOUNT,
+                "",
+                "arn:aws-us-gov:iam::123456789012:user/\u{1b}\u{202e}alice",
+                "",
+                "profile",
+            ],
+            named: r#""arn:aws-us-gov:iam::123456789012:user/\u{1b}\u{202e}alice" in account 123456789012"#,
+        },
+        Edit {
+            config: format!(
+                "[profile deploy]\naws_access_key_id = ASIAOTHER\naws_secret_access_key = {ASSUMED_SECRET}\naws_session_token = {ASSUMED_TOKEN}\nregion = us-gov-east-1\n"
+            ),
+            access_key_id: "ASIAOTHER",
+            identity: [
+                ACCOUNT,
+                "",
+                "arn:aws-us-gov:sts::123456789012:assumed-role/AWSReservedSSO_deploy_0123456789abcdef/alice",
+                "deploy",
+                "profile",
+            ],
+            named: "role \"AWSReservedSSO_deploy_0123456789abcdef\" in account 123456789012",
+        },
+    ]
+}
+
+/// Signs in with the deploy profile, whose keys, `ASIAOLD`, expire at
+/// `expires_at`, then makes `edit`. Put back, the profile gives `ASIANEW`.
+async fn signed_in_then_edited(
+    expires_at: &str,
+    pins: Value,
+    edit: &Edit,
+) -> Result<(TempDir, FakeAws, App), Box<dyn Error>> {
+    let (home, env) = home(&deploy_profile(DEPLOY_ROLE), KEYS, &[])?;
+    let other = || vec![Ok(assumed(edit.access_key_id, IN_AN_HOUR))];
+    let [account, name, arn, ..] = edit.identity;
+    let mut aws = FakeAws::default()
+        .assumes(
+            DEPLOY_ROLE,
+            vec![
+                Ok(assumed("ASIAOLD", expires_at)),
+                Ok(assumed("ASIANEW", IN_AN_HOUR)),
+            ],
+        )
+        .assumes(OTHER_DEPLOY_ROLE, other())
+        .assumes(ADMIN_ROLE, other())
+        .caller("ASIAOLD", ACCOUNT, DEPLOY_ARN)?
+        .caller("ASIANEW", ACCOUNT, RENEWED_ARN)?
+        .caller(edit.access_key_id, account, arn)?;
+    if name.is_empty() {
+        aws = aws.unaliased(edit.access_key_id);
+    }
+    let mut app = App::start(aws.clone(), env).await?;
+    let mut params = profile_sign_in("deploy", &[])?;
+    params
+        .as_object_mut()
+        .ok_or("not an object")?
+        .insert("pins".to_owned(), pins);
+    app.ok("signIn", params, "signInResult").await?;
+    write_config(&home, &edit.config)?;
+    Ok((home, aws, app))
+}
+
+fn write_config(home: &TempDir, config: &str) -> TestResult {
+    Ok(fs::write(home.path().join(".aws/config"), config)?)
+}
+
+/// `env` answers `access_key_id`, and `identity` as `assert_identity_values`
+/// takes it.
+async fn assert_env_is(
+    app: &mut App,
+    access_key_id: &str,
+    identity: [&str; 5],
+    edit: &Edit,
+) -> TestResult {
+    let env = app.ok("env", json!({}), "envResult").await?;
+    assert_eq!(
+        values_of(&env)?.get("AWS_ACCESS_KEY_ID").ok_or("no key")?.0,
+        access_key_id,
+        "edited to {}",
+        edit.named
+    );
+    assert_identity_values(&env, identity)
+}
+
+/// `error` says whose keys the profile gave and gives now, and holds no key.
+fn assert_names_both_identities(error: &Value, edit: &Edit) -> TestResult {
+    let message = message(error)?;
+    for part in [
+        "profile \"deploy\"",
+        &format!("as {}", edit.named),
+        "not as role \"deploy\" in account 123456789012",
+        "sign in again",
+    ] {
+        assert!(
+            message.contains(part),
+            "edited to {}, no {part}: {message}",
+            edit.named
+        );
+    }
+    let error = error.to_string();
+    for key in [
+        "ASIAOLD",
+        edit.access_key_id,
+        SECRET,
+        ASSUMED_SECRET,
+        ASSUMED_TOKEN,
+    ] {
+        assert!(
+            !error.contains(key),
+            "edited to {}, {key}: {error}",
+            edit.named
+        );
+    }
+    Ok(())
+}
+
+/// Keys due for renewal that still work are kept while the profile gives
+/// another account or role.
+#[tokio::test]
+async fn an_edited_profile_does_not_change_whose_keys_a_run_gets() -> TestResult {
+    let first = [ACCOUNT, "sandbox", DEPLOY_ARN, "deploy", "profile"];
+    let renewed = [ACCOUNT, "sandbox", RENEWED_ARN, "deploy", "profile"];
+    for edit in edits() {
+        let (home, aws, mut app) = signed_in_then_edited(IN_TWO_MINUTES, json!({}), &edit).await?;
+        assert_env_is(&mut app, "ASIAOLD", first, &edit).await?;
+        app.ok("choices", json!({"list": "region"}), "choicesResult")
+            .await?;
+        assert_eq!(
+            aws.region_lists(),
+            ["ASIAOLD in us-gov-west-1"],
+            "edited to {}",
+            edit.named
+        );
+        assert_env_is(&mut app, "ASIAOLD", first, &edit).await?;
+
+        write_config(&home, &deploy_profile(DEPLOY_ROLE))?;
+        assert_env_is(&mut app, "ASIANEW", renewed, &edit).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_keys_are_not_replaced_by_another_accounts_or_roles() -> TestResult {
+    let renewed = [ACCOUNT, "sandbox", RENEWED_ARN, "deploy", "profile"];
+    for edit in edits() {
+        let (home, _aws, mut app) = signed_in_then_edited(NOW, json!({}), &edit).await?;
+        for (method, params) in [("env", json!({})), ("choices", json!({"list": "region"}))] {
+            let error = app
+                .fails(method, params, "expired")
+                .await
+                .map_err(|error| format!("edited to {}: {error}", edit.named))?;
+            assert_names_both_identities(&error, &edit)?;
+        }
+
+        write_config(&home, &deploy_profile(DEPLOY_ROLE))?;
+        assert_env_is(&mut app, "ASIANEW", renewed, &edit).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn signing_in_again_takes_the_account_and_role_an_edited_profile_gives() -> TestResult {
+    for edit in edits() {
+        let (_home, _aws, mut app) = signed_in_then_edited(NOW, json!({}), &edit).await?;
+        app.fails("env", json!({}), "expired")
+            .await
+            .map_err(|error| format!("edited to {}: {error}", edit.named))?;
+        let identity = app
+            .ok("signIn", profile_sign_in("deploy", &[])?, "signInResult")
+            .await?;
+        let [_, _, arn, ..] = edit.identity;
+        assert_eq!(at(&identity, "/principal"), arn);
+        assert_env_is(&mut app, edit.access_key_id, edit.identity, &edit).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_keys_of_a_profile_edited_away_from_the_pin_are_a_pin_mismatch() -> TestResult {
+    let [other_account, ..] = edits();
+    let pins = json!({"account": ACCOUNT});
+    let (_home, _aws, mut app) = signed_in_then_edited(NOW, pins, &other_account).await?;
+    app.fails("env", json!({}), "pinMismatch").await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_keys_are_not_replaced_by_another_role_that_matches_the_role_pin() -> TestResult {
+    let [.., identity_center_role] = edits();
+    let pins = json!({"role": "deploy"});
+    let (_home, _aws, mut app) = signed_in_then_edited(NOW, pins, &identity_center_role).await?;
+    app.fails("env", json!({}), "expired").await?;
     Ok(())
 }
 

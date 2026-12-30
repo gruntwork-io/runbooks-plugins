@@ -394,11 +394,31 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
         Ok((plan, region))
     }
 
-    /// Signs in with the profile as the files are now, for fresh keys.
-    async fn profile_sign_in_again(&self, sign_in: &ProfileSignIn) -> Result<Ready, PluginError> {
+    /// Signs in with the profile as the files are now, for fresh keys of the
+    /// account and role the person signed in to. The ARNs may differ: each
+    /// sign-in can name its role session anew.
+    async fn profile_sign_in_again(
+        &self,
+        sign_in: &ProfileSignIn,
+        held: &Principal,
+    ) -> Result<Ready, PluginError> {
         let (plan, region) = self.profile_plan(sign_in).await?;
-        self.sign_in_with_profile(sign_in.clone(), plan, region)
-            .await
+        let ready = self
+            .sign_in_with_profile(sign_in.clone(), plan, region)
+            .await?;
+        let fresh = &ready.principal;
+        if fresh.account != held.account || fresh.iam_role() != held.iam_role() {
+            return Err(PluginError::new(
+                ErrorKind::Expired,
+                format!(
+                    "profile {} now signs in as {}, not as {}: sign in again",
+                    quoted(&sign_in.name, MAX_QUOTED_CHARS),
+                    fresh.description(),
+                    held.description(),
+                ),
+            ));
+        }
+        Ok(ready)
     }
 
     /// The role's keys, with the token its file holds now.
@@ -583,7 +603,7 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
     /// The keys, fresh ones first when these are about to expire: a role's
     /// from IAM Identity Center, a profile's by signing in with it again, a
     /// web identity's by assuming its role again.
-    /// Keys that still work are kept if fresh ones cannot be got.
+    /// Keys that still work are kept if fresh ones cannot be got or are refused.
     async fn refreshed(&self, generation: u64, ready: Ready) -> Result<Ready, PluginError> {
         let Some(expires_at) = ready.credentials.expires_at else {
             return Ok(ready);
@@ -609,7 +629,9 @@ impl<A: Aws, C: Clock> AwsPlugin<A, C> {
                     ..ready.clone()
                 })
                 .map_err(|e| sso::sso_error(&e, "getting fresh keys for the role")),
-            Renewal::Profile(sign_in) => self.profile_sign_in_again(sign_in).await,
+            Renewal::Profile(sign_in) => {
+                self.profile_sign_in_again(sign_in, &ready.principal).await
+            }
             Renewal::WebIdentity { web, origin } => {
                 self.sign_in_with_web_identity(
                     web.clone(),
