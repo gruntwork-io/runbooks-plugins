@@ -22,8 +22,9 @@ use runbooks_plugin_protocol::credential::ErrorKind;
 use runbooks_plugin_transport::{DisplayName, PluginError};
 use time::{Duration, OffsetDateTime};
 use tokio::sync::oneshot;
+use tokio::time::{sleep, timeout};
 
-use crate::support::now;
+use crate::support::{TestResult, WAIT, now};
 
 pub(crate) const CONTOSO: &str = "11111111-1111-4111-8111-111111111111";
 pub(crate) const FABRIKAM: &str = "22222222-2222-4222-8222-222222222222";
@@ -101,6 +102,14 @@ pub(crate) enum Left {
     NoProfile,
 }
 
+/// How an `az account set` ends once the default has moved.
+pub(crate) enum AfterMove {
+    Fails(PluginError),
+    /// It succeeds once the test sends, and hangs while the test keeps the
+    /// sender.
+    Waits(oneshot::Receiver<()>),
+}
+
 pub(crate) struct World {
     /// The tenant a login lands in.
     pub home: TenantId,
@@ -123,8 +132,10 @@ pub(crate) struct World {
     pub login_hangs: bool,
     /// What a failed login leaves, as an `az` killed mid-write might.
     pub failed_login_leaves: Option<Left>,
-    /// Why `az account set` fails, if it does.
+    /// Why `az account set` fails before the default moves, if it does.
     pub set_error: Option<PluginError>,
+    /// Taken by the first `az account set` that moves the default.
+    pub after_move: Option<AfterMove>,
     /// Why Azure's tenant list fails, if it does.
     pub listing_error: Option<PluginError>,
     /// How many tenants a read of Azure's tenant list gets before it stops
@@ -132,6 +143,8 @@ pub(crate) struct World {
     pub listing_stops_after: Option<usize>,
     /// The cloud each read of Azure's tenant list was in.
     pub listed_in: Vec<Option<Cloud>>,
+    /// Why `az account list` fails, if it does.
+    pub list_error: Option<PluginError>,
     /// Why `az account list --refresh` fails, if it does.
     pub refresh_error: Option<PluginError>,
     pub calls: Vec<Call>,
@@ -178,9 +191,11 @@ impl World {
             login_hangs: false,
             failed_login_leaves: None,
             set_error: None,
+            after_move: None,
             listing_error: None,
             listing_stops_after: None,
             listed_in: Vec::new(),
+            list_error: None,
             refresh_error: None,
             calls: Vec::new(),
             default: None,
@@ -277,6 +292,16 @@ impl FakeAz {
     /// The world, for a test to read or change between calls.
     pub(crate) fn world(&self) -> MutexGuard<'_, World> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits until `account` is az's default.
+    pub(crate) async fn wait_for_default(&self, account: &str) -> TestResult {
+        let moved = async {
+            while self.world().default.as_deref() != Some(account) {
+                sleep(std::time::Duration::from_millis(1)).await;
+            }
+        };
+        Ok(timeout(WAIT, moved).await?)
     }
 
     /// Records the login, sends the device code, and signs `dir` in unless
@@ -509,6 +534,10 @@ impl Az for FakeAz {
                 return future::ready(Err(error));
             }
         }
+        let list_error = self.world().list_error.clone();
+        if let Some(error) = list_error {
+            return future::ready(Err(error));
+        }
         future::ready(signed_in(dir).map(|()| {
             let world = self.world();
             let in_use = world.default.as_deref().and_then(|account| {
@@ -546,12 +575,13 @@ impl Az for FakeAz {
         }))
     }
 
-    fn set_subscription(
+    async fn set_subscription(
         &self,
         dir: &AzDir,
         subscription: &SubscriptionId,
-    ) -> impl Future<Output = Result<(), PluginError>> + Send {
-        future::ready(signed_in(dir).and_then(|()| {
+    ) -> Result<(), PluginError> {
+        signed_in(dir)?;
+        let after_move = {
             let mut world = self.world();
             world.calls.push(Call::SetSubscription {
                 config: dir.config.clone(),
@@ -561,21 +591,29 @@ impl Az for FakeAz {
                 return Err(error);
             }
             world.default = Some(subscription.to_string());
-            drop(world);
-            Ok(())
-        }))
+            world.after_move.take()
+        };
+        match after_move {
+            None => Ok(()),
+            Some(AfterMove::Fails(error)) => Err(error),
+            Some(AfterMove::Waits(sent)) => sent
+                .await
+                .map_err(|e| PluginError::new(ErrorKind::Internal, e.to_string())),
+        }
     }
 
     fn role_names(
         &self,
         dir: &AzDir,
         scope: &str,
-        _principal: &ObjectId,
+        principal: &ObjectId,
         account: Option<&SubscriptionId>,
     ) -> impl Future<Output = Result<BTreeSet<String>, PluginError>> + Send {
         future::ready(signed_in(dir).and_then(|()| {
             let world = self.world();
             // Azure refuses a token from another tenant than the subscription's.
+            // At a scope outside a subscription it answers for the token's
+            // tenant, where another tenant's principal holds no role.
             let through = account
                 .map(SubscriptionId::as_str)
                 .or(world.default.as_deref())
@@ -589,7 +627,14 @@ impl Az for FakeAz {
                     "the access token is from the wrong issuer",
                 ));
             }
-            Ok(world.roles.get(scope).cloned().unwrap_or_default())
+            let roles = through
+                .and_then(|tenant| world.principals.get(tenant))
+                .filter(|held| held.object_id == *principal)
+                .and_then(|_| world.roles.get(scope))
+                .cloned()
+                .unwrap_or_default();
+            drop(world);
+            Ok(roles)
         }))
     }
 

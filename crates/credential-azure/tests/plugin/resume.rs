@@ -4,6 +4,7 @@
 
 use std::error::Error;
 use std::path::Path;
+use std::time::Duration;
 
 use runbooks_credential_azure::AzurePlugin;
 use runbooks_credential_azure::az::Tenant;
@@ -12,16 +13,23 @@ use runbooks_plugin_protocol::credential::ErrorKind;
 use runbooks_plugin_transport::DisplayName;
 use runbooks_plugin_transport::PluginError;
 use serde_json::{Map, Value, json};
+use tokio::sync::oneshot;
+use tokio::time::{sleep, timeout};
 
 use crate::fake_az::{
-    CLIENT, CONTOSO, Call, DEV, FABRIKAM, FakeAz, PROD, SHARED, World, tenant_id,
+    AfterMove, CLIENT, CONTOSO, Call, DEV, FABRIKAM, FakeAz, PROD, SHARED, World, tenant_id,
 };
+use crate::protocol::home_without_an_account;
 use crate::service_principal::{FEDERATED_TOKEN, OIDC_FILE};
 use crate::support::{
-    App, TestResult, at, detect_params, error_kind, host, now, sign_in_dirs, sign_in_params,
+    App, TestResult, at, configure_params, detect_params, env_value, error_kind, host, now,
+    sign_in_dirs, sign_in_params,
 };
 
 const BLOCK: &str = "azure-auth";
+
+/// Paused time passes only once every call waits or has answered.
+const SETTLED: Duration = Duration::from_millis(100);
 
 async fn start(az: &FakeAz, state: &Path) -> Result<App, Box<dyn Error>> {
     let mut app = App::start(AzurePlugin::new(host([]), az.clone(), now))?;
@@ -62,6 +70,38 @@ async fn chose(
     let values = saved(&app.result("env", json!({})).await?)?;
     app.close().await?;
     Ok(values)
+}
+
+/// The params of two detects from the block's own values: one for its
+/// choice of Dev, and one for Shared instead.
+async fn own_dev_and_shared(az: &FakeAz, state: &Path) -> Result<(Value, Value), Box<dyn Error>> {
+    let targets = json!({"tenant": CONTOSO, "subscription": DEV});
+    let dev = chose(az, state, targets).await?;
+    let mut shared = dev.clone();
+    shared.insert("AZURE_TENANT_ID".to_owned(), json!(FABRIKAM));
+    shared.insert("AZURE_SUBSCRIPTION_ID".to_owned(), json!(SHARED));
+    let pins = json!({});
+    Ok((own_values(&dev, &pins), own_values(&shared, &pins)))
+}
+
+/// Asserts an `env` response is wholly Dev or wholly Shared, whichever is
+/// az's default.
+fn assert_names_azs_default(response: &Value, az: &FakeAz) {
+    let env = at(response, "/result");
+    let tenant = env_value(&env, "AZURE_TENANT_ID");
+    let subscription = env_value(&env, "AZURE_SUBSCRIPTION_ID");
+    assert!(
+        matches!(
+            (tenant, subscription),
+            (Some(CONTOSO), Some(DEV)) | (Some(FABRIKAM), Some(SHARED))
+        ),
+        "{response}"
+    );
+    assert_eq!(
+        subscription,
+        az.world().default.as_deref(),
+        "env's subscription and az's default"
+    );
 }
 
 /// A sign-in that stopped with az's default on another tenant, as a
@@ -324,6 +364,153 @@ async fn a_new_process_takes_back_the_blocks_own_login() -> TestResult {
         .await?;
     assert_eq!(at(&again, "/source"), BLOCK);
     assert_eq!(sign_in_dirs(state.path())?.len(), 1);
+    Ok(())
+}
+
+/// az can move its default before it fails or is cut off.
+#[tokio::test(start_paused = true)]
+async fn after_a_detect_from_own_values_that_answers_an_error_env_and_azs_default_are_the_held_choice()
+-> TestResult {
+    let failed = PluginError::new(ErrorKind::Internal, "az account set failed");
+    let (_unsent, sent) = oneshot::channel();
+    for (after_move, kind) in [
+        (AfterMove::Fails(failed), "internal"),
+        (AfterMove::Waits(sent), "timedOut"),
+    ] {
+        let state = tempfile::tempdir()?;
+        let az = FakeAz::new(World::two_tenants()?);
+        let (dev, shared) = own_dev_and_shared(&az, state.path()).await?;
+        let mut app = App::start(AzurePlugin::new(host([]), az.clone(), now))?;
+        app.configure_with_limit(state.path(), "detect", 1_100)
+            .await?;
+        app.result("detect", dev).await?;
+
+        az.world().after_move = Some(after_move);
+        let response = app.call("detect", shared).await?;
+        assert_eq!(error_kind(&response), Some(kind), "{response}");
+        assert_eq!(az.world().default.as_deref(), Some(SHARED), "{kind}");
+
+        let env = app.result("env", json!({})).await?;
+        assert_eq!(env_value(&env, "AZURE_TENANT_ID"), Some(CONTOSO));
+        assert_eq!(env_value(&env, "AZURE_SUBSCRIPTION_ID"), Some(DEV));
+        assert_eq!(az.world().default.as_deref(), Some(DEV), "{kind}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn after_a_failed_detect_from_own_values_a_choice_without_an_account_has_the_default_it_had()
+-> TestResult {
+    let state = tempfile::tempdir()?;
+    let az = FakeAz::new(home_without_an_account()?);
+    let targets = json!({"tenant": CONTOSO, "subscription": null});
+    let home = chose(&az, state.path(), targets).await?;
+    let mut dev = home.clone();
+    dev.insert("AZURE_TENANT_ID".to_owned(), json!(FABRIKAM));
+    dev.insert("AZURE_SUBSCRIPTION_ID".to_owned(), json!(DEV));
+    let mut app = start(&az, state.path()).await?;
+    app.result("detect", own_values(&home, &json!({}))).await?;
+
+    let failed = PluginError::new(ErrorKind::Internal, "az account set failed");
+    az.world().after_move = Some(AfterMove::Fails(failed));
+    let response = app.call("detect", own_values(&dev, &json!({}))).await?;
+    assert_eq!(error_kind(&response), Some("internal"), "{response}");
+    assert_eq!(az.world().default.as_deref(), Some(DEV));
+
+    let env = app.result("env", json!({})).await?;
+    assert_eq!(env_value(&env, "AZURE_TENANT_ID"), Some(CONTOSO));
+    assert_eq!(env_value(&env, "AZURE_SUBSCRIPTION_ID"), None);
+    assert_eq!(az.world().default.as_deref(), Some(PROD));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_two_detects_of_one_folder_at_once_in_a_new_process_env_names_azs_default()
+-> TestResult {
+    let state = tempfile::tempdir()?;
+    let az = FakeAz::new(World::two_tenants()?);
+    let (dev, shared) = own_dev_and_shared(&az, state.path()).await?;
+    let mut app = start(&az, state.path()).await?;
+
+    let (go_on, sent) = oneshot::channel();
+    az.world().after_move = Some(AfterMove::Waits(sent));
+    app.request("detect", shared).await?;
+    az.wait_for_default(SHARED).await?;
+    app.request("detect", dev).await?;
+    sleep(SETTLED).await;
+    go_on.send(()).map_err(|()| "the detect was not waiting")?;
+    for _ in 0..2 {
+        let response = app.receive().await?;
+        assert_eq!(at(&response, "/result/found"), true, "{response}");
+    }
+    assert_names_azs_default(&app.call("env", json!({})).await?, &az);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_env_sent_during_a_detect_from_own_values_answers_one_choice_and_it_is_azs_default()
+-> TestResult {
+    let state = tempfile::tempdir()?;
+    let az = FakeAz::new(World::two_tenants()?);
+    let (dev, shared) = own_dev_and_shared(&az, state.path()).await?;
+    let mut app = start(&az, state.path()).await?;
+    app.result("detect", dev).await?;
+
+    let (go_on, sent) = oneshot::channel();
+    az.world().after_move = Some(AfterMove::Waits(sent));
+    app.request("detect", shared).await?;
+    az.wait_for_default(SHARED).await?;
+    let env = app.request("env", json!({})).await?;
+    let mut unanswered = 2;
+    if let Ok(early) = timeout(SETTLED, app.receive()).await {
+        assert_names_azs_default(&early?, &az);
+        unanswered -= 1;
+    }
+    go_on.send(()).map_err(|()| "the detect was not waiting")?;
+    for _ in 0..unanswered {
+        let response = app.receive().await?;
+        if at(&response, "/id") == env {
+            assert_names_azs_default(&response, &az);
+        } else {
+            assert_eq!(at(&response, "/result/found"), true, "{response}");
+        }
+    }
+    assert_names_azs_default(&app.call("env", json!({})).await?, &az);
+    Ok(())
+}
+
+/// The block names a cloud, so a detect in the folder first sets it there.
+#[tokio::test(start_paused = true)]
+async fn a_detect_from_own_values_sent_after_a_sign_out_finds_nothing_and_leaves_its_folder_alone()
+-> TestResult {
+    let state = tempfile::tempdir()?;
+    let az = FakeAz::new(World::two_tenants()?);
+    let (dev, shared) = own_dev_and_shared(&az, state.path()).await?;
+    let mut app = App::start(AzurePlugin::new(host([]), az.clone(), now))?;
+    let in_cloud = configure_params(state.path(), &json!({"cloud": "public"}))?;
+    app.result("configure", in_cloud).await?;
+    app.result("detect", dev.clone()).await?;
+
+    let (go_on, sent) = oneshot::channel();
+    az.world().after_move = Some(AfterMove::Waits(sent));
+    app.request("detect", shared).await?;
+    az.wait_for_default(SHARED).await?;
+    let calls = az.world().calls.len();
+    app.request("signOut", json!({})).await?;
+    let second = app.request("detect", dev).await?;
+    sleep(SETTLED).await;
+    go_on.send(()).map_err(|()| "the detect was not waiting")?;
+    for _ in 0..3 {
+        let response = app.receive().await?;
+        assert_eq!(error_kind(&response), None, "{response}");
+        if at(&response, "/id") == second {
+            assert_eq!(at(&response, "/result"), json!({"found": false}));
+        }
+    }
+    assert_eq!(sign_in_dirs(state.path())?, Vec::<String>::new());
+    assert_eq!(az.world().calls.split_off(calls), Vec::new());
+    let env = app.call("env", json!({})).await?;
+    assert_eq!(error_kind(&env), Some("notSignedIn"), "{env}");
     Ok(())
 }
 

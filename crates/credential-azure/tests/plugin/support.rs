@@ -199,6 +199,23 @@ impl App {
         Ok(result)
     }
 
+    /// Configures with Runbooks' limits, but `limit_millis` for `method`.
+    pub(crate) async fn configure_with_limit(
+        &mut self,
+        state_dir: &Path,
+        method: &str,
+        limit_millis: u64,
+    ) -> TestResult {
+        let mut params = configure_params(state_dir, &json!({}))?;
+        params
+            .pointer_mut("/callTimeoutsMillis")
+            .and_then(Value::as_object_mut)
+            .ok_or("no limits")?
+            .insert(method.to_owned(), json!(limit_millis));
+        self.result("configure", params).await?;
+        Ok(())
+    }
+
     /// Closes the plugin's input and waits for `serve` to return.
     pub(crate) async fn close(mut self) -> Result<Vec<String>, Box<dyn Error>> {
         self.stdin = None;

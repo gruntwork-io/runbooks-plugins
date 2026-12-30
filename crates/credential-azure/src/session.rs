@@ -59,8 +59,8 @@ pub(crate) struct Session {
     pub home_warning: Option<String>,
     pub tenants: Tenants,
     pub subscriptions: Vec<Subscription>,
-    /// Each tenant the login holds, with the account that makes it a bare
-    /// `az`'s default.
+    /// Each tenant's account for a bare `az`'s default, as listed at the
+    /// sign-in or the last `signInTo` that succeeded.
     pub defaults: BTreeMap<TenantId, SubscriptionId>,
     pub pins: Pins,
     pub roles: Vec<RoleRequirement>,
@@ -94,20 +94,50 @@ pub(crate) struct Chosen {
     pub subscription: Option<Subscription>,
     /// Who the sign-in is in the chosen tenant: a guest has an object id there.
     pub principal: Principal,
-    /// The account that makes the choice a bare `az`'s default, if any.
-    pub account: Option<SubscriptionId>,
+    pub account: ChosenAccount,
     pub az_default: AzDefault,
 }
 
-/// Whether a bare `az` uses the chosen account.
+/// The account a bare `az` uses with a choice.
+pub(crate) enum ChosenAccount {
+    /// The choice's own, which makes the choice az's default.
+    Own(SubscriptionId),
+    /// The default az had when the choice was made, if any, since the login
+    /// held no account for it.
+    Kept(Option<SubscriptionId>),
+}
+
+/// Whether a bare `az` uses [`Chosen::account`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AzDefault {
     Chosen,
-    /// A signInTo's login may have made another account az's default.
+    /// An `az` call in the sign-in's directory may have made another account
+    /// az's default.
     Moved,
 }
 
 impl Session {
+    /// Marks a choice held as [`AzDefault::Moved`], so `env` puts az's
+    /// default back. Called before an `az` that can move the default, since
+    /// that `az` can still fail or be cut off once it has.
+    pub(crate) fn mark_default_moved(&mut self) {
+        if let Stage::Ready(chosen) = &mut self.stage {
+            chosen.az_default = AzDefault::Moved;
+        }
+    }
+
+    /// Gives a choice held without an account of its own the one `defaults`
+    /// has for its tenant, if any. `env` then makes it az's default.
+    pub(crate) fn adopt_account(&mut self) {
+        if let Stage::Ready(chosen) = &mut self.stage
+            && let ChosenAccount::Kept(_) = chosen.account
+            && let Some(account) = self.defaults.get(&chosen.tenant.id)
+        {
+            chosen.account = ChosenAccount::Own(account.clone());
+            chosen.az_default = AzDefault::Moved;
+        }
+    }
+
     pub(crate) fn identity(&self) -> Identity {
         let mut targets = HashMap::new();
         let (principal, warning) = match &self.stage {
@@ -161,8 +191,8 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// `interactionRequired` for another tenant the login holds no account
-    /// in.
+    /// `interactionRequired` for another tenant that `defaults` has no account
+    /// for.
     pub(crate) fn default_account<'a>(
         &'a self,
         tenant: &TenantId,
