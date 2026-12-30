@@ -526,6 +526,72 @@ fn a_source_that_gives_no_keys_never_repeats_the_endpoint() -> TestResult {
     Ok(())
 }
 
+/// With keys, an SSO profile and an instance role to ask about, neither the
+/// proxy nor the instance's and container's endpoints get a request. The
+/// sign-in after `configure` shows that both record one.
+#[test]
+fn with_detection_off_configure_lists_the_profiles_and_sends_nothing() -> TestResult {
+    let (proxy, asked) = refusing_proxy()?;
+    let (endpoints, got) = credential_endpoints(keys, None)?;
+    let files = tempfile::tempdir()?;
+    let config = files.path().join("config");
+    std::fs::write(
+        &config,
+        format!(
+            "[profile dev]\naws_access_key_id = AKIAIOSFODNN7EXAMPLE\naws_secret_access_key = {SECRET}\n\n\
+             [profile instance]\nrole_arn = arn:aws:iam::111122223333:role/instance-deploy\ncredential_source = Ec2InstanceMetadata\n\n\
+             [profile sso-dev]\nsso_start_url = https://my-org.awsapps.com/start\nsso_region = eu-west-1\nsso_account_id = 111122223333\nsso_role_name = Admin\n"
+        ),
+    )?;
+    let container = format!("{}/container", endpoints.replace("127.0.0.1", "localhost"));
+    let mut child = plugin(&[
+        ("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE"),
+        ("AWS_SECRET_ACCESS_KEY", SECRET),
+        ("AWS_CONFIG_FILE", config.to_str().ok_or("a UTF-8 path")?),
+        ("AWS_EC2_METADATA_SERVICE_ENDPOINT", &endpoints),
+        ("AWS_CONTAINER_CREDENTIALS_FULL_URI", &container),
+        ("AWS_CONTAINER_AUTHORIZATION_TOKEN", "container-auth"),
+    ])?;
+    let mut call = speak(&mut child)?;
+    let configured = call(
+        1,
+        "configure",
+        json!({"protocolVersion": "1", "caller": "runbooks/0.31.0", "stateDir": std::env::temp_dir(),
+            "callTimeoutsMillis": runbooks_limits(), "proxy": proxy, "detectionOff": true}),
+    )?;
+    let methods = at(&configured, "/result/methods");
+    let listed: Vec<&Value> = methods
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|method| method["fields"].as_array())
+        .flatten()
+        .filter_map(|field| field["choices"].as_array())
+        .flatten()
+        .map(|choice| &choice["value"])
+        .collect();
+    assert_eq!(listed, ["dev", "instance"], "{configured}");
+    let requests = || got.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    assert!(tunnels(&asked).is_empty(), "{asked:?}");
+    assert!(requests().is_empty(), "{got:?}");
+
+    call(
+        2,
+        "signIn",
+        json!({"method": "profile", "fields": {"profile": "instance"}, "pins": {}, "requirements": []}),
+    )?;
+    assert_eq!(tunnels(&asked), ["sts.us-east-1.amazonaws.com:443"]);
+    assert_eq!(
+        requests(),
+        [
+            "PUT /latest/api/token",
+            "GET /latest/meta-data/iam/security-credentials/",
+            "GET /latest/meta-data/iam/security-credentials/instance-role",
+        ]
+    );
+    Ok(())
+}
+
 #[test]
 fn the_binary_exits_with_failure_when_it_cannot_write_its_output_or_its_error() -> TestResult {
     warm_up()?;

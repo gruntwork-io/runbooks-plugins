@@ -6,9 +6,10 @@ use tokio::time::Instant;
 
 use crate::support::{
     App, BARE_TOKEN, CLOUD_PLATFORM, Call, Google, Grant, NOW, SA_EMAIL, TestResult,
-    USER_ACCESS_TOKEN, USER_ADC, USER_EMAIL, USER_REFRESH_TOKEN, at, detect, env_value,
-    gcloud_root, google, rsa_key, sa_key, sign_in,
+    USER_ACCESS_TOKEN, USER_ADC, USER_EMAIL, USER_REFRESH_TOKEN, at, configure_params, detect,
+    env_value, gcloud_root, google, rsa_key, sa_key, sign_in,
 };
+use crate::workforce::{pool, workforce_adc};
 
 /// A Google whose user login's token carries `email`.
 fn user_with_email(email: Option<&'static str>) -> Google {
@@ -332,6 +333,79 @@ async fn a_configuration_set_up_for_another_account_is_unavailable() -> TestResu
     app.configure(&dir.path().join("state")).await?;
     assert!(google.token_requests().is_empty());
     Ok(())
+}
+
+/// With detection off, `configure` asks Google nothing, and its choices lack
+/// only the mark of a configuration set up for another account. Signing in
+/// with one is still refused.
+#[tokio::test]
+async fn with_detection_off_configure_asks_google_nothing_and_marks_no_account() -> TestResult {
+    let workforce = workforce_adc();
+    for (adc, google) in [(USER_ADC, google()), (workforce.as_str(), pool())] {
+        let dir = tempfile::tempdir()?;
+        let root = gcloud_root(dir.path(), Some(adc))?;
+        for (file, contents) in [
+            (
+                "configurations/config_other",
+                "[core]\naccount = ana@example.com\n",
+            ),
+            (
+                "configurations/config_refused",
+                "[core]\nproject = SENTINEL 1\n",
+            ),
+            ("active_config", "other\n"),
+        ] {
+            std::fs::write(std::path::Path::new(&root).join(file), contents)?;
+        }
+        let configure = async |detection_off: Option<bool>| -> TestResult<(App, Value)> {
+            let mut app = App::start(&[("CLOUDSDK_CONFIG", &root)], &google)?;
+            let mut params = configure_params(&dir.path().join("state"), &json!({}))?;
+            let members = params.as_object_mut().ok_or("not an object")?;
+            members.extend(detection_off.map(|off| ("detectionOff".to_owned(), json!(off))));
+            let offered = app.ok("configure", "configureResult", params).await?;
+            Ok((app, at(&offered, "/methods/2/fields/0/choices")))
+        };
+
+        let (mut app, offered) = configure(Some(true)).await?;
+        assert!(
+            google.token_requests().is_empty()
+                && google.token_infos().is_empty()
+                && google.federation().is_empty(),
+            "Google was asked: {:?} {:?} {:?}",
+            google.token_requests(),
+            google.token_infos(),
+            google.federation()
+        );
+        assert_eq!(
+            at(&offered, "/4/unavailable"),
+            "Its file has a core/project that isn't a Google Cloud project ID"
+        );
+
+        let (_, marked) = configure(None).await?;
+        assert_eq!(google.token_requests().len(), 1);
+        let (_, also_marked) = configure(Some(false)).await?;
+        assert_eq!(google.token_requests().len(), 2);
+        assert_eq!(also_marked, marked);
+        assert_ne!(offered, marked);
+        assert_eq!(offered, without_account_marks(marked)?);
+
+        let other = sign_in("gcloud", &json!({"configuration": "other"}));
+        app.error("signIn", other, "notSignedIn").await?;
+    }
+    Ok(())
+}
+
+/// `choices`, none marked as set up for another account.
+fn without_account_marks(mut choices: Value) -> TestResult<Value> {
+    for choice in choices.as_array_mut().ok_or("not an array")? {
+        let members = choice.as_object_mut().ok_or("not an object")?;
+        members.retain(|_, value| {
+            !value
+                .as_str()
+                .is_some_and(|text| text.starts_with("Set up for another account"))
+        });
+    }
+    Ok(choices)
 }
 
 /// A configuration whose file can't be used is unavailable, saying why
