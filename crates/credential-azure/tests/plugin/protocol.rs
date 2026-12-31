@@ -3,6 +3,7 @@
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::time::Duration;
 
 use runbooks_credential_azure::az::{Interactive, Location, Refusal};
@@ -13,10 +14,12 @@ use runbooks_plugin_protocol::credential::{ConfigureResult, ErrorKind};
 use runbooks_plugin_transport::DisplayName;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::sync::oneshot;
+use tokio::task::spawn_blocking;
 
 use crate::fake_az::{
-    CLIENT, CONTOSO, Call, DEV, DEVICE_CODE, DEVICE_URL, FABRIKAM, FakeAz, Left, PROD, SHARED,
-    World, subscription_id, tenant_id,
+    AfterMove, CLIENT, CONTOSO, Call, DEV, DEVICE_CODE, DEVICE_URL, FABRIKAM, FakeAz, Left, PROD,
+    SHARED, World, subscription_id, tenant_id,
 };
 use crate::support::{
     App, TestResult, assert_valid, at, configure_params, detect_params, env_value, error_kind,
@@ -868,6 +871,286 @@ async fn a_refused_select_leaves_the_choice_and_az_default_as_they_were() -> Tes
     Ok(())
 }
 
+fn az_account_set_failed() -> runbooks_plugin_transport::PluginError {
+    runbooks_plugin_transport::PluginError::new(ErrorKind::Internal, "az account set failed")
+}
+
+/// Dev, chosen in a plugin that cuts `method` off after 100 ms.
+async fn chose_dev_with_limit(state: &Path, method: &str) -> Result<(App, FakeAz), Box<dyn Error>> {
+    let az = FakeAz::new(World::two_tenants()?);
+    let mut app = App::start(AzurePlugin::new(host([]), az.clone(), now))?;
+    app.configure_with_limit(state, method, 1_100).await?;
+    let device_code = sign_in_params("device_code", &json!({}), &json!({}));
+    app.request("signIn", device_code).await?;
+    app.receive().await?;
+    app.receive().await?;
+    let dev = json!({"targets": {"tenant": CONTOSO, "subscription": DEV}});
+    app.result("select", dev).await?;
+    Ok((app, az))
+}
+
+/// az can move its default before it fails or is cut off.
+#[tokio::test(start_paused = true)]
+async fn after_a_select_that_answers_an_error_env_and_azs_default_are_the_held_choice() -> TestResult
+{
+    let (_unsent, sent) = oneshot::channel();
+    for (after_move, kind) in [
+        (AfterMove::Fails(az_account_set_failed()), "internal"),
+        (AfterMove::Waits(sent), "timedOut"),
+    ] {
+        let state = tempfile::tempdir()?;
+        let (mut app, az) = chose_dev_with_limit(state.path(), "select").await?;
+
+        az.world().after_move = Some(after_move);
+        let prod = json!({"targets": {"tenant": CONTOSO, "subscription": PROD}});
+        let response = app.call("select", prod).await?;
+        assert_eq!(error_kind(&response), Some(kind), "{response}");
+        assert_eq!(az.world().default.as_deref(), Some(PROD), "{kind}");
+
+        let env = app.result("env", json!({})).await?;
+        assert_eq!(env_value(&env, "AZURE_SUBSCRIPTION_ID"), Some(DEV));
+        assert_eq!(az.world().default.as_deref(), Some(DEV), "{kind}");
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_an_env_cut_off_while_it_puts_azs_default_back_the_next_env_puts_it_back()
+-> TestResult {
+    let state = tempfile::tempdir()?;
+    let (mut app, az) = chose_dev_with_limit(state.path(), "env").await?;
+    az.world().after_move = Some(AfterMove::Fails(az_account_set_failed()));
+    let prod = json!({"targets": {"tenant": CONTOSO, "subscription": PROD}});
+    let response = app.call("select", prod).await?;
+    assert_eq!(error_kind(&response), Some("internal"), "{response}");
+
+    let (_unsent, sent) = oneshot::channel();
+    az.world().after_move = Some(AfterMove::Waits(sent));
+    let cut_off = app.call("env", json!({})).await?;
+    assert_eq!(error_kind(&cut_off), Some("timedOut"), "{cut_off}");
+    // As if az was cut off before it moved the default.
+    az.world().default = Some(PROD.to_owned());
+
+    let env = app.result("env", json!({})).await?;
+    assert_eq!(env_value(&env, "AZURE_SUBSCRIPTION_ID"), Some(DEV));
+    assert_eq!(az.world().default.as_deref(), Some(DEV));
+    Ok(())
+}
+
+#[tokio::test]
+async fn env_answers_an_error_while_azs_default_cannot_be_put_back() -> TestResult {
+    let mut fixture = Fixture::new(World::two_tenants()?).await?;
+    sign_in(&mut fixture, &json!({})).await?;
+    let dev = json!({"targets": {"tenant": CONTOSO, "subscription": DEV}});
+    fixture.app.result("select", dev).await?;
+
+    fixture.az.world().after_move = Some(AfterMove::Fails(az_account_set_failed()));
+    let prod = json!({"targets": {"tenant": CONTOSO, "subscription": PROD}});
+    let response = fixture.app.call("select", prod).await?;
+    assert_eq!(error_kind(&response), Some("internal"), "{response}");
+
+    fixture.az.world().set_error = Some(az_account_set_failed());
+    let refused = fixture.app.call("env", json!({})).await?;
+    assert_eq!(error_kind(&refused), Some("internal"), "{refused}");
+    assert_eq!(refused.get("result"), None, "{refused}");
+
+    fixture.az.world().set_error = None;
+    let env = fixture.env().await?;
+    assert_eq!(env_value(&env, "AZURE_SUBSCRIPTION_ID"), Some(DEV));
+    assert_eq!(fixture.az.world().default.as_deref(), Some(DEV));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_select_with_no_choice_held_leaves_envs_answer_as_it_was() -> TestResult {
+    let mut fixture = Fixture::new(World::two_tenants()?).await?;
+    sign_in(&mut fixture, &json!({})).await?;
+    let before = fixture.app.call("env", json!({})).await?;
+    assert_eq!(error_kind(&before), Some("notSignedIn"), "{before}");
+
+    fixture.az.world().after_move = Some(AfterMove::Fails(az_account_set_failed()));
+    let prod = json!({"targets": {"tenant": CONTOSO, "subscription": PROD}});
+    let response = fixture.app.call("select", prod).await?;
+    assert_eq!(error_kind(&response), Some("internal"), "{response}");
+
+    let after = fixture.app.call("env", json!({})).await?;
+    assert_eq!(at(&after, "/error"), at(&before, "/error"));
+    assert_eq!(after.get("result"), None, "{after}");
+    Ok(())
+}
+
+/// The signed-in tenant can be chosen while the login lists no account
+/// there. az's default is then an account of another tenant, here Prod.
+pub(crate) fn home_without_an_account() -> Result<World, Box<dyn Error>> {
+    let mut world = World::two_tenants()?;
+    for subscription in &mut world.accounts.subscriptions {
+        subscription.tenant_id = tenant_id(FABRIKAM)?;
+    }
+    world.accounts.defaults.remove(&tenant_id(CONTOSO)?);
+    world.default = Some(PROD.to_owned());
+    Ok(world)
+}
+
+async fn chose_a_tenant_without_an_account() -> Result<Fixture, Box<dyn Error>> {
+    let world = home_without_an_account()?;
+    let mut fixture = Fixture::new(world).await?;
+    sign_in(&mut fixture, &json!({})).await?;
+    let contoso = json!({"targets": {"tenant": CONTOSO, "subscription": null}});
+    fixture.app.result("select", contoso).await?;
+    Ok(fixture)
+}
+
+#[tokio::test]
+async fn after_a_failed_select_a_choice_without_an_account_has_the_default_it_had() -> TestResult {
+    let mut fixture = chose_a_tenant_without_an_account().await?;
+    for chosen_again in [true, false] {
+        fixture.az.world().after_move = Some(AfterMove::Fails(az_account_set_failed()));
+        let dev = json!({"targets": {"tenant": FABRIKAM, "subscription": DEV}});
+        let response = fixture.app.call("select", dev).await?;
+        assert_eq!(error_kind(&response), Some("internal"), "{response}");
+        if chosen_again {
+            let contoso = json!({"targets": {"tenant": CONTOSO, "subscription": null}});
+            fixture.app.result("select", contoso).await?;
+        }
+
+        let env = fixture.env().await?;
+        assert_eq!(env_value(&env, "AZURE_TENANT_ID"), Some(CONTOSO));
+        assert_eq!(env_value(&env, "AZURE_SUBSCRIPTION_ID"), None);
+        let default = fixture.az.world().default.clone();
+        assert_eq!(default.as_deref(), Some(PROD), "{chosen_again}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_tenant_without_an_account_is_refused_while_azs_default_cannot_be_put_back() -> TestResult
+{
+    let mut fixture = chose_a_tenant_without_an_account().await?;
+    fixture.az.world().after_move = Some(AfterMove::Fails(az_account_set_failed()));
+    let dev = json!({"targets": {"tenant": FABRIKAM, "subscription": DEV}});
+    let response = fixture.app.call("select", dev).await?;
+    assert_eq!(error_kind(&response), Some("internal"), "{response}");
+
+    fixture.az.world().set_error = Some(az_account_set_failed());
+    let contoso = json!({"targets": {"tenant": CONTOSO, "subscription": null}});
+    let refused = fixture.app.call("select", contoso).await?;
+    assert_eq!(error_kind(&refused), Some("internal"), "{refused}");
+
+    fixture.az.world().set_error = None;
+    fixture.env().await?;
+    assert_eq!(fixture.az.world().default.as_deref(), Some(PROD));
+    Ok(())
+}
+
+/// A signInTo to another tenant adds none for the choice, and az's default
+/// is again the one from when the choice was made.
+#[tokio::test]
+async fn a_choice_without_an_account_has_the_one_a_sign_in_to_adds() -> TestResult {
+    for (signed_in_to, default) in [(CONTOSO, CONTOSO), (FABRIKAM, PROD)] {
+        let mut fixture = chose_a_tenant_without_an_account().await?;
+        let params = json!({"level": "tenant", "id": signed_in_to});
+        fixture.app.request("signInTo", params).await?;
+        fixture.app.receive().await?;
+        let response = fixture.app.receive().await?;
+        assert_eq!(at(&response, "/result"), json!({}), "{response}");
+
+        let env = fixture.env().await?;
+        assert_eq!(env_value(&env, "AZURE_TENANT_ID"), Some(CONTOSO));
+        assert_eq!(env_value(&env, "AZURE_SUBSCRIPTION_ID"), None);
+        assert_eq!(fixture.az.world().default.as_deref(), Some(default));
+    }
+    Ok(())
+}
+
+fn az_account_list_failed() -> runbooks_plugin_transport::PluginError {
+    runbooks_plugin_transport::PluginError::new(ErrorKind::Internal, "az account list failed")
+}
+
+/// A signInTo Contoso that adds its account and then answers an error.
+async fn fail_a_sign_in_to_contoso(fixture: &mut Fixture) -> TestResult {
+    fixture.az.world().list_error = Some(az_account_list_failed());
+    let params = json!({"level": "tenant", "id": CONTOSO});
+    fixture.app.request("signInTo", params).await?;
+    fixture.app.receive().await?;
+    let response = fixture.app.receive().await?;
+    assert_eq!(error_kind(&response), Some("internal"), "{response}");
+
+    fixture.az.world().list_error = None;
+    Ok(())
+}
+
+async fn choose_contoso_after_a_failed_sign_in_to_it(fixture: &mut Fixture) -> TestResult {
+    fail_a_sign_in_to_contoso(fixture).await?;
+    let contoso = json!({"targets": {"tenant": CONTOSO, "subscription": null}});
+    fixture.app.result("select", contoso).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_tenant_chosen_after_a_failed_sign_in_to_it_has_the_account_it_added() -> TestResult {
+    let mut fixture = chose_a_tenant_without_an_account().await?;
+    choose_contoso_after_a_failed_sign_in_to_it(&mut fixture).await?;
+    let env = fixture.env().await?;
+    assert_eq!(env_value(&env, "AZURE_TENANT_ID"), Some(CONTOSO));
+    assert_eq!(fixture.az.world().default.as_deref(), Some(CONTOSO));
+    Ok(())
+}
+
+/// Given no account, az asks for the roles at `/` in its default's tenant,
+/// here Fabrikam.
+#[tokio::test]
+async fn a_tenant_chosen_after_a_failed_sign_in_to_it_has_its_roles_checked_there() -> TestResult {
+    let mut world = home_without_an_account()?;
+    world.grant("/", "Reader");
+    let mut fixture = Fixture::new(world).await?;
+    let params = json!({"method": "device_code", "fields": {}, "pins": {},
+                        "requirements": roles("Reader", "/")});
+    fixture.app.request("signIn", params).await?;
+    fixture.app.receive().await?;
+    fixture.app.receive().await?;
+    let dev = json!({"targets": {"tenant": FABRIKAM, "subscription": DEV}});
+    fixture.app.result("select", dev).await?;
+
+    choose_contoso_after_a_failed_sign_in_to_it(&mut fixture).await
+}
+
+#[tokio::test]
+async fn after_a_failed_select_of_an_account_a_sign_in_to_added_env_answers_the_held_choice()
+-> TestResult {
+    let mut fixture = chose_a_tenant_without_an_account().await?;
+    let dev = json!({"targets": {"tenant": FABRIKAM, "subscription": DEV}});
+    fixture.app.result("select", dev).await?;
+    fail_a_sign_in_to_contoso(&mut fixture).await?;
+
+    fixture.az.world().after_move = Some(AfterMove::Fails(az_account_set_failed()));
+    let contoso = json!({"targets": {"tenant": CONTOSO, "subscription": null}});
+    let response = fixture.app.call("select", contoso).await?;
+    assert_eq!(error_kind(&response), Some("internal"), "{response}");
+    assert_eq!(fixture.az.world().default.as_deref(), Some(CONTOSO));
+
+    let env = fixture.env().await?;
+    assert_eq!(env_value(&env, "AZURE_SUBSCRIPTION_ID"), Some(DEV));
+    assert_eq!(fixture.az.world().default.as_deref(), Some(DEV));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_select_that_cannot_list_azs_accounts_answers_an_error_and_keeps_the_choice() -> TestResult
+{
+    let mut fixture = chose_a_tenant_without_an_account().await?;
+    let dev = json!({"targets": {"tenant": FABRIKAM, "subscription": DEV}});
+    fixture.app.result("select", dev).await?;
+    let before = fixture.env().await?;
+
+    fixture.az.world().list_error = Some(az_account_list_failed());
+    let contoso = json!({"targets": {"tenant": CONTOSO, "subscription": null}});
+    let response = fixture.app.call("select", contoso).await?;
+    assert_eq!(error_kind(&response), Some("internal"), "{response}");
+
+    assert_eq!(fixture.env().await?, before);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_null_subscription_is_a_tenant_level_choice_that_can_be_changed() -> TestResult {
     let mut fixture = Fixture::new(World::two_tenants()?).await?;
@@ -1584,10 +1867,10 @@ async fn sign_in_to_keeps_the_choice_with_no_default_or_a_failed_put_back() -> T
     Ok(())
 }
 
-/// A choice sets az's default once. env sets it again only after a
-/// signInTo whose login may have moved it and that could not put it back.
+/// A choice sets az's default, and a signInTo that moves it puts it back.
+/// env sets it only when it may have moved since.
 #[tokio::test]
-async fn env_sets_azs_default_only_when_a_sign_in_to_left_it_moved() -> TestResult {
+async fn env_sets_azs_default_only_when_it_may_have_moved() -> TestResult {
     let mut fixture = Fixture::new(World::two_tenants()?).await?;
     sign_in(&mut fixture, &json!({})).await?;
     let sets = |fixture: &Fixture| {
@@ -2027,6 +2310,134 @@ async fn a_new_sign_in_replaces_the_last_and_sign_out_clears_everything() -> Tes
     let env = fixture.app.call("env", json!({})).await?;
     assert_eq!(error_kind(&env), Some("notSignedIn"));
     Ok(())
+}
+
+/// A call that signs in: its method and params.
+type SignInCall = (&'static str, Value);
+
+/// A login with Dev chosen, then one with Prod: by signIn then detect, and
+/// by detect then signIn.
+fn dev_then_prod_logins() -> [[SignInCall; 2]; 2] {
+    let detect = |subscription| {
+        let cli = json!([{"kind": "named", "name": "cli"}]);
+        let pins = json!({"subscription": subscription});
+        ("detect", detect_params(&cli, &pins, &json!([])))
+    };
+    let sign_in = |subscription| {
+        let fields = json!({"clientId": CLIENT, "tenantId": CONTOSO, "clientSecret": "fake"});
+        let pins = json!({"subscription": subscription});
+        (
+            "signIn",
+            sign_in_params("service_principal", &fields, &pins),
+        )
+    };
+    [[sign_in(DEV), detect(PROD)], [detect(DEV), sign_in(PROD)]]
+}
+
+#[tokio::test]
+async fn a_new_login_replaces_one_whose_folder_cannot_be_deleted() -> TestResult {
+    let [_, [held, _]] = dev_then_prod_logins();
+    let pins = json!({"subscription": PROD});
+    let device_code = ("signIn", sign_in_params("device_code", &json!({}), &pins));
+    for [(held, held_params), (method, params)] in dev_then_prod_logins()
+        .into_iter()
+        .chain([[held, device_code]])
+    {
+        let mut fixture = Fixture::new(World::service_principal()?).await?;
+        fixture.log_in_locally()?;
+        fixture.app.result(held, held_params).await?;
+        let before = fixture.env().await?;
+        let folder = env_value(&before, "AZURE_CONFIG_DIR").ok_or("no AZURE_CONFIG_DIR")?;
+        // On every system, and for root too, deleting a folder fails on a file.
+        fs::remove_dir_all(folder)?;
+        fs::write(folder, "")?;
+
+        let id = fixture.app.request(method, params).await?;
+        let mut response = fixture.app.receive().await?;
+        if at(&response, "/id").is_null() {
+            response = fixture.app.receive().await?;
+        }
+        assert_eq!(at(&response, "/id"), id, "{response}");
+        assert_eq!(error_kind(&response), None, "{response}");
+        let after = fixture.env().await?;
+        assert_eq!(
+            env_value(&after, "AZURE_SUBSCRIPTION_ID"),
+            Some(PROD),
+            "{method}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn env_answers_the_held_login_while_a_detect_in_a_new_folder_runs_az() -> TestResult {
+    let vars = [
+        ("ARM_CLIENT_ID", CLIENT),
+        ("ARM_TENANT_ID", CONTOSO),
+        ("ARM_CLIENT_SECRET", "fake"),
+    ];
+    let [[(held, held_params), copied_login], _] = dev_then_prod_logins();
+    let (env, pins) = (json!([{"kind": "env"}]), json!({"subscription": PROD}));
+    let service_principal = ("detect", detect_params(&env, &pins, &json!([])));
+    for (method, params) in [copied_login, service_principal] {
+        let world = World::service_principal()?;
+        let mut fixture = Fixture::with_env(world, &vars, REACH_WITHIN).await?;
+        fixture.log_in_locally()?;
+        fixture.app.result(held, held_params.clone()).await?;
+
+        let (go_on, sent) = oneshot::channel();
+        fixture.az.world().after_move = Some(AfterMove::Waits(sent));
+        let detect = fixture.app.request(method, params).await?;
+        fixture.az.wait_for_default(PROD).await?;
+        let env = fixture.env().await?;
+        assert_eq!(env_value(&env, "AZURE_SUBSCRIPTION_ID"), Some(DEV));
+
+        go_on.send(()).map_err(|()| "the detect was not waiting")?;
+        let found = fixture.app.receive().await?;
+        assert_eq!(at(&found, "/id"), detect, "{found}");
+        let env = fixture.env().await?;
+        assert_eq!(env_value(&env, "AZURE_SUBSCRIPTION_ID"), Some(PROD));
+    }
+    Ok(())
+}
+
+/// The runtime has one thread for file operations, so the delete waits for
+/// as long as the test keeps that thread.
+#[test]
+fn a_call_cut_off_while_it_deletes_the_old_folder_leaves_no_login() -> TestResult {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?;
+    runtime.block_on(async {
+        for [(held, held_params), (method, params)] in dev_then_prod_logins() {
+            let (state, home) = (tempfile::tempdir()?, tempfile::tempdir()?);
+            fs::write(home.path().join("azureProfile.json"), "{}")?;
+            let az = FakeAz::new(World::service_principal()?);
+            let host = host([("AZURE_CONFIG_DIR".into(), home.path().into())]);
+            let mut app = App::start(AzurePlugin::new(host, az.clone(), now))?;
+            app.configure_with_limit(state.path(), method, 3_000)
+                .await?;
+            app.result(held, held_params).await?;
+
+            let (finish, finished) = oneshot::channel();
+            az.world().after_move = Some(AfterMove::Waits(finished));
+            app.request(method, params).await?;
+            az.wait_for_default(PROD).await?;
+            // The thread is free again once `_keep` drops.
+            let (_keep, kept) = mpsc::channel::<()>();
+            let _thread = spawn_blocking(move || kept.recv());
+            finish
+                .send(())
+                .map_err(|()| format!("{method} was cut off before the delete"))?;
+
+            let response = app.receive().await?;
+            assert_eq!(error_kind(&response), Some("timedOut"), "{response}");
+            let env = app.call("env", json!({})).await?;
+            assert_eq!(error_kind(&env), Some("notSignedIn"), "{method}: {env}");
+        }
+        Ok(())
+    })
 }
 
 #[tokio::test]

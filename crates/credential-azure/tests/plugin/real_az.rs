@@ -7,8 +7,11 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::fs;
 use std::iter;
+use std::net::TcpListener;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::mpsc;
+use std::thread;
 
 use runbooks_credential_azure::process_tree::Killer;
 use runbooks_credential_azure::{AzurePlugin, InstalledAz};
@@ -993,5 +996,50 @@ async fn of_two_configures_at_once_with_different_networks_one_is_refused() -> T
     let answers = [app.receive().await?, app.receive().await?];
     let refused: Vec<&str> = answers.iter().filter_map(error_kind).collect();
     assert_eq!(refused, ["invalidParams"], "{answers:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn with_detection_off_configure_sends_nothing_and_starts_no_az() -> TestResult {
+    let (scripted, state, local) = (
+        signs_in_to("AzureCloud\n")?,
+        tempfile::tempdir()?,
+        tempfile::tempdir()?,
+    );
+    fs::write(local.path().join("azureProfile.json"), "{}")?;
+    let proxy = TcpListener::bind("127.0.0.1:0")?;
+    let proxy_url = format!("http://{}", proxy.local_addr()?);
+    let (seen, connections) = mpsc::channel();
+    // Each connection closes unanswered, once it is counted.
+    let _proxy = thread::spawn(move || proxy.incoming().try_for_each(|_open| seen.send(())));
+
+    let host = host([
+        ("AZURE_CONFIG_DIR".into(), local.path().into()),
+        ("ARM_USE_OIDC".into(), "true".into()),
+        ("ARM_CLIENT_ID".into(), CLIENT.into()),
+        ("ARM_TENANT_ID".into(), CONTOSO.into()),
+        (
+            "ARM_OIDC_REQUEST_URL".into(),
+            "https://ids.example/token".into(),
+        ),
+        ("ARM_OIDC_REQUEST_TOKEN".into(), "fake".into()),
+    ]);
+    let mut app = App::start(AzurePlugin::new(host, installed(&scripted), now))?;
+    let mut params = configure_params(state.path(), &json!({}))?;
+    params.as_object_mut().ok_or("not an object")?.extend([
+        ("proxy".to_owned(), json!(proxy_url)),
+        ("detectionOff".to_owned(), json!(true)),
+    ]);
+    app.result("configure", params).await?;
+    assert_eq!(connections.try_iter().count(), 0);
+    let calls = scripted.calls()?;
+    assert!(calls.is_empty(), "{calls:?}");
+
+    let sources = json!([{"kind": "env"}, {"kind": "named", "name": "cli"}]);
+    let detect = detect_params(&sources, &json!({}), &json!([]));
+    let detected = app.result("detect", detect).await?;
+    assert_eq!(at(&detected, "/source"), "cli", "{detected}");
+    assert_ne!(connections.try_iter().count(), 0);
+    assert_ne!(scripted.calls()?.len(), 0);
     Ok(())
 }

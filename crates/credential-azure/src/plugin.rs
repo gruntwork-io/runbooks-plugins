@@ -5,12 +5,14 @@
 //!   the block nor a script it runs changes `~/.azure`.
 //! - `detect` and `signIn` both leave the plugin signed in: the credential
 //!   they return is the one `targets`, `select` and `env` then use. One that
-//!   replaces another deletes the other's directory.
-//! - `env` calls `az` only to make the chosen account its default again
-//!   after a `signInTo`, and to renew a federated token read from a file or
-//!   requested. `az` refreshes its other tokens during the run. A federated
-//!   token given as is leaves the plugin nothing to renew it from: once its
-//!   sign-in expires, `env` answers `expired`.
+//!   replaces another deletes the other's directory unless it uses the same
+//!   one. If it can't, it logs why.
+//! - `env` calls `az` only to set its default where a `signInTo`, or a
+//!   `select` or `detect` that didn't replace the choice, may have moved it,
+//!   and to renew a federated token read from a file or requested. `az`
+//!   refreshes its other tokens during the run. A federated token given as is
+//!   leaves the plugin nothing to renew it from: once its sign-in expires,
+//!   `env` answers `expired`.
 //! - A federated sign-in's `expiresAt` is when `az` stops serving its
 //!   current token, 5 minutes before that token's own expiry. An `expired`
 //!   answer shows it.
@@ -34,7 +36,7 @@ use runbooks_plugin_transport::{CredentialPlugin, PluginError, Prompts, quoted};
 use serde_json::Map;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, MutexGuard, oneshot};
 use tokio::task::JoinSet;
 
 use crate::az::{
@@ -50,7 +52,7 @@ use crate::log;
 use crate::params::{self, Constraints};
 use crate::roles::{self, MissingRole, RoleRequirement};
 use crate::service_principal::{self, Credential, Found, ServicePrincipal};
-use crate::session::{AzDefault, Chosen, Session, SignInMethod, Stage, Tenants};
+use crate::session::{AzDefault, Chosen, ChosenAccount, Session, SignInMethod, Stage, Tenants};
 use crate::shown::QUOTED_CHARS;
 use crate::state_dir::StateDir;
 
@@ -101,8 +103,8 @@ pub struct AzurePlugin<C: Connect> {
     /// How long `reach` waits for its answers.
     reach_within: Duration,
     configured: OnceLock<Configured<C::Az>>,
-    /// The block's sign-in. Every call but the interactive part of `signIn`
-    /// holds it, so calls change it one at a time.
+    /// The block's sign-in. A call holds the lock while it uses or changes
+    /// it, or runs `az` in a sign-in directory it didn't make itself.
     session: Mutex<Option<Session>>,
 }
 
@@ -172,20 +174,30 @@ impl<C: Connect> AzurePlugin<C> {
         })
     }
 
-    /// Makes `session` the block's sign-in, deleting the directory of the
-    /// one it replaces unless `session` uses it too.
-    async fn install(&self, state: &StateDir, session: Session) -> Result<(), PluginError> {
-        let config = session.dir.config.clone();
-        let old = self.session.lock().await.replace(session);
-        match old {
-            Some(old) if old.dir.config != config => state.remove(&old.dir.config).await,
-            Some(_) | None => Ok(()),
+    /// The session lock, for `az` to work in `dir`, one of the block's own
+    /// sign-in directories, or `None` if its login is gone. A choice held
+    /// there is marked [`AzDefault::Moved`].
+    async fn lock_login(
+        &self,
+        state: &StateDir,
+        dir: &Path,
+    ) -> Result<Option<MutexGuard<'_, Option<Session>>>, PluginError> {
+        let mut held = self.session.lock().await;
+        // Another call may have deleted it while this one waited, and az
+        // would make it anew.
+        if !state.holds_login(dir).await? {
+            return Ok(None);
         }
+        if let Some(session) = held.as_mut().filter(|held| held.dir.config == dir) {
+            session.mark_default_moved();
+        }
+        Ok(Some(held))
     }
 
     /// The `az` login in `from`, with its subscriptions read by `listing`,
     /// if it is one the block can use. A login in the block's own sign-in
-    /// directory is used where it is, and any other is copied.
+    /// directory is used where it is, under the session lock, and any other
+    /// is copied.
     async fn detect_login(
         &self,
         configured: &Configured<C::Az>,
@@ -194,15 +206,17 @@ impl<C: Connect> AzurePlugin<C> {
         extensions: Option<&Path>,
         listing: Listing,
         constraints: &Constraints,
-    ) -> Result<Option<Session>, PluginError> {
-        let own = configured.state.holds_login(from).await?;
-        let config = if own {
-            from.to_owned()
+    ) -> Result<Option<Detected<'_>>, PluginError> {
+        let (config, held) = if configured.state.holds_login(from).await? {
+            let Some(held) = self.lock_login(&configured.state, from).await? else {
+                return Ok(None);
+            };
+            (from.to_owned(), Some(held))
         } else {
             let Some(copy) = configured.state.copy_login(from).await? else {
                 return Ok(None);
             };
-            copy
+            (copy, None)
         };
         let extensions = match extensions {
             Some(dir) if tokio::fs::try_exists(dir).await.unwrap_or(false) => Some(dir.to_owned()),
@@ -222,12 +236,12 @@ impl<C: Connect> AzurePlugin<C> {
             .await
         }
         .await;
-        let session = if own {
+        let session = if held.is_some() {
             session
         } else {
             keep_or_remove(&configured.state, &dir, session).await
         };
-        signed_out_is_none(session)
+        Ok(signed_out_is_none(session)?.map(|session| Detected { session, held }))
     }
 
     /// The `cli` source: a copy of the person's own `az` login, if they have
@@ -236,7 +250,7 @@ impl<C: Connect> AzurePlugin<C> {
         &self,
         configured: &Configured<C::Az>,
         constraints: &Constraints,
-    ) -> Result<Option<Session>, PluginError> {
+    ) -> Result<Option<Detected<'_>>, PluginError> {
         let local = self.host.local_login();
         let Some(from) = &local.config_dir else {
             return Ok(None);
@@ -263,7 +277,7 @@ impl<C: Connect> AzurePlugin<C> {
         prefix: Option<&str>,
         constraints: &Constraints,
         refusals: &mut Refusals,
-    ) -> Option<Session> {
+    ) -> Option<Detected<'_>> {
         let get = |name: &str| {
             self.host
                 .var(name)
@@ -287,7 +301,7 @@ impl<C: Connect> AzurePlugin<C> {
         configured: &Configured<C::Az>,
         found: Found,
         constraints: &Constraints,
-    ) -> Result<Session, PluginError> {
+    ) -> Result<Detected<'_>, PluginError> {
         let session = async {
             if let (Some(TenantRef::Id(pin)), TenantRef::Id(tenant)) =
                 (&constraints.tenant, &found.principal.tenant)
@@ -307,6 +321,10 @@ impl<C: Connect> AzurePlugin<C> {
         };
         session
             .await
+            .map(|session| Detected {
+                session,
+                held: None,
+            })
             .map_err(|error| error.context(&found.variables))
     }
 
@@ -319,7 +337,7 @@ impl<C: Connect> AzurePlugin<C> {
         values: &HashMap<String, String>,
         constraints: &Constraints,
         refusals: &mut Refusals,
-    ) -> Option<Session> {
+    ) -> Option<Detected<'_>> {
         let get = |name: &str| values.get(name).cloned();
         let principals = service_principal::from_vars("", get);
         // A service principal's outputs carry its own directory too: the
@@ -408,6 +426,21 @@ fn resumed_choice(values: &HashMap<String, String>) -> Option<Choice> {
     })
 }
 
+/// Makes `session` the block's sign-in, deleting the directory of the one it
+/// replaces unless `session` uses it too. A call cut off before the end
+/// leaves no sign-in, and `session`'s directory until a `signOut`.
+async fn install(held: &mut Option<Session>, state: &StateDir, session: Session) {
+    if let Some(old) = held.take()
+        && old.dir.config != session.dir.config
+        && let Err(error) = state.remove(&old.dir.config).await
+    {
+        log(format_args!(
+            "leaving the directory of the sign-in this one replaces: {error}"
+        ));
+    }
+    *held = Some(session);
+}
+
 /// `session`, or its directory removed if it failed.
 async fn keep_or_remove(
     state: &StateDir,
@@ -420,6 +453,13 @@ async fn keep_or_remove(
     session
 }
 
+/// A login `detect` found.
+struct Detected<'a> {
+    session: Session,
+    /// The session lock, if `session` is in a directory the block had before.
+    held: Option<MutexGuard<'a, Option<Session>>>,
+}
+
 /// Why detection found nothing: the first login that lacked a requirement,
 /// since it names what's missing, else the first other failure, such as a
 /// login the pins rule out.
@@ -430,10 +470,13 @@ struct Refusals {
 }
 
 impl Refusals {
-    /// The session `attempt` found, or `None` with its error kept.
-    fn keep(&mut self, attempt: Result<Option<Session>, PluginError>) -> Option<Session> {
+    /// The login `attempt` found, or `None` with its error kept.
+    fn keep<'a>(
+        &mut self,
+        attempt: Result<Option<Detected<'a>>, PluginError>,
+    ) -> Option<Detected<'a>> {
         let error = match attempt {
-            Ok(session) => return session,
+            Ok(found) => return found,
             Err(error) => error,
         };
         let first = if error.kind() == ErrorKind::RequirementNotMet {
@@ -579,7 +622,7 @@ async fn establish<A: Az>(
             tenant,
             subscription,
         } => Stage::Ready(Box::new(
-            commit(az, &session, &tenant, subscription.as_ref()).await?,
+            commit(az, &mut session, &tenant, subscription.as_ref()).await?,
         )),
         Resolution::Open { tenant } => Stage::Choosing { tenant },
     };
@@ -877,35 +920,52 @@ fn sign_in_fixes(failed: TokenError, id: &str, name: Option<String>) -> PluginEr
 
 /// Signs `session` in to `tenant`, checks the required roles there, and only
 /// then makes `subscription`, or with none the tenant, the default for a bare
-/// `az`.
+/// `az`. With no account for either, `az` keeps the default it has once
+/// [`put_back_default`] has run.
 ///
 /// # Errors
 ///
 /// `interactionRequired` in a tenant that wants MFA or a new sign-in, and
-/// with no subscription in a tenant other than the signed-in one that the
-/// login holds no account in.
+/// with no subscription in a tenant other than the signed-in one that
+/// `session` knows no account in.
 async fn commit<A: Az>(
     az: &A,
-    session: &Session,
+    session: &mut Session,
     tenant: &TenantId,
     subscription: Option<&SubscriptionId>,
 ) -> Result<Chosen, PluginError> {
-    let account = session.default_account(tenant, subscription)?;
+    let account = session.default_account(tenant, subscription)?.cloned();
     let principal = az
         .token(&session.dir, Some(&TenantRef::Id(tenant.clone())))
         .await
         .map_err(|failed| sign_in_fixes(failed, tenant.as_str(), session.tenant_name(tenant)))?
         .principal;
+    let account = if let Some(account) = account {
+        ChosenAccount::Own(account)
+    } else {
+        put_back_default(az, session).await?;
+        // A failed signInTo can add an account that `session` doesn't know.
+        let mut accounts = az.accounts(&session.dir, Listing::Saved).await?;
+        accounts.defaults.remove(tenant).map_or_else(
+            || ChosenAccount::Kept(accounts.in_use.map(|in_use| in_use.id)),
+            ChosenAccount::Own,
+        )
+    };
+    let own = match &account {
+        ChosenAccount::Own(account) => Some(account),
+        ChosenAccount::Kept(_) => None,
+    };
     check_roles(
         az,
         &session.dir,
         &principal,
         &session.roles,
         subscription,
-        account,
+        own,
     )
     .await?;
-    if let Some(account) = account {
+    if let Some(account) = own {
+        session.mark_default_moved();
         az.set_subscription(&session.dir, account).await?;
     }
     let tenant = session.tenant(tenant).cloned().unwrap_or_else(|| Tenant {
@@ -924,12 +984,12 @@ async fn commit<A: Az>(
         tenant,
         subscription,
         principal,
-        account: account.cloned(),
+        account,
         az_default: AzDefault::Chosen,
     })
 }
 
-/// Makes the chosen account az's default again if a signInTo moved it.
+/// Makes [`Chosen::account`] az's default if another account may be.
 ///
 /// # Errors
 ///
@@ -938,7 +998,9 @@ async fn put_back_default<A: Az>(az: &A, session: &mut Session) -> Result<(), Pl
     let Stage::Ready(chosen) = &mut session.stage else {
         return Ok(());
     };
-    if let (AzDefault::Moved, Some(account)) = (chosen.az_default, &chosen.account) {
+    if let (AzDefault::Moved, ChosenAccount::Own(account) | ChosenAccount::Kept(Some(account))) =
+        (chosen.az_default, &chosen.account)
+    {
         az.set_subscription(&session.dir, account).await?;
     }
     chosen.az_default = AzDefault::Chosen;
@@ -1092,9 +1154,14 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
                     from.as_str(),
                 ),
             };
-            if let Some(session) = found {
+            if let Some(Detected { session, held }) = found {
                 let identity = session.identity();
-                self.install(&configured.state, session).await?;
+                let mut held = match held {
+                    Some(held) => held,
+                    None => self.session.lock().await,
+                };
+                install(&mut held, &configured.state, session).await;
+                drop(held);
                 return Ok(DetectResult::found(identity, name));
             }
         }
@@ -1128,7 +1195,7 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
                     .sign_in_service_principal(configured, principal, &constraints)
                     .await?;
                 let identity = session.identity();
-                self.install(&configured.state, session).await?;
+                install(&mut *self.session.lock().await, &configured.state, session).await;
                 return Ok(SignInResult(identity));
             }
         };
@@ -1154,7 +1221,7 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
         .await;
         let session = keep_or_remove(&configured.state, &dir, session).await?;
         let identity = session.identity();
-        self.install(&configured.state, session).await?;
+        install(&mut *self.session.lock().await, &configured.state, session).await;
         Ok(SignInResult(identity))
     }
 
@@ -1334,10 +1401,7 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
             }
         };
         let az = &configured.az;
-        // Set before the login, so a call dropped during it leaves env to put it back.
-        if let Stage::Ready(chosen) = &mut session.stage {
-            chosen.az_default = AzDefault::Moved;
-        }
+        session.mark_default_moved();
         let signed_in = login(az, how, &session.dir, Some(&tenant), &prompts).await;
         if let Err(error) = put_back_default(az, session).await {
             log(format_args!(
@@ -1367,6 +1431,7 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
         };
         session.subscriptions = accounts.subscriptions;
         session.defaults = accounts.defaults;
+        session.adopt_account();
         drop(held);
         Ok(SignInToResult(Map::new()))
     }
