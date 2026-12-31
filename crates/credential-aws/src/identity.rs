@@ -145,28 +145,46 @@ pub(crate) struct Principal {
 /// `AWSReservedSSO_<permission set>_<suffix>`.
 const SSO_ROLE_PREFIX: &str = "AWSReservedSSO_";
 
+/// The IAM name of the role whose session `arn` is, if it is one.
+fn iam_role(arn: &str) -> Option<&str> {
+    // arn:partition:service:region:account:resource. An assumed role's
+    // resource is assumed-role/<role>/<session>.
+    arn.splitn(6, ':')
+        .nth(5)?
+        .strip_prefix("assumed-role/")?
+        .split('/')
+        .next()
+}
+
 impl Principal {
     pub(crate) fn from_caller(caller: CallerIdentity) -> Self {
-        // arn:partition:service:region:account:resource. An assumed role's
-        // resource is assumed-role/<role>/<session>.
-        let role = caller
-            .arn
-            .splitn(6, ':')
-            .nth(5)
-            .and_then(|resource| resource.strip_prefix("assumed-role/"))
-            .and_then(|rest| rest.split('/').next())
-            .map(|role| {
-                role.strip_prefix(SSO_ROLE_PREFIX)
-                    .and_then(|named| named.rsplit_once('_'))
-                    .map_or(role, |(permission_set, _suffix)| permission_set)
-                    .to_owned()
-            });
+        let role = iam_role(&caller.arn).map(|role| {
+            role.strip_prefix(SSO_ROLE_PREFIX)
+                .and_then(|named| named.rsplit_once('_'))
+                .map_or(role, |(permission_set, _suffix)| permission_set)
+                .to_owned()
+        });
         Self {
             arn: caller.arn,
             account: caller.account,
             account_name: caller.alias,
             role,
         }
+    }
+
+    /// The role's name in IAM. Two roles of one account can share `role`, but
+    /// not this.
+    pub(crate) fn iam_role(&self) -> Option<&str> {
+        iam_role(&self.arn)
+    }
+
+    /// For a message: the role by its IAM name, else the ARN, and the account.
+    pub(crate) fn description(&self) -> String {
+        let named = self.iam_role().map_or_else(
+            || quoted(&self.arn, MAX_QUOTED_CHARS),
+            |role| format!("role {}", quoted(role, MAX_QUOTED_CHARS)),
+        );
+        format!("{named} in account {}", self.account)
     }
 
     /// The identity card: the ARN, the account, and the role of a role
