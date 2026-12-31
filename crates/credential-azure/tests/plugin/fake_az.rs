@@ -132,6 +132,9 @@ pub(crate) struct World {
     pub login_hangs: bool,
     /// What a failed login leaves, as an `az` killed mid-write might.
     pub failed_login_leaves: Option<Left>,
+    /// The one account a service principal's login finds, which makes it az's
+    /// default. With `None`, the default stays.
+    pub login_finds: Option<String>,
     /// Why `az account set` fails before the default moves, if it does.
     pub set_error: Option<PluginError>,
     /// Taken by the first `az account set` that moves the default.
@@ -148,7 +151,7 @@ pub(crate) struct World {
     /// Why `az account list --refresh` fails, if it does.
     pub refresh_error: Option<PluginError>,
     pub calls: Vec<Call>,
-    /// The account a bare `az` uses, as `az account set` leaves it.
+    /// The account a bare `az` uses, as a login or `az account set` leaves it.
     pub default: Option<String>,
     /// When each token the login gives expires.
     pub expires_at: Option<OffsetDateTime>,
@@ -190,6 +193,7 @@ impl World {
             login_error: None,
             login_hangs: false,
             failed_login_leaves: None,
+            login_finds: None,
             set_error: None,
             after_move: None,
             listing_error: None,
@@ -365,8 +369,8 @@ impl FakeAz {
             .map_err(|e| PluginError::new(ErrorKind::Internal, e.to_string()))
     }
 
-    /// Records the login and signs `dir` in unless the world says the login
-    /// fails.
+    /// Records the login. Unless the world says it fails, signs `dir` in and
+    /// makes the account the login finds az's default.
     fn log_in_service_principal(
         &self,
         dir: &AzDir,
@@ -380,7 +384,13 @@ impl FakeAz {
                 tenant: principal.tenant.as_str().to_owned(),
                 credential: principal.credential.clone(),
             });
-            world.login_error.clone()
+            let error = world.login_error.clone();
+            if error.is_none()
+                && let Some(found) = world.login_finds.clone()
+            {
+                world.default = Some(found);
+            }
+            error
         };
         if let Some(error) = error {
             return Err(error);

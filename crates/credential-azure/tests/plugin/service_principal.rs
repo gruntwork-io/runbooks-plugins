@@ -14,8 +14,13 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
+use tokio::sync::oneshot;
+use tokio::time::sleep;
 
-use crate::fake_az::{CLIENT, CONTOSO, Call, DEV, FABRIKAM, FakeAz, PROD, World, tenant_id};
+use crate::fake_az::{
+    AfterMove, CLIENT, CONTOSO, Call, DEV, FABRIKAM, FakeAz, PROD, World, subscription_id,
+    tenant_id,
+};
 use crate::support::{
     App, TestResult, assert_valid, at, detect_params, env_value, error_kind, error_message, host,
     now, refresh_window, sign_in_dirs, sign_in_params,
@@ -708,17 +713,116 @@ async fn choices_renews_a_federated_sign_in_or_answers_expired() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_call_that_renews_leaves_azs_default_on_the_chosen_subscription() -> TestResult {
+    for (method, params) in [("env", json!({})), ("choices", json!({"list": "location"}))] {
+        let mut fixture = renewal_due(World::service_principal()?).await?;
+        fixture.app.result(method, params).await?;
+        assert_eq!(fixture.logins().len(), 2, "{method}");
+        assert_eq!(
+            fixture.az.world().default.as_deref(),
+            Some(PROD),
+            "{method}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_env_that_renews_a_tenant_level_choice_leaves_azs_default_on_its_tenant() -> TestResult {
+    let mut world = World::service_principal()?;
+    world.accounts.subscriptions.clear();
+    world
+        .accounts
+        .defaults
+        .insert(tenant_id(CONTOSO)?, subscription_id(CONTOSO)?);
+    let mut fixture = renewal_due(world).await?;
+    let env = fixture.env().await?;
+    assert_eq!(fixture.logins().len(), 2);
+    assert_eq!(env_value(&env, "AZURE_TENANT_ID"), Some(CONTOSO));
+    assert_eq!(env_value(&env, "AZURE_SUBSCRIPTION_ID"), None);
+    assert_eq!(fixture.az.world().default.as_deref(), Some(CONTOSO));
+    Ok(())
+}
+
+enum EarlyEnd {
+    DefaultNotSet,
+    NoToken,
+    CutOff,
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_a_renewal_that_ends_early_the_next_env_renews_and_sets_azs_default() -> TestResult {
+    let locations = json!({"list": "location"});
+    for (method, params, end, kind) in [
+        ("env", json!({}), EarlyEnd::DefaultNotSet, "internal"),
+        ("choices", locations, EarlyEnd::DefaultNotSet, "internal"),
+        ("env", json!({}), EarlyEnd::NoToken, "accessDenied"),
+        ("env", json!({}), EarlyEnd::CutOff, "timedOut"),
+    ] {
+        let mut fixture = renewal_due(World::service_principal()?).await?;
+        let (_unsent, sent) = oneshot::channel();
+        match end {
+            EarlyEnd::DefaultNotSet => {
+                let failed = PluginError::new(ErrorKind::Internal, "az account set failed");
+                fixture.az.world().set_error = Some(failed);
+            }
+            EarlyEnd::NoToken => {
+                let home = tenant_id(CONTOSO)?;
+                fixture.az.world().refusals.insert(home, Refusal::NoAccess);
+            }
+            EarlyEnd::CutOff => {
+                fixture.az.world().after_move = Some(AfterMove::Waits(sent));
+            }
+        }
+        fixture.app.request(method, params).await?;
+        // The app's limit on env, so one that hangs has been cut off.
+        sleep(std::time::Duration::from_secs(120)).await;
+        let ended = fixture.app.receive().await?;
+        assert_eq!(error_kind(&ended), Some(kind), "{ended}");
+
+        // As if az was cut off before it moved the default.
+        fixture.az.world().default = Some(DEV.to_owned());
+
+        fixture.az.world().set_error = None;
+        fixture.az.world().refusals.clear();
+        let env = fixture.env().await?;
+        assert_eq!(fixture.logins().len(), 3, "{method}: {ended}");
+        assert_eq!(env_value(&env, "AZURE_SUBSCRIPTION_ID"), Some(PROD));
+        assert_eq!(
+            fixture.az.world().default.as_deref(),
+            Some(PROD),
+            "{method}: {ended}"
+        );
+    }
+    Ok(())
+}
+
+/// A sign-in whose renewal is due, and finds Dev alone.
+async fn renewal_due(mut world: World) -> Result<Fixture, Box<dyn Error>> {
+    world.expires_at = Some(now());
+    let file = [
+        ("ARM_USE_OIDC", "true"),
+        ("ARM_OIDC_TOKEN_FILE_PATH", OIDC_FILE),
+    ];
+    let (fixture, _) = detected_from_env(world, &file).await?;
+    let mut world = fixture.az.world();
+    world.login_finds = Some(DEV.to_owned());
+    world.expires_at = Some(now().saturating_add(Duration::HOUR));
+    drop(world);
+    Ok(fixture)
+}
+
 /// A service principal in Contoso with `credential`, detected from the
-/// environment and pinned to Prod.
+/// environment and pinned to Prod if `world` has a subscription.
 async fn detected_from_env(
     world: World,
     credential: &[(&str, &str)],
 ) -> Result<(Fixture, Value), Box<dyn Error>> {
-    let mut vars = vec![
-        ("ARM_CLIENT_ID", CLIENT),
-        ("ARM_TENANT_ID", CONTOSO),
-        ("ARM_SUBSCRIPTION_ID", PROD),
-    ];
+    let mut vars = vec![("ARM_CLIENT_ID", CLIENT), ("ARM_TENANT_ID", CONTOSO)];
+    if !world.accounts.subscriptions.is_empty() {
+        vars.push(("ARM_SUBSCRIPTION_ID", PROD));
+    }
     vars.extend_from_slice(credential);
     let mut fixture = Fixture::new(world, &vars).await?;
     let detected = fixture

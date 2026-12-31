@@ -9,10 +9,10 @@
 //!   one. If it can't, it logs why.
 //! - `env` calls `az` only to set its default where a `signInTo`, or a
 //!   `select` or `detect` that didn't replace the choice, may have moved it,
-//!   and to renew a federated token read from a file or requested. `az`
-//!   refreshes its other tokens during the run. A federated token given as is
-//!   leaves the plugin nothing to renew it from: once its sign-in expires,
-//!   `env` answers `expired`.
+//!   and to renew a federated token read from a file or requested, which sets
+//!   the default too. `az` refreshes its other tokens during the run. A
+//!   federated token given as is leaves the plugin nothing to renew it from:
+//!   once its sign-in expires, `env` answers `expired`.
 //! - A federated sign-in's `expiresAt` is when `az` stops serving its
 //!   current token, 5 minutes before that token's own expiry. An `expired`
 //!   answer shows it.
@@ -717,30 +717,29 @@ fn read_elsewhere(home: &mut Principal, tenants: &[Tenant]) -> String {
     )
 }
 
-/// Signs `principal` in to `dir` again, so its token file is read, or its
-/// token requested, afresh, and answers the new access token's expiry.
-async fn renew<A: Az>(
-    az: &A,
-    dir: &AzDir,
-    principal: &ServicePrincipal,
-) -> Result<Option<OffsetDateTime>, PluginError> {
-    az.login_service_principal(dir, principal).await?;
-    Ok(az.token(dir, None).await?.expires_at)
-}
-
 /// `session`'s access token expiry, once its federated sign-in is renewed
-/// if [`Session::renewal`] says so at `now`.
+/// if [`Session::renewal`] says so at `now`. Renewing signs in again, so the
+/// token file is read, or the token requested, afresh. The login can move
+/// az's default, so this makes it [`Chosen::account`] again.
 async fn renewed<A: Az>(
     az: &A,
     session: &Session,
     now: OffsetDateTime,
 ) -> Result<Option<OffsetDateTime>, PluginError> {
-    match session.renewal(now) {
-        Some(principal) => renew(az, &session.dir, principal)
-            .await
-            .map_err(|error| error.context("renewing the federated sign-in")),
-        None => Ok(session.token_expires_at),
+    let Some(principal) = session.renewal(now) else {
+        return Ok(session.token_expires_at);
+    };
+    async {
+        az.login_service_principal(&session.dir, principal).await?;
+        if let Stage::Ready(chosen) = &session.stage
+            && let Some(account) = chosen.account.id()
+        {
+            az.set_subscription(&session.dir, account).await?;
+        }
+        Ok(az.token(&session.dir, None).await?.expires_at)
     }
+    .await
+    .map_err(|error: PluginError| error.context("renewing the federated sign-in"))
 }
 
 /// When `session`'s sign-in expires.
@@ -989,7 +988,8 @@ async fn commit<A: Az>(
     })
 }
 
-/// Makes [`Chosen::account`] az's default if another account may be.
+/// Makes [`Chosen::account`] az's default if the choice is marked
+/// [`AzDefault::Moved`].
 ///
 /// # Errors
 ///
@@ -998,8 +998,8 @@ async fn put_back_default<A: Az>(az: &A, session: &mut Session) -> Result<(), Pl
     let Stage::Ready(chosen) = &mut session.stage else {
         return Ok(());
     };
-    if let (AzDefault::Moved, ChosenAccount::Own(account) | ChosenAccount::Kept(Some(account))) =
-        (chosen.az_default, &chosen.account)
+    if chosen.az_default == AzDefault::Moved
+        && let Some(account) = chosen.account.id()
     {
         az.set_subscription(&session.dir, account).await?;
     }

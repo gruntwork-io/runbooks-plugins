@@ -107,7 +107,18 @@ pub(crate) enum ChosenAccount {
     Kept(Option<SubscriptionId>),
 }
 
-/// Whether a bare `az` uses [`Chosen::account`].
+impl ChosenAccount {
+    /// Its id, or `None` if az had no default to keep.
+    pub(crate) const fn id(&self) -> Option<&SubscriptionId> {
+        match self {
+            Self::Own(account) | Self::Kept(Some(account)) => Some(account),
+            Self::Kept(None) => None,
+        }
+    }
+}
+
+/// Whether the plugin may have moved az's default from [`Chosen::account`].
+/// An unfinished renewal doesn't count, since the next one sets it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AzDefault {
     Chosen,
@@ -119,7 +130,8 @@ pub(crate) enum AzDefault {
 impl Session {
     /// Marks a choice held as [`AzDefault::Moved`], so `env` puts az's
     /// default back. Called before an `az` that can move the default, since
-    /// that `az` can still fail or be cut off once it has.
+    /// that `az` can still fail or be cut off once it has. A renewal needs no
+    /// mark: it sets the default itself, and stays due until it has.
     pub(crate) fn mark_default_moved(&mut self) {
         if let Stage::Ready(chosen) = &mut self.stage {
             chosen.az_default = AzDefault::Moved;
