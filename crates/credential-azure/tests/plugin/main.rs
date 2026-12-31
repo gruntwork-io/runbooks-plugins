@@ -13,6 +13,8 @@ mod resume;
 #[path = "../common/scripted_az.rs"]
 mod scripted_az;
 mod service_principal;
+mod sign_out;
 mod support;
+mod tokens;
 #[path = "../common/warm_up.rs"]
 mod warm_up;

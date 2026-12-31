@@ -15,12 +15,14 @@ use std::thread;
 #[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
+use runbooks_credential_azure::REACH_WITHIN;
 use runbooks_credential_azure::process_tree::Killer;
 use runbooks_credential_azure::{AzurePlugin, InstalledAz};
 use runbooks_plugin_protocol::PROTOCOL_VERSION;
 use rustls_native_certs::CertificateResult;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdout, Command};
 use tokio::time::timeout;
 
@@ -69,9 +71,9 @@ fn spawn_binary(program: &Path, env: Vec<(OsString, OsString)>) -> Result<Child,
         .spawn()?)
 }
 
-/// The binary's answer to request `id`, past any notifications.
-async fn answer(
-    output: &mut Lines<BufReader<ChildStdout>>,
+/// The plugin's answer to request `id`, past any notifications.
+pub(crate) async fn answer(
+    output: &mut Lines<BufReader<impl AsyncRead + Unpin>>,
     id: i64,
 ) -> Result<Value, Box<dyn Error>> {
     loop {
@@ -245,7 +247,7 @@ mv "$dir/children" "$dir/child.pid"
 wait
 "#;
 
-/// Makes each later `az rest` of `scripted` hang as [`WRITING_AZ`].
+/// Makes each later `az rest` of `scripted` a [`WRITING_AZ`].
 #[cfg(unix)]
 fn hang_in_rest(scripted: &ScriptedAz) -> Result<HangingAz, Box<dyn Error>> {
     let hanging = HangingAz::with_script(WRITING_AZ)?;
@@ -370,6 +372,52 @@ async fn a_sign_out_after_a_listing_timed_out_leaves_no_az_and_no_folder() -> Te
     app.result("signOut", json!({})).await?;
     let left = running(&pids)?;
     assert!(left.is_empty(), "{left:?} of {pids:?} outlived the signOut");
+    assert_eq!(fs::read_dir(state.path())?.count(), 0);
+    Ok(())
+}
+
+/// The default tenant wants MFA, and `az` hangs in the other.
+#[cfg(unix)]
+#[tokio::test]
+async fn after_a_sign_in_failed_no_az_runs_and_its_folder_stays_gone() -> TestResult {
+    let (scripted, state) = (signs_in_to("AzureCloud\n")?, tempfile::tempdir()?);
+    scripted.respond("account-get-access-token.fail", "")?;
+    scripted.respond(
+        "account-get-access-token.err",
+        "ERROR: AADSTS50076: You must use multi-factor authentication.\n",
+    )?;
+    scripted.respond(
+        "account-list.out",
+        &json!([
+            {"id": PROD, "name": "Prod", "tenantId": CONTOSO, "state": "Enabled", "isDefault": true},
+            {"id": FABRIKAM, "name": "N/A", "tenantId": FABRIKAM, "state": "Enabled"},
+        ])
+        .to_string(),
+    )?;
+    let hanging = HangingAz::with_script(WRITING_AZ)?;
+    scripted.respond(
+        &format!("account-get-access-token-{FABRIKAM}.exec"),
+        hanging.program().to_str().ok_or("not UTF-8")?,
+    )?;
+    let mut app = start(installed(&scripted), state.path()).await?;
+    let browser = sign_in_params("cli", &json!({}), &json!({}));
+    app.request("signIn", browser).await?;
+    let _waiting = app.receive().await?;
+    let pids = hanging.started().await?;
+
+    tokio::time::pause();
+    tokio::time::advance(REACH_WITHIN).await;
+    tokio::time::resume();
+    let signed_in = app.receive().await?;
+    let left = running(&pids)?;
+    assert!(left.is_empty(), "{left:?} of {pids:?} outlived the signIn");
+    assert_eq!(fs::read_dir(state.path())?.count(), 0);
+    assert_eq!(
+        error_kind(&signed_in),
+        Some("interactionRequired"),
+        "{signed_in}"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(fs::read_dir(state.path())?.count(), 0);
     Ok(())
 }

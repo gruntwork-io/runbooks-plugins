@@ -136,6 +136,9 @@ pub(crate) struct World {
     /// The one account a service principal's login finds, which makes it az's
     /// default. With `None`, the default stays.
     pub login_finds: Option<String>,
+    /// Taken by the first interactive login that signs in, which then ends
+    /// once the test sends.
+    pub after_interactive_login: Option<oneshot::Receiver<()>>,
     /// Taken by the first service principal's login that signs in, which
     /// then ends once the test sends.
     pub after_service_principal_login: Option<oneshot::Receiver<()>>,
@@ -164,7 +167,7 @@ pub(crate) struct World {
     /// Each location list takes the first as it starts, and ends once the
     /// test sends. With none left, a list ends at once.
     pub location_gates: VecDeque<oneshot::Receiver<()>>,
-    /// The login's folder was deleted before a stopped location list ended.
+    /// The login's folder was deleted before a stopped [`Running`] ended.
     pub deleted_early: bool,
 }
 
@@ -203,6 +206,7 @@ impl World {
             login_hangs: false,
             failed_login_leaves: None,
             login_finds: None,
+            after_interactive_login: None,
             after_service_principal_login: None,
             set_error: None,
             after_move: None,
@@ -386,8 +390,7 @@ impl FakeAz {
                 .to_string();
             world.default = Some(account);
         }
-        fs::write(dir.config.join("azureProfile.json"), "{}")
-            .map_err(|e| PluginError::new(ErrorKind::Internal, e.to_string()))
+        write_login(&dir.config)
     }
 
     /// Records the login. Unless the world says it fails, signs `dir` in and
@@ -416,8 +419,7 @@ impl FakeAz {
         if let Some(error) = error {
             return Err(error);
         }
-        fs::write(dir.config.join("azureProfile.json"), "{}")
-            .map_err(|e| PluginError::new(ErrorKind::Internal, e.to_string()))
+        write_login(&dir.config)
     }
 
     /// The login's token in `tenant`, or in its home tenant.
@@ -464,6 +466,13 @@ impl Connect for FakeAz {
     }
 }
 
+/// Writes the login in `config`, a folder `az` makes anew if it is gone.
+fn write_login(config: &Path) -> Result<(), PluginError> {
+    fs::create_dir_all(config)
+        .and_then(|()| fs::write(config.join("azureProfile.json"), "{}"))
+        .map_err(|e| PluginError::new(ErrorKind::Internal, e.to_string()))
+}
+
 fn signed_in(dir: &AzDir) -> Result<(), PluginError> {
     if dir.config.join("azureProfile.json").is_file() {
         Ok(())
@@ -485,9 +494,10 @@ async fn opened(gate: Option<oneshot::Receiver<()>>) -> Result<(), PluginError> 
     }
 }
 
-/// A location list's `az`. Dropped before it has ended, it holds its thread
-/// up, as ending a real `az` does, which uses `config` until it is gone. The
-/// time is real, and enough for a delete on another thread to show.
+/// The `az` of a location list or a hung token request. Dropped before it
+/// has ended, it holds its thread up, as ending a real `az` does, which uses
+/// `config` until it is gone. The time is real, and enough for a delete on
+/// another thread to show.
 struct Running<'a> {
     az: &'a FakeAz,
     config: &'a Path,
@@ -556,7 +566,10 @@ impl Az for FakeAz {
             if hangs {
                 future::pending::<()>().await;
             }
-            logged_in
+            logged_in?;
+            let gate = self.world().after_interactive_login.take();
+            opened(gate).await?;
+            write_login(&dir.config)
         }
     }
 
@@ -567,7 +580,8 @@ impl Az for FakeAz {
     ) -> Result<(), PluginError> {
         self.log_in_service_principal(dir, principal)?;
         let gate = self.world().after_service_principal_login.take();
-        opened(gate).await
+        opened(gate).await?;
+        write_login(&dir.config)
     }
 
     async fn token(&self, dir: &AzDir, tenant: Option<&TenantRef>) -> Result<Token, TokenError> {
@@ -579,6 +593,11 @@ impl Az for FakeAz {
         tokio::task::yield_now().await;
         let hung = matches!(tenant, Some(TenantRef::Id(id)) if self.world().hung.contains(id));
         if hung {
+            let _running = Running {
+                az: self,
+                config: &dir.config,
+                ended: false,
+            };
             future::pending::<()>().await;
         }
         self.world().tokens_running -= 1;
@@ -663,7 +682,10 @@ impl Az for FakeAz {
         match after_move {
             None => Ok(()),
             Some(AfterMove::Fails(error)) => Err(error),
-            Some(AfterMove::Waits(sent)) => opened(Some(sent)).await,
+            Some(AfterMove::Waits(sent)) => {
+                opened(Some(sent)).await?;
+                write_login(&dir.config)
+            }
         }
     }
 

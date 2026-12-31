@@ -7,6 +7,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use runbooks_plugin_protocol::credential::ErrorKind;
 use runbooks_plugin_transport::{OwnerOnly, PathKind, PluginError, shown_path};
@@ -49,14 +51,21 @@ const MAX_LOGIN_FILE_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) struct StateDir {
     path: PathBuf,
     owner_only: OwnerOnly,
+    /// The number the next sign-in directory tries first, shared by all
+    /// clones. It only goes up, so none of them uses a name twice.
+    next: Arc<AtomicU64>,
 }
 
 impl StateDir {
     /// The state directory at `path`, whose sign-in directories are kept to
     /// their owner by `owner_only`.
     #[must_use]
-    pub(crate) const fn new(path: PathBuf, owner_only: OwnerOnly) -> Self {
-        Self { path, owner_only }
+    pub(crate) fn new(path: PathBuf, owner_only: OwnerOnly) -> Self {
+        Self {
+            path,
+            owner_only,
+            next: Arc::new(AtomicU64::new(1)),
+        }
     }
 
     /// Where the state directory is.
@@ -164,12 +173,13 @@ impl StateDir {
         blocking(move || Ok(held && profile.is_file())).await
     }
 
-    /// Deletes every sign-in directory in the state directory.
+    /// Deletes every sign-in directory in the state directory that can be
+    /// deleted.
     ///
     /// # Errors
     ///
-    /// `internal` when the state directory cannot be read or a sign-in
-    /// directory cannot be deleted.
+    /// `internal`, for the first failure, when the state directory cannot be
+    /// read or a sign-in directory cannot be deleted.
     pub(crate) async fn remove_all(&self) -> Result<(), PluginError> {
         let state = self.path.clone();
         blocking(move || remove_sign_in_dirs(&state)).await
@@ -182,13 +192,18 @@ fn remove_sign_in_dirs(state: &Path) -> Result<(), PluginError> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(state_error(state, &error)),
     };
+    let mut removed = Ok(());
     for entry in entries {
-        let entry = entry.map_err(|error| state_error(state, &error))?;
-        if entry.file_name().to_string_lossy().starts_with(PREFIX) {
-            remove_dir(&entry.path())?;
-        }
+        let result = match entry {
+            Ok(entry) if entry.file_name().to_string_lossy().starts_with(PREFIX) => {
+                remove_dir(&entry.path())
+            }
+            Ok(_other) => Ok(()),
+            Err(error) => Err(state_error(state, &error)),
+        };
+        removed = removed.and(result);
     }
-    Ok(())
+    removed
 }
 
 async fn blocking<T: Send + 'static>(
@@ -230,11 +245,12 @@ fn private_dir_builder() -> fs::DirBuilder {
     }
 }
 
-/// `az-1`, or the first `az-<n>` not already there, left to its owner.
+/// The first `az-<n>`, from `next` on, not already there, left to its owner.
 fn create_private_dir(state_dir: &StateDir) -> Result<PathBuf, PluginError> {
     let state = state_dir.path();
     let builder = private_dir_builder();
-    for n in 1..=MAX_ATTEMPTS {
+    for _ in 0..MAX_ATTEMPTS {
+        let n = state_dir.next.fetch_add(1, Ordering::Relaxed);
         let dir = state.join(format!("{PREFIX}{n}"));
         match builder.create(&dir) {
             Ok(()) => return restrict_or_remove(&dir, &state_dir.owner_only).map(|()| dir),
@@ -669,8 +685,9 @@ mod tests {
         fs::write(system32.join("icacls.exe.fail"), "")?;
         let error = state.create().await.err().ok_or("created")?;
         assert_eq!(error.kind(), ErrorKind::Internal);
+        assert!(error.message().contains("az-3"), "{error}");
         assert!(error.message().contains("\\u{1b}[2J"), "{error}");
-        assert!(!state_path.join("az-2").exists());
+        assert!(!state_path.join("az-3").exists());
         Ok(())
     }
 }
