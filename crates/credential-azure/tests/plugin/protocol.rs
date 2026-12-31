@@ -6,12 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use runbooks_credential_azure::az::{Interactive, Location, Refusal};
+use runbooks_credential_azure::az::{Interactive, Refusal};
 use runbooks_credential_azure::cloud::Cloud;
-use runbooks_credential_azure::ids::LocationName;
 use runbooks_credential_azure::{AzurePlugin, REACH_WITHIN};
 use runbooks_plugin_protocol::credential::{ConfigureResult, ErrorKind};
-use runbooks_plugin_transport::DisplayName;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::sync::oneshot;
@@ -23,7 +21,7 @@ use crate::fake_az::{
 };
 use crate::support::{
     App, TestResult, assert_valid, at, configure_params, detect_params, env_value, error_kind,
-    error_message, host, now, runbooks_limits, sign_in_dirs, sign_in_params,
+    error_message, host, location, now, runbooks_limits, sign_in_dirs, sign_in_params,
 };
 
 struct Fixture {
@@ -1195,14 +1193,6 @@ async fn a_null_subscription_is_a_tenant_level_choice_that_can_be_changed() -> T
     );
     assert_eq!(fixture.az.world().default.as_deref(), Some(DEV));
     Ok(())
-}
-
-fn location(name: &str, label: &str, detail: Option<&str>) -> Result<Location, Box<dyn Error>> {
-    Ok(Location {
-        name: LocationName::parse(name).ok_or(name)?,
-        display_name: DisplayName::new(label).ok_or(label)?,
-        regional_display_name: detail.and_then(DisplayName::new),
-    })
 }
 
 #[tokio::test]

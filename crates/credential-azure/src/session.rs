@@ -18,8 +18,8 @@ use crate::ids::{SubscriptionId, TenantId};
 use crate::roles::RoleRequirement;
 use crate::service_principal::{Credential, FederatedToken, ServicePrincipal};
 
-/// How close to expiry env renews a credential, as envResult's description
-/// says.
+/// How close to expiry `env`, as envResult's description says, and `choices`
+/// renew a credential.
 const RENEW_WITHIN: Duration = Duration::minutes(5);
 
 /// A sign-in method: one tab in the auth view.
@@ -236,10 +236,10 @@ impl Session {
             .and(self.token_expires_at)
     }
 
-    /// The service principal env signs in again before it answers at `now`:
-    /// one whose federated token is in a file or requested, once its access
-    /// token is within [`RENEW_WITHIN`] of expiry, or at every env if `az`
-    /// didn't say when.
+    /// The service principal that `env` and `choices` sign in again before
+    /// they answer at `now`: one whose federated token is in a file or
+    /// requested, once its access token is within [`RENEW_WITHIN`] of expiry,
+    /// or every time if `az` didn't say when.
     pub(crate) fn renewal(&self, now: OffsetDateTime) -> Option<&ServicePrincipal> {
         self.service_principal.as_ref().filter(|principal| {
             matches!(
@@ -249,6 +249,13 @@ impl Session {
                 .token_expires_at
                 .is_none_or(|at| at - now <= RENEW_WITHIN)
         })
+    }
+
+    /// Whether `env`, at `now`, puts az's default back or renews the sign-in
+    /// before it answers. Without a choice it does neither.
+    pub(crate) fn env_writes(&self, now: OffsetDateTime) -> bool {
+        matches!(&self.stage, Stage::Ready(chosen)
+            if chosen.az_default == AzDefault::Moved || self.renewal(now).is_some())
     }
 
     /// What a run gets once `chosen` is ready. `azurerm`, `azuread` and

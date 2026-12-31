@@ -2,12 +2,13 @@
 //! directory it is given: a directory holding `azureProfile.json` is signed
 //! in, and `login` writes one.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::error::Error;
 use std::fs;
 use std::future::{self, Future};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
 
 use runbooks_credential_azure::az::{
     Account, Accounts, Az, AzDir, DeviceCode, Interactive, Listing, Location, Refusal,
@@ -135,6 +136,9 @@ pub(crate) struct World {
     /// The one account a service principal's login finds, which makes it az's
     /// default. With `None`, the default stays.
     pub login_finds: Option<String>,
+    /// Taken by the first service principal's login that signs in, which
+    /// then ends once the test sends.
+    pub after_service_principal_login: Option<oneshot::Receiver<()>>,
     /// Why `az account set` fails before the default moves, if it does.
     pub set_error: Option<PluginError>,
     /// Taken by the first `az account set` that moves the default.
@@ -157,6 +161,11 @@ pub(crate) struct World {
     pub expires_at: Option<OffsetDateTime>,
     /// Each subscription's physical regions. Any other has none.
     pub locations: HashMap<SubscriptionId, Vec<Location>>,
+    /// Each location list takes the first as it starts, and ends once the
+    /// test sends. With none left, a list ends at once.
+    pub location_gates: VecDeque<oneshot::Receiver<()>>,
+    /// The login's folder was deleted before a stopped location list ended.
+    pub deleted_early: bool,
 }
 
 impl World {
@@ -194,6 +203,7 @@ impl World {
             login_hangs: false,
             failed_login_leaves: None,
             login_finds: None,
+            after_service_principal_login: None,
             set_error: None,
             after_move: None,
             listing_error: None,
@@ -205,6 +215,8 @@ impl World {
             default: None,
             expires_at: Some(now().saturating_add(Duration::HOUR)),
             locations: HashMap::new(),
+            location_gates: VecDeque::new(),
+            deleted_early: false,
         })
     }
 
@@ -298,14 +310,23 @@ impl FakeAz {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Waits until `account` is az's default.
-    pub(crate) async fn wait_for_default(&self, account: &str) -> TestResult {
-        let moved = async {
-            while self.world().default.as_deref() != Some(account) {
+    /// Waits until `reached` holds of the world.
+    pub(crate) async fn wait_until(
+        &self,
+        reached: impl Fn(&World) -> bool + Send + Sync,
+    ) -> TestResult {
+        let polled = async {
+            while !reached(&self.world()) {
                 sleep(std::time::Duration::from_millis(1)).await;
             }
         };
-        Ok(timeout(WAIT, moved).await?)
+        Ok(timeout(WAIT, polled).await?)
+    }
+
+    /// Waits until `account` is az's default.
+    pub(crate) async fn wait_for_default(&self, account: &str) -> TestResult {
+        self.wait_until(|world| world.default.as_deref() == Some(account))
+            .await
     }
 
     /// Records the login, sends the device code, and signs `dir` in unless
@@ -454,6 +475,40 @@ fn signed_in(dir: &AzDir) -> Result<(), PluginError> {
     }
 }
 
+/// Waits until the test sends to `gate`, if there is one.
+async fn opened(gate: Option<oneshot::Receiver<()>>) -> Result<(), PluginError> {
+    match gate {
+        None => Ok(()),
+        Some(sent) => sent
+            .await
+            .map_err(|e| PluginError::new(ErrorKind::Internal, e.to_string())),
+    }
+}
+
+/// A location list's `az`. Dropped before it has ended, it holds its thread
+/// up, as ending a real `az` does, which uses `config` until it is gone. The
+/// time is real, and enough for a delete on another thread to show.
+struct Running<'a> {
+    az: &'a FakeAz,
+    config: &'a Path,
+    ended: bool,
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        if self.ended {
+            return;
+        }
+        for _ in 0..5 {
+            thread::sleep(std::time::Duration::from_millis(1));
+            if !self.config.is_dir() {
+                self.az.world().deleted_early = true;
+                return;
+            }
+        }
+    }
+}
+
 impl Az for FakeAz {
     fn installed(&self) -> Result<(), PluginError> {
         Ok(())
@@ -505,12 +560,14 @@ impl Az for FakeAz {
         }
     }
 
-    fn login_service_principal(
+    async fn login_service_principal(
         &self,
         dir: &AzDir,
         principal: &ServicePrincipal,
-    ) -> impl Future<Output = Result<(), PluginError>> + Send {
-        future::ready(self.log_in_service_principal(dir, principal))
+    ) -> Result<(), PluginError> {
+        self.log_in_service_principal(dir, principal)?;
+        let gate = self.world().after_service_principal_login.take();
+        opened(gate).await
     }
 
     async fn token(&self, dir: &AzDir, tenant: Option<&TenantRef>) -> Result<Token, TokenError> {
@@ -606,9 +663,7 @@ impl Az for FakeAz {
         match after_move {
             None => Ok(()),
             Some(AfterMove::Fails(error)) => Err(error),
-            Some(AfterMove::Waits(sent)) => sent
-                .await
-                .map_err(|e| PluginError::new(ErrorKind::Internal, e.to_string())),
+            Some(AfterMove::Waits(sent)) => opened(Some(sent)).await,
         }
     }
 
@@ -648,18 +703,21 @@ impl Az for FakeAz {
         }))
     }
 
-    fn locations(
+    async fn locations(
         &self,
         dir: &AzDir,
         subscription: &SubscriptionId,
-    ) -> impl Future<Output = Result<Vec<Location>, PluginError>> + Send {
-        future::ready(signed_in(dir).map(|()| {
-            let world = self.world();
-            world
-                .locations
-                .get(subscription)
-                .cloned()
-                .unwrap_or_default()
-        }))
+    ) -> Result<Vec<Location>, PluginError> {
+        let gate = self.world().location_gates.pop_front();
+        let mut running = Running {
+            az: self,
+            config: &dir.config,
+            ended: false,
+        };
+        opened(gate).await?;
+        running.ended = true;
+        signed_in(dir)?;
+        let locations = self.world().locations.get(subscription).cloned();
+        Ok(locations.unwrap_or_default())
     }
 }

@@ -9,9 +9,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use jsonschema::{Draft, Registry, Validator};
+use runbooks_credential_azure::az::Location;
 use runbooks_credential_azure::host::Host;
+use runbooks_credential_azure::ids::LocationName;
 use runbooks_plugin_protocol::PROTOCOL_VERSION;
-use runbooks_plugin_transport::{CredentialPlugin, ServeError, serve};
+use runbooks_plugin_transport::{CredentialPlugin, DisplayName, ServeError, serve};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, duplex};
@@ -36,6 +38,9 @@ pub(crate) const fn now() -> OffsetDateTime {
 /// Under cargo-mutants' 20-second test timeout, so a mutant that leaves a
 /// call unanswered fails the run instead of timing it out.
 pub(crate) const WAIT: Duration = Duration::from_secs(10);
+
+/// Paused time passes only once every call waits or has answered.
+pub(crate) const SETTLED: Duration = Duration::from_millis(100);
 
 const SCHEMAS: [&str; 2] = ["base.schema.json", "credential.schema.json"];
 const ROOT: &str = "json-schema:///";
@@ -93,7 +98,8 @@ pub(crate) fn at(value: &Value, pointer: &str) -> Value {
     value.pointer(pointer).cloned().unwrap_or(Value::Null)
 }
 
-/// What Runbooks sends in `callTimeoutsMillis`.
+/// `callTimeoutsMillis` for a test to send as it is, or with a limit of its
+/// own.
 pub(crate) fn runbooks_limits() -> Value {
     json!({"configure": 30_000, "detect": 120_000, "targets": 120_000, "select": 120_000, "env": 120_000, "signOut": 60_000, "signIn": 900_000})
 }
@@ -245,6 +251,18 @@ pub(crate) fn detect_params(sources: &Value, pins: &Value, requirements: &Value)
 
 pub(crate) fn sign_in_params(method: &str, fields: &Value, pins: &Value) -> Value {
     json!({"method": method, "fields": fields, "pins": pins, "requirements": []})
+}
+
+pub(crate) fn location(
+    name: &str,
+    label: &str,
+    detail: Option<&str>,
+) -> Result<Location, Box<dyn Error>> {
+    Ok(Location {
+        name: LocationName::parse(name).ok_or(name)?,
+        display_name: DisplayName::new(label).ok_or(label)?,
+        regional_display_name: detail.and_then(DisplayName::new),
+    })
 }
 
 /// The `az-*` sign-in directories in `state`.

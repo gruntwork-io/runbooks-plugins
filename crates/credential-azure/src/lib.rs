@@ -6,7 +6,8 @@
 //!
 //! Its `location` choice list holds the chosen subscription's physical
 //! regions, ordered by display name. A tenant-level choice gets
-//! `invalidParams`.
+//! `invalidParams`. A sign-out, or a sign-in that replaces the login, stops a
+//! running list, which answers `cancelled`.
 //!
 //! `main` reads the process environment once into a [`host::Host`], finds
 //! `az`, and serves [`AzurePlugin`] on standard input and output. Every

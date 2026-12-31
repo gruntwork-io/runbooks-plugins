@@ -1,5 +1,10 @@
 test_tool = "nextest"
 # As `mise run test` builds: a mutant in code behind a feature is otherwise never compiled.
 all_features = true
-# A log line reaches only standard error, and tests never assert on log output.
-exclude_re = ['replace log with \(\)$']
+exclude_re = [
+  # A log line reaches only standard error, and tests never assert on log output.
+  'replace log with \(\)$',
+  # The mutation job runs on Linux, which never calls it. On macOS
+  # `dropping_a_tree_ends_what_az_starts_while_it_is_killed` covers it.
+  'ProcessTree::kill_until_none_is_left\b',
+]
