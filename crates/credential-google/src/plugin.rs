@@ -778,11 +778,12 @@ async fn save_choice(
 /// uses, then [`NO_CONFIGURATION`], then the rest of gcloud's
 /// configurations, each with its [`Configuration::detail`]. One whose file
 /// can't be used, or set up for another account than the Application Default
-/// Credentials sign in as, is unavailable. With more than it can list, none,
-/// so the field takes any name instead of hiding some.
+/// Credentials sign in as, is unavailable. Without a `prover`, accounts aren't
+/// compared. With more than it can list, none, so the field takes any name
+/// instead of hiding some.
 async fn configuration_choices<A: GoogleApi>(
     env: &HashMap<String, String>,
-    prover: &Prover<'_, A>,
+    prover: Option<&Prover<'_, A>>,
 ) -> Vec<Choice> {
     let no_configuration = Choice {
         detail: None,
@@ -813,9 +814,10 @@ async fn configuration_choices<A: GoogleApi>(
         let configuration = root.configuration(&name).await;
         listed.push((name, configuration));
     }
-    let user = if listed
-        .iter()
-        .any(|(_, c)| matches!(c, Ok(Some(c)) if c.account.is_some()))
+    let user = if let Some(prover) = prover
+        && listed
+            .iter()
+            .any(|(_, c)| matches!(c, Ok(Some(c)) if c.account.is_some()))
     {
         adc_user(&root, prover).await
     } else {
@@ -1131,7 +1133,8 @@ impl<A: GoogleApi> CredentialPlugin for GooglePlugin<A> {
             NetworkError::Proxy => refused_proxy(),
             NetworkError::Client => PluginError::new(ErrorKind::TlsError, error.to_string()),
         })?;
-        let configurations = configuration_choices(&self.host.env, &self.prover(&api)).await;
+        let prover = (params.detection_off != Some(true)).then(|| self.prover(&api));
+        let configurations = configuration_choices(&self.host.env, prover.as_ref()).await;
         {
             let mut state = self.state();
             state.configured = Some(Configured {

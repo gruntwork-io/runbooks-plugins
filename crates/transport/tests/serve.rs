@@ -903,6 +903,7 @@ async fn a_later_configure_must_bring_the_first_ones_params() -> TestResult {
         ("proxy", json!("http://proxy.example.com:3128")),
         ("settings", json!({"defaultRegion": "us-east-1"})),
         ("callTimeoutsMillis", json!({"configure": 1_000})),
+        ("detectionOff", json!(true)),
     ]) {
         let mut other = params.clone();
         let fields = other.as_object_mut().ok_or("params are an object")?;

@@ -328,6 +328,18 @@ fn a_setting_that_is_not_a_string_is_refused() -> TestResult {
     )
 }
 
+#[test]
+fn configure_params_say_detection_is_off_with_a_boolean_only() -> TestResult {
+    let def = "credential.schema.json#/$defs/configureParams";
+    let mut params = configure_params(None);
+    let members = params.as_object_mut().ok_or("not an object")?;
+    members.insert("detectionOff".to_owned(), json!(true));
+    round_trip::<credential::ConfigureParams>(def, &params)?;
+    let members = params.as_object_mut().ok_or("not an object")?;
+    members.insert("detectionOff".to_owned(), json!("true"));
+    assert_refused::<credential::ConfigureParams>(def, &params)
+}
+
 /// Asserts the schema refuses `value`. The generated types don't check an
 /// array's `maxItems` or `minItems`, so a bound is the schema's alone: it
 /// holds what a plugin sends, and Runbooks checks it when decoding.

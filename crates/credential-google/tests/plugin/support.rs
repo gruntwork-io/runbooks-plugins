@@ -103,6 +103,8 @@ struct GoogleState {
     /// Each name `projects.get` was asked for.
     project_gets: Vec<String>,
     token_requests: Vec<TokenRequest>,
+    /// Each access token tokeninfo was asked about.
+    token_infos: Vec<String>,
     /// What a subject token URL answers: its body, or an HTTP status.
     urls: HashMap<String, Result<String, u16>>,
     /// Each subject token fetch, STS exchange and impersonation, as a line.
@@ -216,6 +218,10 @@ impl Google {
 
     pub(crate) fn token_requests(&self) -> Vec<TokenRequest> {
         self.with(|state| state.token_requests.clone())
+    }
+
+    pub(crate) fn token_infos(&self) -> Vec<String> {
+        self.with(|state| state.token_infos.clone())
     }
 
     pub(crate) fn federation(&self) -> Vec<String> {
@@ -395,7 +401,10 @@ impl GoogleApi for Google {
         &self,
         access_token: &Secret,
     ) -> impl Future<Output = Result<TokenInfo, ApiError>> + Send {
-        let stalled = self.with(|state| state.stalled == Some(Call::TokenInfo));
+        let stalled = self.with(|state| {
+            state.token_infos.push(access_token.expose().to_owned());
+            state.stalled == Some(Call::TokenInfo)
+        });
         let info = self
             .grant_for(access_token)
             .ok_or(ApiError::Refused(OAuthError::InvalidToken))
