@@ -23,7 +23,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use runbooks_plugin_protocol::credential::{
@@ -37,7 +37,6 @@ use serde_json::Map;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio::sync::{Notify, RwLock, RwLockReadGuard, RwLockWriteGuard, oneshot};
-use tokio::task::JoinSet;
 
 use crate::az::{
     Az, AzDir, Interactive, Listing, Location, Refusal, Tenant, TenantList, Token, TokenError,
@@ -109,6 +108,10 @@ pub struct AzurePlugin<C: Connect> {
     /// It never asks for a guard while it holds one: a second read waits
     /// behind a queued writer, which waits for the first.
     session: RwLock<Option<Session>>,
+    /// How many times the block has signed out. A `signOut` keeps it locked
+    /// while it deletes the sign-in directories. A call locks it alone or
+    /// after `session`, never before.
+    sign_outs: tokio::sync::Mutex<u64>,
     /// Stops every running `choices`.
     stop_listings: Notify,
 }
@@ -163,6 +166,7 @@ impl<C: Connect> AzurePlugin<C> {
             reach_within: REACH_WITHIN,
             configured: OnceLock::new(),
             session: RwLock::new(None),
+            sign_outs: tokio::sync::Mutex::new(0),
             stop_listings: Notify::new(),
         }
     }
@@ -180,13 +184,65 @@ impl<C: Connect> AzurePlugin<C> {
         })
     }
 
-    /// The session's write guard, for a call that ends the sign-in held. Every
-    /// running `choices` stops and answers `cancelled`, rather than hold the
-    /// call up.
+    /// The session's write guard, for a `signOut`, or for a `signIn` to store
+    /// its login. Every running `choices` stops and answers `cancelled`,
+    /// rather than hold the call up.
     async fn lock_stopping_listings(&self) -> RwLockWriteGuard<'_, Option<Session>> {
         // With an await in between, a listing could start and not be stopped.
         self.stop_listings.notify_waiters();
         self.session.write().await
+    }
+
+    /// Makes `session`, whose login ran without the write guard `held`, the
+    /// block's sign-in, and returns its identity. If the block has signed out
+    /// since it had done so `sign_outs` times, deletes `session`'s directory
+    /// instead, and returns `None`.
+    ///
+    /// # Errors
+    ///
+    /// `internal` when that directory cannot be deleted.
+    async fn install_unless_signed_out(
+        &self,
+        mut held: RwLockWriteGuard<'_, Option<Session>>,
+        state: &StateDir,
+        session: Session,
+        sign_outs: u64,
+    ) -> Result<Option<credential::Identity>, PluginError> {
+        if *self.sign_outs.lock().await != sign_outs {
+            state.remove(&session.dir.config).await?;
+            return Ok(None);
+        }
+        Ok(Some(install(&mut held, state, session).await))
+    }
+
+    /// The answer to a `signIn` that began when the block had signed out
+    /// `sign_outs` times, and whose login gave `session`: `notSignedIn` if the
+    /// block has signed out since. That stops no `choices`, nor does a failed
+    /// login.
+    async fn finish_sign_in(
+        &self,
+        state: &StateDir,
+        session: Result<Session, PluginError>,
+        sign_outs: u64,
+    ) -> Result<SignInResult, PluginError> {
+        let signed_out = *self.sign_outs.lock().await != sign_outs;
+        let session = match session {
+            Ok(session) if signed_out => {
+                state.remove(&session.dir.config).await?;
+                return Err(not_signed_in());
+            }
+            Ok(session) => session,
+            Err(error) if signed_out => {
+                log(format_args!("a signIn failed after a signOut: {error}"));
+                return Err(not_signed_in());
+            }
+            Err(error) => return Err(error),
+        };
+        let held = self.lock_stopping_listings().await;
+        self.install_unless_signed_out(held, state, session, sign_outs)
+            .await?
+            .map(SignInResult)
+            .ok_or_else(not_signed_in)
     }
 
     /// The session's write guard, for `az` to work in `dir`, one of the
@@ -254,7 +310,7 @@ impl<C: Connect> AzurePlugin<C> {
         let session = if held.is_some() {
             session
         } else {
-            keep_or_remove(&configured.state, &dir, session).await
+            keep_or_remove(&configured.state, &dir, session).await?
         };
         Ok(signed_out_is_none(session)?.map(|session| Detected { session, held }))
     }
@@ -332,7 +388,7 @@ impl<C: Connect> AzurePlugin<C> {
                 constraints.subscription = found.subscription;
             }
             self.sign_in_service_principal(configured, found.principal, &constraints)
-                .await
+                .await?
         };
         session
             .await
@@ -391,13 +447,14 @@ impl<C: Connect> AzurePlugin<C> {
     }
 
     /// Signs `principal` in to a new directory: `az` with its secret or
-    /// with the block's own copy of its certificate.
+    /// with the block's own copy of its certificate. The outer error is for a
+    /// directory that cannot be made, or deleted once the sign-in failed.
     async fn sign_in_service_principal(
         &self,
         configured: &Configured<C::Az>,
         mut principal: ServicePrincipal,
         constraints: &Constraints,
-    ) -> Result<Session, PluginError> {
+    ) -> Result<Result<Session, PluginError>, PluginError> {
         let dir = AzDir {
             config: configured.state.create().await?,
             extensions: None,
@@ -485,9 +542,16 @@ fn resumed_choice(values: &HashMap<String, String>) -> Option<Choice> {
 }
 
 /// Makes `session` the block's sign-in, deleting the directory of the one it
-/// replaces unless `session` uses it too. A call cut off before the end
+/// replaces unless `session` uses it too, and returns its identity. A login
+/// that ran without the session's write guard goes through
+/// [`AzurePlugin::install_unless_signed_out`]. A call cut off before the end
 /// leaves no sign-in, and `session`'s directory until a `signOut`.
-async fn install(held: &mut Option<Session>, state: &StateDir, session: Session) {
+async fn install(
+    held: &mut Option<Session>,
+    state: &StateDir,
+    session: Session,
+) -> credential::Identity {
+    let identity = session.identity();
     if let Some(old) = held.take()
         && old.dir.config != session.dir.config
         && let Err(error) = state.remove(&old.dir.config).await
@@ -497,18 +561,20 @@ async fn install(held: &mut Option<Session>, state: &StateDir, session: Session)
         ));
     }
     *held = Some(session);
+    identity
 }
 
-/// `session`, or its directory removed if it failed.
+/// `session`, its directory removed if it failed. The outer error is for a
+/// directory that cannot be deleted.
 async fn keep_or_remove(
     state: &StateDir,
     dir: &AzDir,
     session: Result<Session, PluginError>,
-) -> Result<Session, PluginError> {
+) -> Result<Result<Session, PluginError>, PluginError> {
     if session.is_err() {
         state.remove(&dir.config).await?;
     }
-    session
+    Ok(session)
 }
 
 /// A login `detect` found.
@@ -718,7 +784,7 @@ async fn first_token<A: Az>(az: &A, dir: &AzDir) -> Result<(Token, TokenFrom), P
     };
     let held: Vec<TenantRef> = accounts.defaults.into_keys().map(TenantRef::Id).collect();
     let found = tokens(az, dir, &held, REACH_WITHIN, Wanted::FirstToken)
-        .await?
+        .await
         .into_iter()
         .find_map(|answer| answer?.ok());
     match (found, accounts.in_use) {
@@ -881,64 +947,51 @@ enum Wanted {
 /// A token request in `dir` for each of `tenants`, answered in their order:
 /// `None` for one with no answer `within`, or still running once `wanted`
 /// is met.
-///
-/// # Errors
-///
-/// `internal` if a request's task panicked.
 async fn tokens<A: Az>(
     az: &A,
     dir: &AzDir,
     tenants: &[TenantRef],
     within: Duration,
     wanted: Wanted,
-) -> Result<Vec<Option<Result<Token, TokenError>>>, PluginError> {
+) -> Vec<Option<Result<Token, TokenError>>> {
     let mut answers: Vec<_> = tenants.iter().map(|_| None).collect();
     let answering = answer_tokens(az, dir, tenants, wanted, &mut answers);
-    if let Ok(answered) = tokio::time::timeout(within, answering).await {
-        answered?;
-    }
-    Ok(answers)
+    // Past the limit, the answers in by then are kept.
+    let (Ok(()) | Err(_)) = tokio::time::timeout(within, answering).await;
+    answers
 }
 
 /// Puts each of `tenants`' token answers in `answers`, at its index, until
-/// all are in or `wanted` is met.
-///
-/// # Errors
-///
-/// `internal` if a request's task panicked.
+/// all are in or `wanted` is met. The requests run in this call, so dropping
+/// it ends every `az` before the caller goes on.
 async fn answer_tokens<A: Az>(
     az: &A,
     dir: &AzDir,
     tenants: &[TenantRef],
     wanted: Wanted,
     answers: &mut [Option<Result<Token, TokenError>>],
-) -> Result<(), PluginError> {
-    let mut waiting = tenants.iter().enumerate();
-    let mut running = JoinSet::new();
-    loop {
-        while running.len() < REACH_AT_ONCE
-            && let Some((n, tenant)) = waiting.next()
-        {
-            let (az, dir, tenant) = (az.clone(), dir.clone(), tenant.clone());
-            running.spawn(async move { (n, az.token(&dir, Some(&tenant)).await) });
-        }
-        let Some(answer) = running.join_next().await else {
-            return Ok(());
-        };
-        let (n, answer) = answer.map_err(|error| {
-            PluginError::new(
-                ErrorKind::Internal,
-                format!("a token request stopped: {error}"),
-            )
-        })?;
-        let got_token = answer.is_ok();
-        if let Some(slot) = answers.get_mut(n) {
+) {
+    struct Met;
+    let waiting = Mutex::new(tenants.iter().zip(answers));
+    let next = || {
+        waiting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .next()
+    };
+    let answer_waiting = || async {
+        while let Some((tenant, slot)) = next() {
+            let answer = az.token(dir, Some(tenant)).await;
+            let got_token = answer.is_ok();
             *slot = Some(answer);
+            if got_token && wanted == Wanted::FirstToken {
+                return Err(Met);
+            }
         }
-        if got_token && wanted == Wanted::FirstToken {
-            return Ok(());
-        }
-    }
+        Ok(())
+    };
+    let [first, second, third, fourth] = [(); REACH_AT_ONCE].map(|()| Box::pin(answer_waiting()));
+    let (Ok(_) | Err(Met)) = tokio::try_join!(first, second, third, fourth);
 }
 
 /// Most characters of one tenant's message in a `reach` answer.
@@ -1218,6 +1271,7 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
         }
         problems.check("detect")?;
 
+        let sign_outs = *self.sign_outs.lock().await;
         let mut refusals = Refusals::default();
         for source in &params.sources {
             let (found, name) = match source {
@@ -1236,17 +1290,24 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
                     from.as_str(),
                 ),
             };
-            if let Some(Detected { session, held }) = found {
-                let identity = session.identity();
-                // This stops no listing: the login found can be a copy of the one it uses.
-                let mut held = match held {
-                    Some(held) => held,
-                    None => self.session.write().await,
-                };
-                install(&mut held, &configured.state, session).await;
-                drop(held);
-                return Ok(DetectResult::found(identity, name));
-            }
+            let Some(Detected { session, held }) = found else {
+                continue;
+            };
+            let state = &configured.state;
+            let stored = match held {
+                // The `signOut` answers for a directory it could not delete.
+                Some(_) if *self.sign_outs.lock().await != sign_outs => None,
+                Some(mut held) => Some(install(&mut held, state, session).await),
+                None => {
+                    // This stops no listing: the login found can be a copy of the one it uses.
+                    let held = self.session.write().await;
+                    self.install_unless_signed_out(held, state, session, sign_outs)
+                        .await?
+                }
+            };
+            return Ok(stored.map_or_else(DetectResult::not_found, |identity| {
+                DetectResult::found(identity, name)
+            }));
         }
         refusals.answer()
     }
@@ -1269,6 +1330,7 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
             )
         })?;
         let constraints = params::constraints("signIn", &params.pins, &params.requirements)?;
+        let sign_outs = *self.sign_outs.lock().await;
         let how = match method {
             SignInMethod::Cli => Interactive::Browser,
             SignInMethod::DeviceCode => Interactive::DeviceCode,
@@ -1277,14 +1339,9 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
                 let session = self
                     .sign_in_service_principal(configured, principal, &constraints)
                     .await?;
-                let identity = session.identity();
-                install(
-                    &mut *self.lock_stopping_listings().await,
-                    &configured.state,
-                    session,
-                )
-                .await;
-                return Ok(SignInResult(identity));
+                return self
+                    .finish_sign_in(&configured.state, session, sign_outs)
+                    .await;
             }
         };
         let tenant = params::login_tenant(&params.fields, &constraints)?;
@@ -1308,14 +1365,8 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
         }
         .await;
         let session = keep_or_remove(&configured.state, &dir, session).await?;
-        let identity = session.identity();
-        install(
-            &mut *self.lock_stopping_listings().await,
-            &configured.state,
-            session,
-        )
-        .await;
-        Ok(SignInResult(identity))
+        self.finish_sign_in(&configured.state, session, sign_outs)
+            .await
     }
 
     async fn targets(&self, params: TargetsParams) -> Result<TargetsResult, PluginError> {
@@ -1443,7 +1494,7 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
             within,
             Wanted::Every,
         )
-        .await?
+        .await
         .into_iter();
         let targets = params
             .ids
@@ -1534,8 +1585,11 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
     async fn sign_out(&self) -> Result<SignOutResult, PluginError> {
         let configured = self.configured()?;
         let mut session = self.lock_stopping_listings().await;
+        let mut sign_outs = self.sign_outs.lock().await;
+        *sign_outs += 1;
         *session = None;
         configured.state.remove_all().await?;
+        drop(sign_outs);
         drop(session);
         Ok(SignOutResult(Map::new()))
     }
