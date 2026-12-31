@@ -24,7 +24,7 @@ use crate::claims::{Principal, principal_of_token};
 use crate::cloud::Cloud;
 use crate::id_token::IdTokens;
 use crate::ids::{LocationName, ObjectId, SubscriptionId, TenantId, TenantRef};
-use crate::process_tree::{Killer, ProcessTree, STOP_GRACE};
+use crate::process_tree::{GONE_WAIT, Killer, ProcessTree, STOP_GRACE};
 use crate::service_principal::{Credential, FederatedToken, Secret, ServicePrincipal};
 use crate::shown::QUOTED_CHARS;
 
@@ -503,7 +503,8 @@ impl AzCli {
         if let Some(trusted) = &self.trusted {
             child.env("REQUESTS_CA_BUNDLE", trusted.in_dir(&dir.config).await?);
         }
-        let mut tree = ProcessTree::spawn(&mut child, self.killer.clone()).map_err(|error| {
+        let spawned = ProcessTree::spawn(&mut child, self.killer.clone(), GONE_WAIT);
+        let mut tree = spawned.map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
                 az_missing()
             } else {

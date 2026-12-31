@@ -36,7 +36,7 @@ use runbooks_plugin_transport::{CredentialPlugin, PluginError, Prompts, quoted};
 use serde_json::Map;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
-use tokio::sync::{Mutex, MutexGuard, oneshot};
+use tokio::sync::{Notify, RwLock, RwLockReadGuard, RwLockWriteGuard, oneshot};
 use tokio::task::JoinSet;
 
 use crate::az::{
@@ -103,9 +103,14 @@ pub struct AzurePlugin<C: Connect> {
     /// How long `reach` waits for its answers.
     reach_within: Duration,
     configured: OnceLock<Configured<C::Az>>,
-    /// The block's sign-in. A call holds the lock while it uses or changes
-    /// it, or runs `az` in a sign-in directory it didn't make itself.
-    session: Mutex<Option<Session>>,
+    /// The block's sign-in. A call holds a guard while it uses or changes it,
+    /// or runs `az` in a sign-in directory it didn't make itself: the write
+    /// guard for a change, or for an `az` that signs in or sets its default.
+    /// It never asks for a guard while it holds one: a second read waits
+    /// behind a queued writer, which waits for the first.
+    session: RwLock<Option<Session>>,
+    /// Stops every running `choices`.
+    stop_listings: Notify,
 }
 
 /// Shows only whether `configure` has succeeded: the session is behind an
@@ -157,7 +162,8 @@ impl<C: Connect> AzurePlugin<C> {
             now,
             reach_within: REACH_WITHIN,
             configured: OnceLock::new(),
-            session: Mutex::new(None),
+            session: RwLock::new(None),
+            stop_listings: Notify::new(),
         }
     }
 
@@ -174,15 +180,24 @@ impl<C: Connect> AzurePlugin<C> {
         })
     }
 
-    /// The session lock, for `az` to work in `dir`, one of the block's own
-    /// sign-in directories, or `None` if its login is gone. A choice held
-    /// there is marked [`AzDefault::Moved`].
+    /// The session's write guard, for a call that ends the sign-in held. Every
+    /// running `choices` stops and answers `cancelled`, rather than hold the
+    /// call up.
+    async fn lock_stopping_listings(&self) -> RwLockWriteGuard<'_, Option<Session>> {
+        // With an await in between, a listing could start and not be stopped.
+        self.stop_listings.notify_waiters();
+        self.session.write().await
+    }
+
+    /// The session's write guard, for `az` to work in `dir`, one of the
+    /// block's own sign-in directories, or `None` if its login is gone. A
+    /// choice held there is marked [`AzDefault::Moved`].
     async fn lock_login(
         &self,
         state: &StateDir,
         dir: &Path,
-    ) -> Result<Option<MutexGuard<'_, Option<Session>>>, PluginError> {
-        let mut held = self.session.lock().await;
+    ) -> Result<Option<RwLockWriteGuard<'_, Option<Session>>>, PluginError> {
+        let mut held = self.session.write().await;
         // Another call may have deleted it while this one waited, and az
         // would make it anew.
         if !state.holds_login(dir).await? {
@@ -196,8 +211,8 @@ impl<C: Connect> AzurePlugin<C> {
 
     /// The `az` login in `from`, with its subscriptions read by `listing`,
     /// if it is one the block can use. A login in the block's own sign-in
-    /// directory is used where it is, under the session lock, and any other
-    /// is copied.
+    /// directory is used where it is, under the session's write guard, and any
+    /// other is copied.
     async fn detect_login(
         &self,
         configured: &Configured<C::Az>,
@@ -411,6 +426,49 @@ impl<C: Connect> AzurePlugin<C> {
         .await;
         keep_or_remove(&configured.state, &dir, session).await
     }
+
+    /// The session for `env` to answer from, once az's default is put back and
+    /// the sign-in renewed, if [`Session::env_writes`] says so.
+    async fn session_for_env(&self) -> Result<RwLockReadGuard<'_, Option<Session>>, PluginError> {
+        let held = self.session.read().await;
+        if !held
+            .as_ref()
+            .is_some_and(|session| session.env_writes((self.now)()))
+        {
+            return Ok(held);
+        }
+        drop(held);
+        let mut held = self.session.write().await;
+        let now = (self.now)();
+        // Another call may have changed it while this one waited.
+        if let Some(session) = held.as_mut().filter(|held| held.env_writes(now)) {
+            let az = &self.configured()?.az;
+            put_back_default(az, session).await?;
+            renew(az, session, now).await?;
+        }
+        Ok(RwLockWriteGuard::downgrade(held))
+    }
+
+    /// The session for `choices` to list from, once the sign-in is renewed if
+    /// that is due and a subscription is chosen.
+    async fn session_for_listing(
+        &self,
+        az: &C::Az,
+    ) -> Result<RwLockReadGuard<'_, Option<Session>>, PluginError> {
+        let held = self.session.read().await;
+        let session = held.as_ref().ok_or_else(not_signed_in)?;
+        if session.renewal((self.now)()).is_none() {
+            return Ok(held);
+        }
+        drop(held);
+        let mut held = self.session.write().await;
+        // Another call may have changed it while this one waited.
+        if let Some(session) = held.as_mut() {
+            listed_subscription(session)?;
+            renew(az, session, (self.now)()).await?;
+        }
+        Ok(RwLockWriteGuard::downgrade(held))
+    }
 }
 
 /// The tenant, and subscription if any, that `env` gave.
@@ -456,8 +514,9 @@ async fn keep_or_remove(
 /// A login `detect` found.
 struct Detected<'a> {
     session: Session,
-    /// The session lock, if `session` is in a directory the block had before.
-    held: Option<MutexGuard<'a, Option<Session>>>,
+    /// The session's write guard, if `session` is in a directory the block had
+    /// before.
+    held: Option<RwLockWriteGuard<'a, Option<Session>>>,
 }
 
 /// Why detection found nothing: the first login that lacked a requirement,
@@ -717,19 +776,20 @@ fn read_elsewhere(home: &mut Principal, tenants: &[Tenant]) -> String {
     )
 }
 
-/// `session`'s access token expiry, once its federated sign-in is renewed
-/// if [`Session::renewal`] says so at `now`. Renewing signs in again, so the
-/// token file is read, or the token requested, afresh. The login can move
-/// az's default, so this makes it [`Chosen::account`] again.
-async fn renewed<A: Az>(
+/// Renews `session`'s federated sign-in if [`Session::renewal`] says so at
+/// `now`. Renewing signs in again, so the token file is read, or the token
+/// requested, afresh. The login can move az's default, so this makes it
+/// [`Chosen::account`] again. The new expiry is stored last: a renewal that
+/// fails or is cut off is still due.
+async fn renew<A: Az>(
     az: &A,
-    session: &Session,
+    session: &mut Session,
     now: OffsetDateTime,
-) -> Result<Option<OffsetDateTime>, PluginError> {
+) -> Result<(), PluginError> {
     let Some(principal) = session.renewal(now) else {
-        return Ok(session.token_expires_at);
+        return Ok(());
     };
-    async {
+    session.token_expires_at = async {
         az.login_service_principal(&session.dir, principal).await?;
         if let Stage::Ready(chosen) = &session.stage
             && let Some(account) = chosen.account.id()
@@ -739,7 +799,8 @@ async fn renewed<A: Az>(
         Ok(az.token(&session.dir, None).await?.expires_at)
     }
     .await
-    .map_err(|error: PluginError| error.context("renewing the federated sign-in"))
+    .map_err(|error: PluginError| error.context("renewing the federated sign-in"))?;
+    Ok(())
 }
 
 /// When `session`'s sign-in expires.
@@ -764,6 +825,27 @@ fn unexpired(
         ));
     }
     Ok(expires_at)
+}
+
+/// The chosen subscription, whose locations `choices` lists.
+///
+/// # Errors
+///
+/// `notSignedIn` without a choice, and `invalidParams` for one without a
+/// subscription.
+fn listed_subscription(session: &Session) -> Result<&SubscriptionId, PluginError> {
+    let Stage::Ready(chosen) = &session.stage else {
+        return Err(still_choosing());
+    };
+    let subscription = chosen.subscription.as_ref().ok_or_else(|| {
+        PluginError::new(
+            ErrorKind::InvalidParams,
+            format!(
+                "choices: list {LOCATION_LIST} needs a subscription, and this sign-in has none"
+            ),
+        )
+    })?;
+    Ok(&subscription.id)
 }
 
 /// `locations` as choices, by label.
@@ -1156,9 +1238,10 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
             };
             if let Some(Detected { session, held }) = found {
                 let identity = session.identity();
+                // This stops no listing: the login found can be a copy of the one it uses.
                 let mut held = match held {
                     Some(held) => held,
-                    None => self.session.lock().await,
+                    None => self.session.write().await,
                 };
                 install(&mut held, &configured.state, session).await;
                 drop(held);
@@ -1195,7 +1278,12 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
                     .sign_in_service_principal(configured, principal, &constraints)
                     .await?;
                 let identity = session.identity();
-                install(&mut *self.session.lock().await, &configured.state, session).await;
+                install(
+                    &mut *self.lock_stopping_listings().await,
+                    &configured.state,
+                    session,
+                )
+                .await;
                 return Ok(SignInResult(identity));
             }
         };
@@ -1221,12 +1309,17 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
         .await;
         let session = keep_or_remove(&configured.state, &dir, session).await?;
         let identity = session.identity();
-        install(&mut *self.session.lock().await, &configured.state, session).await;
+        install(
+            &mut *self.lock_stopping_listings().await,
+            &configured.state,
+            session,
+        )
+        .await;
         Ok(SignInResult(identity))
     }
 
     async fn targets(&self, params: TargetsParams) -> Result<TargetsResult, PluginError> {
-        let held = self.session.lock().await;
+        let held = self.session.read().await;
         let session = held.as_ref().ok_or_else(not_signed_in)?;
         let (targets, more) = match params.level.as_str() {
             TENANT_LEVEL => (
@@ -1267,7 +1360,7 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
 
     async fn select(&self, params: SelectParams) -> Result<SelectResult, PluginError> {
         let configured = self.configured()?;
-        let mut held = self.session.lock().await;
+        let mut held = self.session.write().await;
         let session = held.as_mut().ok_or_else(not_signed_in)?;
         let (tenant, subscription) = params::choice(&params.targets)?;
         choose::check_choice(
@@ -1285,15 +1378,12 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
     }
 
     async fn env(&self) -> Result<EnvResult, PluginError> {
-        let mut held = self.session.lock().await;
-        let session = held.as_mut().ok_or_else(not_signed_in)?;
-        put_back_default(&self.configured()?.az, session).await?;
+        let held = self.session_for_env().await?;
+        let session = held.as_ref().ok_or_else(not_signed_in)?;
         let Stage::Ready(chosen) = &session.stage else {
             return Err(still_choosing());
         };
-        let now = (self.now)();
-        session.token_expires_at = renewed(&self.configured()?.az, session, now).await?;
-        let expires_at = unexpired(session, now)?;
+        let expires_at = unexpired(session, (self.now)())?;
         let values = session.env(chosen);
         drop(held);
         Ok(EnvResult {
@@ -1311,24 +1401,29 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
                 format!("choices: list {LOCATION_LIST} takes no parent"),
             ));
         }
-        let mut held = self.session.lock().await;
-        let session = held.as_mut().ok_or_else(not_signed_in)?;
-        let Stage::Ready(chosen) = &session.stage else {
-            return Err(still_choosing());
+        let listing = async {
+            // The guard is declared before the call to `az`, so a listing that
+            // is stopped or runs out of time drops the call first, which ends
+            // what `az` started. Only then can another call get the write
+            // guard and delete the directory `az` works in.
+            let held = self.session_for_listing(az).await?;
+            let session = held.as_ref().ok_or_else(not_signed_in)?;
+            let subscription = listed_subscription(session)?;
+            unexpired(session, (self.now)())?;
+            let locations = az.locations(&session.dir, subscription).await;
+            drop(held);
+            locations
         };
-        let Some(subscription) = &chosen.subscription else {
-            return Err(PluginError::new(
-                ErrorKind::InvalidParams,
-                format!(
-                    "choices: list {LOCATION_LIST} needs a subscription, and this sign-in has none"
-                ),
-            ));
+        let locations = tokio::select! {
+            biased;
+            () = self.stop_listings.notified() => {
+                return Err(PluginError::new(
+                    ErrorKind::Cancelled,
+                    "The list of locations was stopped because the sign-in changed.",
+                ));
+            }
+            listed = listing => listed?,
         };
-        let now = (self.now)();
-        session.token_expires_at = renewed(az, session, now).await?;
-        unexpired(session, now)?;
-        let locations = az.locations(&session.dir, &subscription.id).await?;
-        drop(held);
         Ok(ChoicesResult {
             choices: location_choices(locations),
         })
@@ -1337,7 +1432,7 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
     async fn reach(&self, params: ReachParams) -> Result<ReachResult, PluginError> {
         let configured = self.configured()?;
         let asked = params::reach_ids(&params)?;
-        let held = self.session.lock().await;
+        let held = self.session.read().await;
         let session = held.as_ref().ok_or_else(not_signed_in)?;
         let tenants: Vec<TenantRef> = asked.iter().flatten().cloned().collect();
         let within = self.reach_within;
@@ -1388,7 +1483,7 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
     ) -> Result<SignInToResult, PluginError> {
         let configured = self.configured()?;
         let tenant = params::sign_in_to_tenant(&params)?;
-        let mut held = self.session.lock().await;
+        let mut held = self.session.write().await;
         let session = held.as_mut().ok_or_else(not_signed_in)?;
         let how = match session.method {
             SignInMethod::Cli => Interactive::Browser,
@@ -1438,7 +1533,7 @@ impl<C: Connect> CredentialPlugin for AzurePlugin<C> {
 
     async fn sign_out(&self) -> Result<SignOutResult, PluginError> {
         let configured = self.configured()?;
-        let mut session = self.session.lock().await;
+        let mut session = self.lock_stopping_listings().await;
         *session = None;
         configured.state.remove_all().await?;
         drop(session);

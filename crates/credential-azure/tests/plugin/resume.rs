@@ -3,6 +3,7 @@
 //! the block's own id.
 
 use std::error::Error;
+use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
@@ -14,7 +15,7 @@ use runbooks_plugin_transport::DisplayName;
 use runbooks_plugin_transport::PluginError;
 use serde_json::{Map, Value, json};
 use tokio::sync::oneshot;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 
 use crate::fake_az::{
     AfterMove, CLIENT, CONTOSO, Call, DEV, FABRIKAM, FakeAz, PROD, SHARED, World, tenant_id,
@@ -22,14 +23,11 @@ use crate::fake_az::{
 use crate::protocol::home_without_an_account;
 use crate::service_principal::{FEDERATED_TOKEN, OIDC_FILE};
 use crate::support::{
-    App, TestResult, at, configure_params, detect_params, env_value, error_kind, host, now,
-    sign_in_dirs, sign_in_params,
+    App, SETTLED, TestResult, at, configure_params, detect_params, env_value, error_kind, host,
+    now, sign_in_dirs, sign_in_params,
 };
 
 const BLOCK: &str = "azure-auth";
-
-/// Paused time passes only once every call waits or has answered.
-const SETTLED: Duration = Duration::from_millis(100);
 
 async fn start(az: &FakeAz, state: &Path) -> Result<App, Box<dyn Error>> {
     let mut app = App::start(AzurePlugin::new(host([]), az.clone(), now))?;
@@ -364,6 +362,27 @@ async fn a_new_process_takes_back_the_blocks_own_login() -> TestResult {
         .await?;
     assert_eq!(at(&again, "/source"), BLOCK);
     assert_eq!(sign_in_dirs(state.path())?.len(), 1);
+    Ok(())
+}
+
+/// Paused time stands still unless a call waits.
+#[tokio::test(start_paused = true)]
+async fn a_sign_out_right_after_configure_in_a_new_process_empties_the_state_folder_at_once()
+-> TestResult {
+    let state = tempfile::tempdir()?;
+    let earlier = FakeAz::new(World::one_subscription()?);
+    let targets = json!({"tenant": CONTOSO, "subscription": PROD});
+    chose(&earlier, state.path(), targets).await?;
+    assert_eq!(sign_in_dirs(state.path())?.len(), 1);
+
+    let az = FakeAz::new(World::one_subscription()?);
+    let mut app = start(&az, state.path()).await?;
+    let sent = Instant::now();
+    app.result("signOut", json!({})).await?;
+    assert_eq!(sent.elapsed(), Duration::ZERO);
+    assert_eq!(fs::read_dir(state.path())?.count(), 0);
+    assert_eq!(az.world().calls, Vec::new());
+    assert_eq!(az.world().most_tokens_running, 0);
     Ok(())
 }
 

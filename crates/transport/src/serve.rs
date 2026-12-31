@@ -55,9 +55,12 @@ pub(crate) const MAX_CALLS: usize = 16;
 /// Lines waiting to be written to the output.
 const OUTPUT_QUEUE: usize = 64;
 
-/// How long before its method's limit a call still running is answered
-/// `timedOut`.
-const ANSWER_BEFORE_LIMIT: Duration = Duration::from_secs(1);
+/// How long before the app's limit on its method a call still running is
+/// cancelled, to be answered `timedOut`.
+///
+/// The answer is written once the call's future has been dropped, so a drop
+/// that blocks uses up this time.
+pub const ANSWER_BEFORE_LIMIT: Duration = Duration::from_secs(1);
 
 /// Answers requests from `input` with `plugin` until `input` ends.
 ///

@@ -6,6 +6,7 @@
 mod fake_az;
 #[path = "../common/hanging_az.rs"]
 mod hanging_az;
+mod listings;
 mod protocol;
 mod real_az;
 mod resume;

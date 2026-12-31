@@ -3,7 +3,8 @@
 //! `<a>-<b>.err` (standard error) in its directory, and exits 1 if
 //! `<a>-<b>.fail` is there; `login` and `rest` are keyed by their first word.
 //! It records each call in `calls`, and what a `login` read on standard
-//! input in `stdin`.
+//! input in `stdin`. On Unix, `<a>-<b>.exec` names a program to become
+//! instead of answering.
 
 use std::error::Error;
 use std::ffi::OsString;
@@ -52,6 +53,7 @@ case "$1" in
 esac
 if [ "$3" = --tenant ] && ls "$responses/$key-$4".* >/dev/null 2>&1; then key="$key-$4"; fi
 printf '%s|%s|%s|%s|%s\n' "$AZURE_CONFIG_DIR" "$AZURE_EXTENSION_DIR" "$AZURE_CORE_ONLY_SHOW_ERRORS" "$REQUESTS_CA_BUNDLE" "$*" >> "$responses/calls"
+if [ -f "$responses/$key.exec" ]; then exec "$(cat "$responses/$key.exec")"; fi
 if [ "$1" = login ]; then cat > "$responses/stdin"; fi
 if [ -f "$responses/$key.err" ]; then cat "$responses/$key.err" >&2; fi
 if [ -f "$responses/$key.out" ]; then cat "$responses/$key.out"; fi

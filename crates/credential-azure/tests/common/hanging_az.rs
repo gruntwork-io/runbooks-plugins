@@ -5,7 +5,7 @@
 //!
 //! The script's directory holds nothing else, so it can go first on `PATH`.
 //! Dropping a [`HangingAz`] kills any process it recorded that is still
-//! running, so a failed test leaves none behind.
+//! running, so a failed test leaves none of those behind.
 
 use std::error::Error;
 use std::ffi::OsString;
@@ -71,7 +71,7 @@ impl HangingAz {
     }
 
     /// `contents` in place of the script, which records its pids the same
-    /// way.
+    /// way: `child.pid` holds one for each child, separated by spaces.
     pub(crate) fn with_script(contents: &str) -> Result<Self, Box<dyn Error>> {
         let script = tempfile::tempdir()?;
         warm_up::fake_tool(&script.path().join(SCRIPT.0), contents)?;
@@ -123,15 +123,24 @@ impl HangingAz {
         }
     }
 
-    /// Every pid recorded so far, or `None` until the child's is.
+    /// Every pid recorded so far, or `None` until the children's are.
     fn recorded(&self) -> Option<Vec<u32>> {
         let read = |file: &str| {
             fs::read_to_string(self.script.path().join(file))
-                .ok()
-                .and_then(|pid| pid.trim().parse::<u32>().ok())
+                .ok()?
+                .split_whitespace()
+                .map(|pid| pid.parse().ok())
+                .collect::<Option<Vec<u32>>>()
+                .filter(|pids| !pids.is_empty())
         };
         read("child.pid")?;
-        Some(PID_FILES.iter().filter_map(|file| read(file)).collect())
+        Some(
+            PID_FILES
+                .iter()
+                .filter_map(|file| read(file))
+                .flatten()
+                .collect(),
+        )
     }
 
     /// Waits up to [`GONE`] for every pid in `pids` to end, and returns
@@ -159,8 +168,35 @@ impl Drop for HangingAz {
     }
 }
 
+/// What `ps` lists at this moment of `pids` and of the process groups they
+/// lead. An ended process that is not reaped yet (`Z`) doesn't count, nor
+/// does one that is exiting (`E` on macOS).
 #[cfg(unix)]
-fn alive(pid: u32) -> bool {
+pub(crate) fn running(pids: &[u32]) -> Result<Vec<String>, Box<dyn Error>> {
+    let ps = Command::new("/bin/ps")
+        .args([
+            "-ax", "-o", "pid=", "-o", "pgid=", "-o", "stat=", "-o", "comm=",
+        ])
+        .output()?;
+    if !ps.status.success() {
+        return Err(format!("ps: {}", ps.status).into());
+    }
+    let ours = |id: &str| id.parse().is_ok_and(|id| pids.contains(&id));
+    Ok(String::from_utf8_lossy(&ps.stdout)
+        .lines()
+        .filter(|line| {
+            let mut fields = line.split_whitespace();
+            let (pid, group, state) = (fields.next(), fields.next(), fields.next());
+            [pid, group].into_iter().flatten().any(ours)
+                && state.is_some_and(|state| !state.contains(['Z', 'E']))
+        })
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Whether `pid` is a process's: an ended one's too, until it is reaped.
+#[cfg(unix)]
+pub(crate) fn alive(pid: u32) -> bool {
     Command::new("/bin/kill")
         .args(["-0", &pid.to_string()])
         .stderr(Stdio::null())
@@ -184,7 +220,7 @@ fn system32(program: &str) -> PathBuf {
 }
 
 #[cfg(windows)]
-fn alive(pid: u32) -> bool {
+pub(crate) fn alive(pid: u32) -> bool {
     Command::new(system32("tasklist.exe"))
         .args(["/FI", &format!("PID eq {pid}"), "/NH"])
         .stderr(Stdio::null())

@@ -12,6 +12,8 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::mpsc;
 use std::thread;
+#[cfg(unix)]
+use std::time::Duration;
 
 use runbooks_credential_azure::process_tree::Killer;
 use runbooks_credential_azure::{AzurePlugin, InstalledAz};
@@ -23,6 +25,8 @@ use tokio::process::{Child, ChildStdout, Command};
 use tokio::time::timeout;
 
 use crate::fake_az::{CLIENT, CONTOSO, FABRIKAM, PROD};
+#[cfg(unix)]
+use crate::hanging_az::running;
 use crate::hanging_az::{self, HangingAz};
 use crate::scripted_az::{self, DEVICE_LINE, ScriptedAz, token};
 use crate::support::{
@@ -212,6 +216,161 @@ async fn closing_the_input_during_a_sign_in_ends_az_and_what_it_started() -> Tes
         "{running:?} of {pids:?} outlived the plugin by {:?}",
         hanging_az::GONE
     );
+    Ok(())
+}
+
+/// An `az` whose children keep writing in the login's directory, made again
+/// when it is gone. Each ends by itself within about a minute. On macOS a
+/// read of `/dev/urandom` holds off a kill until it is done, and every read
+/// on the machine takes turns: four short ones outlast a kill, and still end
+/// within the limit of its wait while other tests read.
+#[cfg(unix)]
+const WRITING_AZ: &str = r#"#!/bin/sh
+dir="${0%/*}"
+echo $$ > "$dir/az.pid"
+children=
+for child in 1 2 3 4; do
+  (
+    left=400
+    while [ "$left" -gt 0 ]; do
+      [ -d "$AZURE_CONFIG_DIR" ] || mkdir -p "$AZURE_CONFIG_DIR"
+      dd if=/dev/urandom of="$AZURE_CONFIG_DIR/child-$child" bs=4194304 count=1 2> /dev/null
+      left=$((left - 1))
+    done
+  ) &
+  children="$children $!"
+done
+echo "$children" > "$dir/children"
+mv "$dir/children" "$dir/child.pid"
+wait
+"#;
+
+/// Makes each later `az rest` of `scripted` hang as [`WRITING_AZ`].
+#[cfg(unix)]
+fn hang_in_rest(scripted: &ScriptedAz) -> Result<HangingAz, Box<dyn Error>> {
+    let hanging = HangingAz::with_script(WRITING_AZ)?;
+    let program = hanging.program();
+    scripted.respond("rest.exec", program.to_str().ok_or("not UTF-8")?)?;
+    Ok(hanging)
+}
+
+/// The binary on `scripted`, configured with `state`, and its output.
+#[cfg(unix)]
+async fn configured_binary(
+    scripted: &ScriptedAz,
+    state: &Path,
+) -> Result<(Child, Lines<BufReader<ChildStdout>>), Box<dyn Error>> {
+    let mut plugin = spawn_binary(&scripted.program(), scripted.env())?;
+    let mut output =
+        BufReader::new(plugin.stdout.take().ok_or("the plugin has no output")?).lines();
+    let params = configure_params(state, &json!({}))?;
+    let configured = ask(&mut plugin, &mut output, (1, "configure", params)).await?;
+    assert_eq!(at(&configured, "/error"), Value::Null, "{configured}");
+    Ok((plugin, output))
+}
+
+/// The app signs a detecting block out by closing the plugin's input and
+/// asking a new process.
+#[cfg(unix)]
+#[tokio::test]
+async fn closing_the_input_during_a_detect_leaves_no_az_and_a_new_process_no_folder() -> TestResult
+{
+    let (scripted, state) = (signs_in_to("AzureCloud\n")?, tempfile::tempdir()?);
+    let (mut plugin, mut output) = configured_binary(&scripted, state.path()).await?;
+    let device_code = sign_in_params("device_code", &json!({}), &json!({}));
+    let signed_in = ask(&mut plugin, &mut output, (2, "signIn", device_code)).await?;
+    assert_eq!(
+        at(&signed_in, "/result/targets/subscription/id"),
+        PROD,
+        "{signed_in}"
+    );
+    let env = at(
+        &ask(&mut plugin, &mut output, (3, "env", json!({}))).await?,
+        "/result",
+    );
+    let config = env_value(&env, "AZURE_CONFIG_DIR").ok_or("no AZURE_CONFIG_DIR")?;
+    fs::write(Path::new(config).join("azureProfile.json"), "{}")?;
+    let hanging = hang_in_rest(&scripted)?;
+    let own =
+        json!([{"kind": "values", "from": "azure-auth", "values": {"AZURE_CONFIG_DIR": config}}]);
+    let request = json!({"jsonrpc": "2.0", "id": 4, "method": "detect", "params": detect_params(&own, &json!({}), &json!([]))});
+    plugin
+        .stdin
+        .as_mut()
+        .ok_or("the plugin's input is closed")?
+        .write_all(format!("{request}\n").as_bytes())
+        .await?;
+    let pids = hanging.started().await?;
+    let calls = scripted.calls()?;
+    assert!(
+        calls.last().is_some_and(|call| call.config_dir == config),
+        "not in the block's own folder: {calls:?}"
+    );
+
+    drop(plugin.stdin.take());
+    let ended = timeout(WAIT, plugin.wait()).await??;
+    let left = running(&pids)?;
+    assert!(left.is_empty(), "{left:?} of {pids:?} outlived the plugin");
+    assert!(ended.success(), "{ended:?}");
+
+    let (mut plugin, mut output) = configured_binary(&scripted, state.path()).await?;
+    let signed_out = ask(&mut plugin, &mut output, (2, "signOut", json!({}))).await?;
+    assert_eq!(at(&signed_out, "/error"), Value::Null, "{signed_out}");
+    assert_eq!(fs::read_dir(state.path())?.count(), 0);
+    Ok(())
+}
+
+/// The app's limit for a listing.
+#[cfg(unix)]
+const LISTING_MILLIS: u64 = 30_000;
+
+/// A block signed in to `state` whose listing of locations waits for an `az`
+/// that hangs, and that `az`'s pids.
+#[cfg(unix)]
+async fn hanging_listing(state: &Path) -> Result<(App, HangingAz, Vec<u32>), Box<dyn Error>> {
+    let scripted = signs_in_to("AzureCloud\n")?;
+    let mut app = App::start(AzurePlugin::new(host([]), installed(&scripted), now))?;
+    app.configure_with_limit(state, "choices", LISTING_MILLIS)
+        .await?;
+    app.result("signIn", sign_in_service_principal()).await?;
+    let hanging = hang_in_rest(&scripted)?;
+    app.request("choices", json!({"list": "location"})).await?;
+    let pids = hanging.started().await?;
+    Ok((app, hanging, pids))
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_sign_out_during_a_listing_leaves_no_az_and_no_folder() -> TestResult {
+    let state = tempfile::tempdir()?;
+    let (mut app, _hanging, pids) = hanging_listing(state.path()).await?;
+
+    let sign_out = app.request("signOut", json!({})).await?;
+    let mut answers = [app.receive().await?, app.receive().await?];
+    let left = running(&pids)?;
+    assert!(left.is_empty(), "{left:?} of {pids:?} outlived the signOut");
+    assert_eq!(fs::read_dir(state.path())?.count(), 0);
+    answers.sort_by_key(|answer| at(answer, "/id") == sign_out);
+    let [listed, signed_out] = answers;
+    assert_eq!(error_kind(&listed), Some("cancelled"), "{listed}");
+    assert_eq!(at(&signed_out, "/error"), Value::Null, "{signed_out}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_sign_out_after_a_listing_timed_out_leaves_no_az_and_no_folder() -> TestResult {
+    let state = tempfile::tempdir()?;
+    let (mut app, _hanging, pids) = hanging_listing(state.path()).await?;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(LISTING_MILLIS)).await;
+    let listed = app.receive().await?;
+    assert_eq!(error_kind(&listed), Some("timedOut"), "{listed}");
+
+    app.result("signOut", json!({})).await?;
+    let left = running(&pids)?;
+    assert!(left.is_empty(), "{left:?} of {pids:?} outlived the signOut");
+    assert_eq!(fs::read_dir(state.path())?.count(), 0);
     Ok(())
 }
 

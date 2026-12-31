@@ -54,5 +54,5 @@ pub use configure::{read_ca_bundle, refused_proxy, unusable_ca_bundle};
 pub use error::{PluginError, ServeError, shown_name};
 pub use owner_only::{OwnerOnly, OwnerOnlyError, PathKind};
 pub use plugin::{CredentialPlugin, Prompts};
-pub use serve::{MAX_LINE_BYTES, serve, serve_stdio};
+pub use serve::{ANSWER_BEFORE_LIMIT, MAX_LINE_BYTES, serve, serve_stdio};
 pub use untrusted::{DisplayName, MAX_QUOTED_CHARS, listed, quoted, shown_path};
